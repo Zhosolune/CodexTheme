@@ -1,0 +1,120 @@
+//! 安装期间只记录实际写入的文件，失败时逆序撤销，保留并发的外部修改。
+use crate::{Result, storage};
+use std::{
+    fs,
+    io::Write,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+struct Change {
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+}
+
+/// 单次安装或修复共享的文件变更记录。成功时直接释放快照。
+#[derive(Default)]
+pub struct Changes(Vec<Change>);
+
+const ERROR: &str = "安装文件不可读写，请检查文件占用、权限和磁盘空间。";
+const CONFLICT: &str = "文件被其他程序修改，已保留现场。";
+
+// 只备份普通文件，避免读取被替换为重解析点或异常过大的安装文件。
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 && m.len() <= 64 * 1024 * 1024 => {
+            fs::read(path).map(Some).map_err(|_| ERROR.into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(ERROR.into()),
+    }
+}
+
+// 新建入口时必须独占创建，避免覆盖检查后出现的同名文件。
+fn put(path: &Path, exists: bool, bytes: Option<&[u8]>) -> Result<()> {
+    match bytes {
+        None => fs::remove_file(path).map_err(|_| ERROR.into()),
+        Some(data) if exists => storage::atomic_write(path, data).map_err(|_| ERROR.into()),
+        Some(data) => {
+            let mut file = fs::File::create_new(path).map_err(|_| ERROR)?;
+            if file.write_all(data).is_err() {
+                drop(file);
+                fs::remove_file(path).map_err(|_| "新文件写入失败，未能清除残留文件。")?;
+                return Err(ERROR.into());
+            }
+            Ok(())
+        }
+    }
+}
+
+impl Changes {
+    /// 替换安装器自身的文件，未改变时跳过写入。
+    pub fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.update(path, read(path)?, Some(bytes))
+    }
+
+    /// 暂停常驻前记录原启用标记。
+    pub fn remove(&mut self, path: &Path) -> Result<()> {
+        self.update(path, read(path)?, None)
+    }
+
+    /// 快捷方式仅允许从刚校验过的原始内容更新。
+    pub(crate) fn checked(
+        &mut self,
+        path: &Path,
+        before: Option<Vec<u8>>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if read(path)? != before {
+            return Err(CONFLICT.into());
+        }
+        self.update(path, before, Some(bytes))
+    }
+
+    fn update(&mut self, path: &Path, before: Option<Vec<u8>>, bytes: Option<&[u8]>) -> Result<()> {
+        if before.as_deref() != bytes {
+            put(path, before.is_some(), bytes)?;
+            self.0.push(Change {
+                path: path.to_owned(),
+                before,
+                after: bytes.map(Vec::from),
+            });
+        }
+        Ok(())
+    }
+
+    /// 单个文件被外部修改时继续恢复其余文件，并报告未完成的还原。
+    pub fn rollback(self) -> Result<()> {
+        let mut result = Ok(());
+        for change in self.0.into_iter().rev() {
+            if read(&change.path).ok().as_ref() != Some(&change.after)
+                || put(
+                    &change.path,
+                    change.after.is_some(),
+                    change.before.as_deref(),
+                )
+                .is_err()
+            {
+                result = Err("部分文件被占用或更改，未完全还原，请检查后重新运行安装器。".into());
+            }
+        }
+        result
+    }
+}
+
+#[test]
+fn rollback_preserves_concurrent_edits_and_reverses_repeated_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("enabled");
+    let other = dir.path().join("changed");
+    fs::write(&file, b"old").unwrap();
+    let mut changes = Changes::default();
+    changes.remove(&file).unwrap();
+    changes.write(&file, b"new").unwrap();
+    changes.write(&other, b"ours").unwrap();
+    fs::write(&other, b"user").unwrap();
+    assert!(changes.rollback().is_err());
+    assert_eq!(fs::read(file).unwrap(), b"old");
+    assert_eq!(fs::read(other).unwrap(), b"user");
+}

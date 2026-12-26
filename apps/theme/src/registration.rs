@@ -1,8 +1,9 @@
 // 常驻模式的安装、状态和还原。
 use crate::{
     Result,
+    changes::Changes,
     links::{self, Locations, SERVICE},
-    storage, windows,
+    windows,
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +20,7 @@ pub fn service_running(dir: &Path) -> bool {
     fs::File::options()
         .write(true)
         .open(dir.join("service.lock"))
-        .is_ok_and(|file| file.try_lock().is_err())
+        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// 状态查询不创建启动项，也不启动或连接客户端。
@@ -52,15 +53,15 @@ fn uninstall(dir: &Path, places: &Locations, service: &Path, port: u16) -> Resul
     if service_running(dir) {
         return Err("服务正在清理样式，请稍后重试。".into());
     }
-    let startup = links::startup(dir, places, service, false);
+    let startup = links::startup(dir, places, service, false, &mut Changes::default());
     links::restore(dir, places, port)?;
     startup?;
     fs::remove_file(dir.join("port")).map_err(|_| "保留了还原记录，请重试。")?;
     Ok(())
 }
 
-/// 当前用户安装和还原共用互斥锁。每个入口先备份，首次启用中途失败时原地还原。
-pub fn configure(folder: &Path, enable: bool) -> Result<Value> {
+/// 在安装器持有安装目录锁期间配置当前用户入口，失败由外层一起撤销文件和入口。
+pub fn configure(folder: &Path, changes: Option<&mut Changes>) -> Result<()> {
     let _com = links::Apartment::start()?;
     let places = Locations::current()?;
     let service = folder.parent().ok_or("找不到安装目录")?.join(SERVICE);
@@ -76,8 +77,8 @@ pub fn configure(folder: &Path, enable: bool) -> Result<Value> {
     let record = dir.join("port");
     let fresh = !record.exists();
     let port = if fresh {
-        if !enable {
-            return Ok(status(folder));
+        if changes.is_none() {
+            return Ok(());
         }
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| "无法分配本机端口")?;
@@ -92,10 +93,9 @@ pub fn configure(folder: &Path, enable: bool) -> Result<Value> {
             .filter(|v| *v != 0)
             .ok_or("服务配置损坏，已保留备份。")?
     };
-    if !enable {
-        uninstall(&dir, &places, &service, port)?;
-        return Ok(status(folder));
-    }
+    let Some(changes) = changes else {
+        return uninstall(&dir, &places, &service, port);
+    };
     if fresh
         && places
             .startup
@@ -109,35 +109,52 @@ pub fn configure(folder: &Path, enable: bool) -> Result<Value> {
     }
     let app = windows::locate()?;
     let bytes = port.to_string();
-    storage::atomic_write(&record, bytes.as_bytes()).map_err(|_| "无法保存还原记录。")?;
-    let result = (|| -> Result<()> {
-        links::configure(&dir, &places, &app.exe, port, !fresh)?;
-        links::startup(&dir, &places, &service, true)?;
-        storage::atomic_write(&dir.join("enabled"), bytes.as_bytes())
-            .map_err(|_| "无法开启常驻服务。")?;
-        if !service_running(&dir) {
-            let mut child = Command::new(&service)
-                .current_dir(folder.parent().ok_or("无法定位安装目录")?)
-                .spawn()
-                .map_err(|_| "常驻程序无法启动。")?;
-            for _ in 0..60 {
-                if service_running(&dir) {
-                    return Ok(());
-                }
-                if child.try_wait().is_ok_and(|v| v.is_some()) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            return Err("常驻服务启动超时。".into());
-        }
-        Ok(())
-    })();
-    if let Err(err) = result {
-        if fresh && let Err(restore) = uninstall(&dir, &places, &service, port) {
-            return Err(format!("{err}还原未完成。{restore}"));
-        }
-        return Err(err);
+    changes.write(&record, bytes.as_bytes())?;
+    links::configure(&dir, &places, &app.exe, port, false, changes)?;
+    links::startup(&dir, &places, &service, true, changes)?;
+    changes.write(&dir.join("enabled"), bytes.as_bytes())?;
+    launch(folder, true)
+}
+
+/// 恢复的旧版本可能没有窗口归属标记，仅要求持锁，不重复修改入口。
+pub fn resume(folder: &Path) -> Result<()> {
+    launch(folder, false)
+}
+
+// 新服务需持锁并写入新的会话标记，避免把初始化中途退出当作安装成功。
+fn launch(folder: &Path, require_owner: bool) -> Result<()> {
+    let dir = folder.join("resident");
+    let root = folder.parent().ok_or("无法定位安装目录")?;
+    if service_running(&dir) {
+        return if require_owner {
+            Err("服务正在由其他进程启动。".into())
+        } else {
+            Ok(())
+        };
     }
-    Ok(status(folder))
+    let owner = dir.join("owner");
+    let previous = fs::read_to_string(&owner).ok();
+    let mut child = Command::new(root.join(SERVICE))
+        .current_dir(root)
+        .spawn()
+        .map_err(|_| "常驻程序无法启动。")?;
+    for _ in 0..60 {
+        if child.try_wait().is_ok_and(|v| v.is_some()) {
+            return Err("常驻程序启动后退出。".into());
+        }
+        if service_running(&dir)
+            && (!require_owner
+                || fs::read_to_string(&owner).is_ok_and(|id| {
+                    previous.as_ref() != Some(&id) && uuid::Uuid::parse_str(&id).is_ok()
+                }))
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // 只收回本次安装启动的子进程，不影响其他服务或客户端。
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    }
+    Err("常驻服务启动超时。".into())
 }

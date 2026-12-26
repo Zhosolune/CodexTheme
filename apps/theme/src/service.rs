@@ -292,7 +292,8 @@ fn apply(
     }
 }
 
-fn pages(instance: &Instance) -> Result<Vec<String>> {
+/// 仅列举本服务允许操作的窗口，诊断与注入共用筛选规则。
+pub(crate) fn pages(instance: &Instance) -> Result<Vec<String>> {
     #[cfg(test)]
     let fixture = std::env::var("STUDIO_EDGE_PID")
         .ok()
@@ -324,7 +325,7 @@ fn repair(dir: &Path, port: u16) -> Result<()> {
             .spawn(|| {
                 let _com = links::Apartment::start()?;
                 let places = links::Locations::current()?;
-                links::configure(dir, &places, &windows::locate()?.exe, port, true).map(|_| ())
+                links::maintain(dir, &places, &windows::locate()?.exe, port)
             })
             .join()
             .map_err(|_| "检查入口失败")?
@@ -365,6 +366,8 @@ pub fn run(folder: &Path) -> Result<()> {
     #[cfg(not(test))]
     let fixture: Option<Instance> = None;
     let owner = Uuid::new_v4().to_string();
+    storage::atomic_write(&dir.join("owner"), owner.as_bytes())
+        .map_err(|_| "无法写入本轮服务标记。")?;
     let mut target: Option<Instance> = None;
     let mut last = String::new();
     let mut check = Instant::now() + Duration::from_secs(10);
@@ -391,7 +394,13 @@ pub fn run(folder: &Path) -> Result<()> {
                         }
                         Some(Instance::attach(edge.pid, port)?)
                     } else {
-                        windows::existing(&windows::locate()?.exe, Target::Main)?
+                        let app = windows::existing(&windows::locate()?.exe, Target::Main)?;
+                        if app.as_ref().is_some_and(|v| v.port != port) {
+                            return Err(
+                                "客户端使用了其他安装的端口，请从本次配置的入口重新打开。".into()
+                            );
+                        }
+                        app
                     };
                 }
                 let Some(client) = target.as_ref() else {
@@ -430,6 +439,7 @@ pub fn run(folder: &Path) -> Result<()> {
         clear(client, &owner)
     }
     let _ = fs::remove_file(dir.join("status"));
+    let _ = fs::remove_file(dir.join("owner"));
     Ok(())
 }
 

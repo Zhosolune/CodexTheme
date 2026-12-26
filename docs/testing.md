@@ -19,6 +19,12 @@
 
 只有人工观察时才加 `--headed`，例如 `node tests/ui.mjs --suite width --headed`。普通失败不会自动切换为可见模式。
 
+### 安装与诊断
+
+- `cargo test --locked -p codex-theme --lib` 在临时目录生成指向虚构商店版本的快捷方式，验证多位置发现、重名保护、用户自行替换、巡检、修复、回滚与卸载。保留依赖真实入口的手动测试为忽略项。
+- `cargo test --locked -p codex-theme --bin CodexTheme-Setup` 使用微型内存安装包模拟解压中断及注册失败，覆盖首次安装、常规更新和旧版就地维护。正式打包后再单独执行 README 中的 `verify_delivery`。
+- `node tests/ui.mjs --suite service` 在独立 Edge 中启动测试服务，由另一个测试进程运行正式的只读窗口探针。分别核对主题已应用、样式被禁用、移除主题后回到官方外观，另检查不匹配端口被拒绝。只在测试编译时允许显式指定该测试页与进程。
+
 ### 样式性能与排版兼容
 
 - 核心组和性能组分别检查内置主题、单项排版及真实服务生成的常驻样式。新增 `:has()`、`:nth-*` 或 `:empty` 时，先检查能否改为局部标记或正向选择器。确需保留时先复测长会话，再更新 `tests/css-performance.mjs` 的允许条件。独立预览和用户自定义 CSS 不受此检查限制。

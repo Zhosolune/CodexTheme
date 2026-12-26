@@ -1,5 +1,13 @@
 # 操作记录
 
+## 2026-12-27 02:57 · 新增、修改 · 安装恢复与只读诊断
+
+- 目标与原因：保留 Windows 原生安装和常驻方式，解决缺少启动入口时无法安装、更新异常覆盖旧文件以及难以确认主题是否生效的问题。
+- `apps/theme/src/{links,registration,changes,setup}.rs` 增加当前用户 Codex 入口和 OpenAI 分组识别、独立入口创建及卸载保护。安装器记录本轮写入，失败时逆序恢复并按原运行状态尝试重启旧服务。进程内快照不覆盖断电或强制退出。
+- `apps/theme/Cargo.toml`、`apps/theme/src/{lib,service_main,service,diagnostics,tests}.rs`、`apps/theme/src/panel.mjs` 新增 doctor、verify 及 JSON 输出，检查启动项、随包字体、端口归属、本轮服务标记和窗口实际样式。任务栏只做提示。
+- `tests/host.mjs`、`tests/service-ui.mjs`、`docs/testing.md`、`docs/CodexTheme.txt`、`README.md` 补齐隔离验证与使用说明。
+- 已测试：Rust 常规 22 项、核心脚本 21 项、静默 UI 全部 8 组、服务组复测、格式、Clippy、x64 打包和交付物验证通过。发布程序在临时目录验证未安装状态、中文输出、JSON 和退出码。待测试：干净 Windows 用户下完整交互式安装、更新和卸载，未操作日常客户端。
+
 ## 2026-12-27 02:45 修改 · 恢复默认彩色表情
 
 - `packages/theme-core/typography.mjs` 配置字体时使用 `font-variant-emoji: unicode`，避免等距更纱 Slab 抢先绘制单色对勾和叉号。客户端的 `font` 简写会重置继承值，因此在正文、输入和代码区域一并设置。保留原字体顺序及显式变体选择符。

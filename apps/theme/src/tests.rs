@@ -56,6 +56,24 @@ fn dev_settings() -> Result<()> {
 }
 
 #[test]
+#[ignore = "仅由隔离 Edge 服务组执行，不连接日常客户端"]
+fn verify_host() {
+    let pid = env::var("STUDIO_EDGE_PID").unwrap().parse().unwrap();
+    let port = env::var("STUDIO_EDGE_PORT").unwrap().parse().unwrap();
+    let client = windows::Instance::attach(pid, port).unwrap();
+    let dir = folder().join(".local/resident");
+    assert!(codex_theme::registration::service_running(&dir));
+    assert!(diagnostics::probe(&client, &dir, 0).is_err());
+    let result = diagnostics::probe(&client, &dir, port);
+    let expected = env::var("STUDIO_VERIFY_MODE").unwrap();
+    if expected == "disabled" {
+        assert!(result.unwrap_err().contains("缺少本轮面板"));
+    } else {
+        assert_eq!(result.unwrap(), (1, expected.as_str()));
+    }
+}
+
+#[test]
 #[ignore = "仅由独立 Edge 界面测试驱动"]
 fn service_host() {
     let pid = env::var("STUDIO_EDGE_PID").unwrap().parse::<u32>().unwrap();

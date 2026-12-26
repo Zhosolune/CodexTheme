@@ -1,4 +1,4 @@
-use crate::{Result, storage, windows};
+use crate::{Result, changes::Changes, storage, windows};
 use std::{
     ffi::OsString,
     fs,
@@ -138,7 +138,7 @@ const ERROR: &str = "无法读写 ChatGPT 快捷方式，请检查文件权限�
 const CHANGED: &str = "快捷方式已被其他程序修改，已保留现场及备份，请检查后再试。";
 pub const SERVICE: &str = "CodexThemeService.exe";
 
-/// 仅处理当前用户桌面与程序菜单的固定入口，备份中不接受任意目标路径。
+/// 仅从系统已知目录生成候选路径，备份中不接受外部指定的还原位置。
 pub struct Locations {
     pub desktop: PathBuf,
     pub menu: PathBuf,
@@ -154,6 +154,40 @@ impl Locations {
             startup: known_folder(&FOLDERID_Startup)?.join("Codex 主题服务.lnk"),
         })
     }
+    // 保留旧版入口键名，兼容历史原件。
+    fn candidates(&self) -> Vec<(&'static str, PathBuf)> {
+        use std::os::windows::fs::MetadataExt;
+        let mut items = vec![
+            ("desktop", self.desktop.clone()),
+            ("menu", self.menu.clone()),
+            ("desktop-codex", self.desktop.with_file_name("Codex.lnk")),
+            ("menu-codex", self.menu.with_file_name("Codex.lnk")),
+        ];
+        let group = self.menu.with_file_name("OpenAI");
+        if fs::symlink_metadata(&group)
+            .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+        {
+            items.push(("openai-chatgpt", group.join("ChatGPT.lnk")));
+            items.push(("openai-codex", group.join("Codex.lnk")));
+        }
+        items
+    }
+
+    // 优先在桌面创建独立入口，重名或不可写时尝试开始菜单。
+    fn dedicated(&self) -> [(&'static str, PathBuf); 2] {
+        [
+            (
+                "desktop-theme",
+                self.desktop.with_file_name("ChatGPT (Codex Theme).lnk"),
+            ),
+            (
+                "menu-theme",
+                self.menu.with_file_name("ChatGPT (Codex Theme).lnk"),
+            ),
+        ]
+    }
+
+    #[cfg(test)]
     fn entries(&self) -> [(&'static str, &Path); 2] {
         [("desktop", &self.desktop), ("menu", &self.menu)]
     }
@@ -279,18 +313,93 @@ fn plain_file(path: &Path) -> Result<bool> {
     }
 }
 
-/// 修改已核实的两个入口，修复模式只更新此前明确启用过的入口。
-pub fn configure(
+// 生成与主窗口识别逻辑一致的参数。
+fn arguments(port: u16) -> String {
+    format!(
+        "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port} {}",
+        windows::MAIN_MARKER
+    )
+}
+
+/// 仅汇总本安装目录的受管入口数量和自启状态，不返回用户路径。
+pub fn check(
+    dir: &Path,
+    places: &Locations,
+    exe: &Path,
+    service: &Path,
+    port: u16,
+) -> (usize, bool) {
+    let args = arguments(port);
+    let matches = |p: &Path| {
+        plain_file(p).unwrap_or(false)
+            && inspect(p).is_ok_and(|item| item.path == exe && item.args == args)
+    };
+    let mut count = 0;
+    for (key, path) in places.candidates() {
+        let backup = dir.join(format!("{key}.original"));
+        if matches(&path)
+            && plain_file(&backup).unwrap_or(false)
+            && inspect(&backup).is_ok_and(|old| {
+                old.args.is_empty() && (old.packaged || windows::official_path(&old.path))
+            })
+        {
+            count += 1;
+        }
+    }
+    for (key, path) in places.dedicated() {
+        let backup = dir.join(format!("{key}.created"));
+        if matches(&path)
+            && plain_file(&backup).unwrap_or(false)
+            && fs::read(&backup).is_ok_and(|b| fs::read(&path).is_ok_and(|p| p == b))
+        {
+            count += 1;
+        }
+    }
+    let login = plain_file(&places.startup).unwrap_or(false)
+        && inspect(&places.startup).is_ok_and(|item| item.path == service && item.args.is_empty());
+    (count, login)
+}
+
+/// 仅提示任务栏中仍使用旧参数的官方入口，保留系统固定项原样。
+pub fn pinned_warning(exe: &Path, port: u16) -> bool {
+    use windows_api::Win32::UI::Shell::FOLDERID_RoamingAppData;
+    let Ok(base) = known_folder(&FOLDERID_RoamingAppData) else {
+        return false;
+    };
+    let pinned = base.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    ["ChatGPT.lnk", "Codex.lnk", "ChatGPT (Codex Theme).lnk"]
+        .iter()
+        .any(|name| {
+            let path = pinned.join(name);
+            plain_file(&path).unwrap_or(false)
+                && inspect(&path).is_ok_and(|item| {
+                    item.packaged
+                        || windows::official_path(&item.path)
+                            && (item.path != exe || item.args != arguments(port))
+                })
+        })
+}
+
+/// 后台巡检只维护已接管的现有入口，不恢复用户手动删除的快捷方式。
+pub fn maintain(dir: &Path, locations: &Locations, exe: &Path, port: u16) -> Result<()> {
+    let mut changes = Changes::default();
+    if let Err(error) = configure(dir, locations, exe, port, true, &mut changes) {
+        changes.rollback()?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// 安装和手动修复可接管已验证的官方入口，必要时独占创建独立入口。
+pub(crate) fn configure(
     dir: &Path,
     locations: &Locations,
     exe: &Path,
     port: u16,
-    repair: bool,
+    maintenance: bool,
+    changes: &mut Changes,
 ) -> Result<usize> {
-    let args = format!(
-        "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port} {}",
-        windows::MAIN_MARKER
-    );
+    let args = arguments(port);
     // 使用不同文件名使已缓存旧白图标的链接也能立即刷新。
     let light = light_taskbar();
     let cached = dir.join(if light {
@@ -300,7 +409,7 @@ pub fn configure(
     });
     let icon = if let Ok(bytes) = icon_for(exe, light) {
         if fs::read(&cached).as_deref().ok() != Some(bytes.as_slice()) {
-            write(&cached, &bytes)?;
+            changes.write(&cached, &bytes)?;
             notify(&cached);
         }
         // 同目录旧版托盘入口仍使用固定图标路径。
@@ -311,7 +420,7 @@ pub fn configure(
                 && let Ok(other) = icon_for(exe, !light)
                 && fs::read(&legacy).ok() == Some(other)
             {
-                write(&legacy, &bytes)?;
+                changes.write(&legacy, &bytes)?;
                 notify(&legacy);
             }
         }
@@ -320,43 +429,89 @@ pub fn configure(
         exe
     };
     let mut count = 0;
-    for (key, path) in locations.entries() {
+    for (key, path) in locations.candidates() {
         let backup = dir.join(format!("{key}.original"));
-        if (repair && !backup.exists()) || !plain_file(path)? {
+        let known = plain_file(&backup)?;
+        if maintenance && !known || !plain_file(&path).unwrap_or(false) {
             continue;
         }
-        let before = fs::read(path).map_err(|_| ERROR)?;
-        let link = inspect(path)?;
-        let official = link.packaged || windows::official_path(&link.path);
-        if !official {
+        let Ok(before) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(link) = inspect(&path) else { continue };
+        if !(link.packaged || windows::official_path(&link.path)) {
             continue;
         }
-        if repair && link.path == exe && link.args == args && link.icon == icon {
+        if known && link.path == exe && link.args == args && link.icon == icon {
             count += 1;
             continue;
         }
-        if !(link.args.is_empty() || repair && link.args == args) {
+        if !(link.args.is_empty() || known && link.args == args) {
             continue;
         }
-        if !backup.exists() {
-            write(&backup, &before)?;
+        // 只读入口沿用用户设置，继续寻找其他入口或创建独立快捷方式。
+        if !fs::symlink_metadata(&path).is_ok_and(|m| !m.permissions().readonly()) {
+            continue;
         }
         let after = render(dir, Some(&link), exe, &args, Some(icon))?;
-        if fs::read(path).ok().as_ref() != Some(&before) {
-            return Err(CHANGED.into());
+        if !known {
+            changes.checked(&backup, None, &before)?;
         }
-        write(path, &after)?;
-        notify(path);
+        changes.checked(&path, Some(before), &after)?;
+        notify(&path);
         count += 1;
     }
+    for (key, path) in locations.dedicated() {
+        let record = dir.join(format!("{key}.created"));
+        if !plain_file(&record)? || !plain_file(&path).unwrap_or(false) {
+            continue;
+        }
+        let saved = fs::read(&record).map_err(|_| ERROR)?;
+        if fs::read(&path).ok().as_ref() != Some(&saved) {
+            continue;
+        }
+        let item = inspect(&path)?;
+        if item.args != args || !windows::official_path(&item.path) {
+            continue;
+        }
+        if item.path != exe || item.icon != icon {
+            let bytes = render(dir, None, exe, &args, Some(icon))?;
+            changes.checked(&path, Some(saved), &bytes)?;
+            changes.write(&record, &bytes)?;
+            notify(&path);
+        }
+        count += 1;
+    }
+    if count == 0 && !maintenance {
+        let bytes = render(dir, None, exe, &args, Some(icon))?;
+        for (key, path) in locations.dedicated() {
+            if !matches!(plain_file(&path), Ok(false))
+                || changes.checked(&path, None, &bytes).is_err()
+            {
+                continue;
+            }
+            changes.write(&dir.join(format!("{key}.created")), &bytes)?;
+            notify(&path);
+            return Ok(1);
+        }
+    }
     if count == 0 {
-        return Err("未找到可配置的 ChatGPT 桌面或开始菜单入口，已保留原快捷方式。".into());
+        return Err(
+            "没有可用的启动入口，请检查桌面和开始菜单中的同名文件或权限后重新运行安装器修复。"
+                .into(),
+        );
     }
     Ok(count)
 }
 
 /// 添加可见的当前用户登录启动项，遇到不属于本安装目录的同名文件时停止。
-pub fn startup(dir: &Path, locations: &Locations, service: &Path, enable: bool) -> Result<()> {
+pub(crate) fn startup(
+    dir: &Path,
+    locations: &Locations,
+    service: &Path,
+    enable: bool,
+    changes: &mut Changes,
+) -> Result<()> {
     let link = &locations.startup;
     if plain_file(link)? {
         let item = inspect(link)?;
@@ -368,24 +523,36 @@ pub fn startup(dir: &Path, locations: &Locations, service: &Path, enable: bool) 
         }
     } else if enable {
         let bytes = render(dir, None, service, "", None)?;
-        use std::io::Write;
-        let mut out = fs::File::create_new(link).map_err(|_| ERROR)?;
-        if out.write_all(&bytes).is_err() {
-            drop(out);
-            let _ = fs::remove_file(link);
-            return Err(ERROR.into());
-        }
+        changes.checked(link, None, &bytes)?;
     }
     Ok(())
 }
 
 /// 恢复时只撤销本服务自己的参数，不覆盖用户后来改过的其他入口。
 pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
-    let args = format!(
-        "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port} {}",
-        windows::MAIN_MARKER
-    );
-    for (key, path) in locations.entries() {
+    let args = arguments(port);
+    for (key, path) in locations.dedicated() {
+        let record = dir.join(format!("{key}.created"));
+        if !plain_file(&record)? {
+            continue;
+        }
+        if plain_file(&path)? {
+            let expected = fs::read(&record).map_err(|_| ERROR)?;
+            if fs::read(&path).ok().as_ref() == Some(&expected) {
+                let item = inspect(&path)?;
+                if item.args != args || !windows::official_path(&item.path) {
+                    return Err(CHANGED.into());
+                }
+                fs::remove_file(&path).map_err(|_| ERROR)?;
+                notify(&path);
+            } else if inspect(&path).is_ok_and(|item| item.args.contains(windows::MAIN_MARKER)) {
+                return Err(CHANGED.into());
+            }
+        }
+        fs::remove_file(record).map_err(|_| ERROR)?;
+    }
+    for (key, path) in locations.candidates() {
+        let path = path.as_path();
         let backup = dir.join(format!("{key}.original"));
         if !plain_file(&backup)? {
             continue;
@@ -454,7 +621,17 @@ mod tests {
         }
         let dir = tmp.path().join("resident");
         fs::create_dir(&dir).unwrap();
-        assert_eq!(configure(&dir, &locations, &exe, 45869, false)?, 2);
+        assert_eq!(
+            configure(
+                &dir,
+                &locations,
+                &exe,
+                45869,
+                false,
+                &mut Changes::default()
+            )?,
+            2
+        );
         let expected = if light_taskbar() {
             "chatgpt-light.ico"
         } else {
@@ -471,15 +648,21 @@ mod tests {
             &locations.desktop,
             &render(&dir, Some(&old), &exe, &old.args, Some(&white))?,
         )?;
-        assert_eq!(configure(&dir, &locations, &exe, 45869, true)?, 2);
+        assert_eq!(
+            configure(&dir, &locations, &exe, 45869, true, &mut Changes::default())?,
+            2
+        );
         assert_eq!(inspect(&locations.desktop)?.icon, desired);
         let old_bytes = fs::read(&locations.desktop).unwrap();
-        assert_eq!(configure(&dir, &locations, &exe, 45869, true)?, 2);
+        assert_eq!(
+            configure(&dir, &locations, &exe, 45869, true, &mut Changes::default())?,
+            2
+        );
         assert_eq!(fs::read(&locations.desktop).unwrap(), old_bytes);
         let service = std::env::current_exe().unwrap();
-        startup(&dir, &locations, &service, true)?;
+        startup(&dir, &locations, &service, true, &mut Changes::default())?;
         assert!(locations.startup.exists());
-        startup(&dir, &locations, &service, false)?;
+        startup(&dir, &locations, &service, false, &mut Changes::default())?;
         assert!(!locations.startup.exists());
         for (_, file) in locations.entries() {
             let link = inspect(file)?;
@@ -499,6 +682,120 @@ mod tests {
 mod safeguards {
     use super::*;
 
+    // 仅生成指向虚构商店版本的链接，所有文件均位于本轮临时目录。
+    fn locations(dir: &Path) -> (Locations, PathBuf) {
+        let desktop = dir.join("Desktop");
+        let menu = dir.join("Programs");
+        fs::create_dir(&desktop).unwrap();
+        fs::create_dir_all(menu.join("OpenAI")).unwrap();
+        (
+            Locations {
+                desktop: desktop.join("ChatGPT.lnk"),
+                menu: menu.join("ChatGPT.lnk"),
+                startup: dir.join("login.lnk"),
+            },
+            PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_0.0.0.9_x64__2p2nqsd0c76g0\app\Codex.exe",
+            ),
+        )
+    }
+
+    #[test]
+    fn discover_official_links_and_restore_or_rollback() -> Result<()> {
+        let _com = Apartment::start()?;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (places, exe) = locations(dir);
+        let service = dir.join(SERVICE);
+        let original = render(dir, None, &exe, "", None)?;
+        let custom = render(dir, None, &exe, "--user-options", None)?;
+        let desktop = places.desktop.with_file_name("Codex.lnk");
+        let group = places.menu.with_file_name("OpenAI").join("ChatGPT.lnk");
+        fs::write(&desktop, &original).unwrap();
+        fs::write(&group, &original).unwrap();
+        fs::write(&places.menu, &custom).unwrap();
+        for fail in [true, false] {
+            let mut changes = Changes::default();
+            assert_eq!(
+                configure(dir, &places, &exe, 45123, false, &mut changes)?,
+                2
+            );
+            startup(dir, &places, &service, true, &mut changes)?;
+            assert_eq!(check(dir, &places, &exe, &service, 45123), (2, true));
+            assert_eq!(check(dir, &places, &exe, &service, 45124), (0, true));
+            assert!(!places.dedicated()[0].1.exists());
+            if fail {
+                changes.rollback()?;
+            } else {
+                startup(dir, &places, &service, false, &mut changes)?;
+                restore(dir, &places, 45123)?;
+            }
+            assert_eq!(fs::read(&desktop).unwrap(), original);
+            assert_eq!(fs::read(&group).unwrap(), original);
+            assert_eq!(fs::read(&places.menu).unwrap(), custom);
+            assert!(!dir.join("desktop-codex.original").exists());
+            assert!(!places.startup.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_for_read_only_official_link() -> Result<()> {
+        let _com = Apartment::start()?;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (places, exe) = locations(dir);
+        let original = render(dir, None, &exe, "", None)?;
+        fs::write(&places.desktop, &original).unwrap();
+        let permissions = fs::metadata(&places.desktop).unwrap().permissions();
+        let mut protected = permissions.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&places.desktop, protected).unwrap();
+        let mut changes = Changes::default();
+        let result = configure(dir, &places, &exe, 45123, false, &mut changes);
+        fs::set_permissions(&places.desktop, permissions).unwrap();
+        assert_eq!(result?, 1);
+        let dedicated = &places.dedicated()[0].1;
+        assert_eq!(inspect(dedicated)?.args, arguments(45123));
+        changes.rollback()?;
+        assert!(!dedicated.exists());
+        assert!(!dir.join("desktop-theme.created").exists());
+        assert_eq!(fs::read(&places.desktop).unwrap(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_link_collision_repair_and_uninstall() -> Result<()> {
+        let _com = Apartment::start()?;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (places, exe) = locations(dir);
+        let [(_, desktop), (_, menu)] = places.dedicated();
+        fs::write(&desktop, b"other").unwrap();
+        fs::write(&menu, b"also other").unwrap();
+        let install = || configure(dir, &places, &exe, 45123, false, &mut Changes::default());
+        assert!(install().is_err());
+        assert_eq!(fs::read(&menu).unwrap(), b"also other");
+        fs::remove_file(&menu).unwrap();
+        assert_eq!(install()?, 1);
+        assert_eq!(
+            check(dir, &places, &exe, &dir.join(SERVICE), 45123),
+            (1, false)
+        );
+        fs::remove_file(&menu).unwrap();
+        assert!(maintain(dir, &places, &exe, 45123).is_err());
+        assert!(!menu.exists());
+        assert_eq!(install()?, 1);
+        restore(dir, &places, 45123)?;
+        assert!(!menu.exists());
+        assert_eq!(install()?, 1);
+        fs::write(&menu, b"user replacement").unwrap();
+        restore(dir, &places, 45123)?;
+        assert_eq!(fs::read(&menu).unwrap(), b"user replacement");
+        assert_eq!(fs::read(&desktop).unwrap(), b"other");
+        Ok(())
+    }
+
     #[test]
     fn ignore_unrelated_links_and_startup_collisions() {
         let _com = Apartment::start().unwrap();
@@ -513,9 +810,12 @@ mod safeguards {
         };
         fs::write(&places.desktop, &file).unwrap();
         fs::write(&places.startup, &file).unwrap();
-        assert!(configure(dir, &places, &exe, 45678, false).is_err());
-        assert!(startup(dir, &places, &exe, true).is_err());
-        assert!(startup(dir, &places, &exe, false).is_err());
+        assert_eq!(
+            configure(dir, &places, &exe, 45678, false, &mut Changes::default()).unwrap(),
+            1
+        );
+        assert!(startup(dir, &places, &exe, true, &mut Changes::default()).is_err());
+        assert!(startup(dir, &places, &exe, false, &mut Changes::default()).is_err());
         assert_eq!(fs::read(places.desktop).unwrap(), file);
         assert_eq!(fs::read(places.startup).unwrap(), file);
         assert!(!dir.join("desktop.original").exists());

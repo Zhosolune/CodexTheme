@@ -380,7 +380,9 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     for(const [key,button] of personal)button.setAttribute("aria-pressed",String(key===next.choice));
     if(enabled)stopTracking??=watchStructure(fileLabels,createReplyTracker(fileLabels));
     else {stopTracking?.();stopTracking=null}
-    sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):''));
+    // 诊断读取实际层叠结果，区分主动切回官方外观和主题样式未加载。
+    const marker=':root{--codex-theme-mode:'+(enabled?'theme':'native')+'}';
+    sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):'')+marker);
     if(!enabled)fileLabels.clear(document);
     current=next;
     if(enabled)requestFonts(fonts);

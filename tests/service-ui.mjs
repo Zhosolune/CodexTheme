@@ -78,7 +78,7 @@ export async function openClient({folder,browser,startService},{service,hasPacka
   };
   const color=code=>daily.waitForFunction(value=>getComputedStyle(document.documentElement).getPropertyValue('--studio-accent').trim()===value,code,{timeout:9500});
   await setup();
-  const {stop}=await startService({fixture:service&&!hasPackage});
+  const {stop,verify}=await startService({fixture:service&&!hasPackage});
   await panel.waitFor({state:'attached',timeout:10000});
   const fonts=async()=>daily.evaluate(()=>['[data-settings-panel]','[data-markdown-text-style] p','pre code',
     '.change-tools button','.change-files .text-default','.change-files .text-codex-description',
@@ -330,6 +330,13 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     const elapsed=await select('草墨石砚','#386b4b');
     console.log('草墨石砚点击至读到新颜色 '+elapsed.toFixed(1)+' ms');
     await saved('4');
+    await verify('theme');
+    // 模拟外部禁用样式，服务和面板仍在时也必须识别实际失效。
+    const disabled=value=>daily.evaluate(flag=>{
+      window[Symbol.for('local.codex.theme.studio.sheet')].disabled=flag;
+    },value);
+    await disabled(true);
+    try{await verify('disabled')}finally{await disabled(false)}
     const skin=await daily.evaluate(()=>{
       const paint=s=>getComputedStyle(document.querySelector(s));
       // 让同一浏览器计算上游的混色值，避免把屏幕采样结果或颜色序列化格式写死。
@@ -426,6 +433,7 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     await panel.getByRole('button',{name:'确认移除'}).click();
     await saved('native',s=>s.conversationWidth.mode==='narrow');
     await color('');
+    await verify('native');
     assert.equal(await panel.count(),1);
     assert.equal(await independent.evaluate(()=>document.adoptedStyleSheets.length),0);
     assert.equal(await readFile(catalog,'utf8'),before);

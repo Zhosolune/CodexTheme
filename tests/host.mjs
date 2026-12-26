@@ -146,7 +146,14 @@ export async function withHost({headed=false,service=false,edge=false},run){
       },()=>rm(enabled,{force:true}),8000);
       cleanups.push(worker.close);
       await ready(enabled,worker.child,signal);
-      return {stop:worker.close};
+      // 单独进程读取本轮服务标记，沿用正式版的只读窗口探针。
+      async function verify(mode){
+        const env={...process.env,STUDIO_TEST_DIR:folder,STUDIO_EDGE_PID:String(server.process().pid),
+          STUDIO_EDGE_PORT:String(port),STUDIO_VERIFY_MODE:mode};
+        await promisify(execFile)(exe,['--exact','tests::verify_host','--ignored','--nocapture'],
+          {env,windowsHide:true,timeout:12000,signal});
+      }
+      return {stop:worker.close,verify};
     }
     signal.throwIfAborted();
     timer=setTimeout(()=>controller.abort(Error('UI 测试总耗时超限')),240000);
