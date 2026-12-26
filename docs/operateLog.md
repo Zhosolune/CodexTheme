@@ -1,5 +1,14 @@
 # 操作记录
 
+## 2026-12-27 06:03 修改 · 原版 ChatGPT 冷启动超时与快速重开漏检
+
+- 目标：解决 WMI 查询耗时接近 500 毫秒导致启动核验超时，以及普通实例退出后短时间内再启动可能漏检的问题。
+- 重构：`apps/theme/src/windows.rs`、`apps/theme/src/windows/processes.rs`、`apps/theme/Cargo.toml`、`Cargo.lock`。以原生进程快照和同会话候选进程查询替换 WMI，保留商店路径、主实例、父进程和回环归属判断。
+- 修改：`apps/theme/src/windows/launch.rs`、`apps/theme/src/service.rs`、`apps/theme/src/links.rs`。分开限制发现和核验耗时，最终检查窗口、渲染与工作进程，持续跟踪普通窗口退出后的新进程并在重开后加速连接。
+- 新增：`apps/theme/src/diagnostics.rs`、`apps/theme/src/maintenance.rs`、`README.md`、`docs/Agent维护.md`、`docs/CodexTheme.txt`、`docs/testing.md`。记录上次冷启动的时间、核验耗时和判定，诊断显示本轮进程检查耗时。
+- 已测试：格式与 Clippy、Rust 工作区 37 项、核心 22 项、静默 UI 8 组、交付物 3 项通过。原版普通窗口只读核验 5 轮为 14.5～16.9 毫秒，均保留原进程。首次更新后旧版恢复，重试成功，已核对服务文件、运行状态、开关、原版图标和回退备份，部署后进程检查 18 毫秒。
+- 待测试：用户自行完全退出 ChatGPT 后从原版图标重开，再用 verify 检查实际主题。更新期间保留当前无调试参数的普通窗口。
+
 ## 2026-12-27 05:02 新增、修改 · 原版 ChatGPT 图标冷启动联动
 
 - 目标：从开始菜单原版图标启动时尝试自动应用主题，不再额外创建应用图标。

@@ -202,7 +202,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
     let Some(port) = port else {
         return report;
     };
-    // Shell 使用独立的 STA 线程，避免占用主线程上 WMI 的 COM 单元。
+    // Shell 使用独立的 STA 线程。
     let entries = thread::scope(|scope| {
         scope
             .spawn(|| -> Result<_> {
@@ -251,7 +251,17 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         }
         _ => report.push("shortcuts", "error", "无法检查当前用户的启动入口。"),
     }
-    match windows::existing(&app.exe, Target::Main) {
+    if let Some(last) = windows::last_launch(&dir) {
+        report.push("lastLaunch", "ok", format!("上次冷启动记录 · {last}"));
+    }
+    let started = std::time::Instant::now();
+    let connection = windows::existing(&app.exe, Target::Main);
+    report.push(
+        "processCheck",
+        "ok",
+        format!("本次进程检查耗时 {} ms", started.elapsed().as_millis()),
+    );
+    match connection {
         Ok(Some(client)) if client.port == port => {
             report.push("connection", "ok", "已确认客户端进程及本机调试端口归属");
             if verify && running {

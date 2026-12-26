@@ -1,15 +1,18 @@
 //! 仅在用户主动开启后识别商店图标冷启动。没有窗口操作、全局输入钩子或注册表改写。
-use super::{Installation, arguments, locate};
+use super::{
+    Installation, arguments, locate,
+    processes::{Client, capture, command_line, image, open},
+};
 use crate::{Result, links, release};
-use serde::Deserialize;
+
 use std::{
     collections::HashSet,
     fs,
     net::{Ipv4Addr, TcpListener},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::{Path, PathBuf},
+    os::windows::io::{AsRawHandle, OwnedHandle},
+    path::Path,
     process::{Command, Stdio},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
@@ -17,18 +20,19 @@ use windows_sys::Win32::{
     System::{
         ProcessStatus::K32EnumProcesses,
         Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            GetProcessTimes, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+            WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{
         EnumWindows, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible,
     },
 };
-use wmi::WMIConnection;
 
 const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
-const LIMIT: Duration = Duration::from_millis(500);
+const DISCOVERY: Duration = Duration::from_millis(500);
+const VALIDATION: Duration = Duration::from_millis(400);
+const LAST_LAUNCH: &str = "last-launch";
 
 /// 仅在主实例缺席时记录进程编号。首次采样只建立基线，已有进程永不接管。
 #[derive(Default)]
@@ -48,20 +52,6 @@ fn snapshot() -> Option<HashSet<u32>> {
     Some(ids[..written as usize / 4].iter().copied().collect())
 }
 
-fn open(pid: u32, rights: u32) -> Option<OwnedHandle> {
-    // SAFETY: 成功返回的句柄由 OwnedHandle 独占关闭。
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | rights, 0, pid) };
-    (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
-}
-
-fn image(handle: HANDLE) -> Option<PathBuf> {
-    let mut buf = [0u16; 1024];
-    let mut size = buf.len() as u32;
-    // SAFETY: 仅查询进程映像路径，缓冲区按 UTF-16 字符计数。
-    (unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) } != 0)
-        .then(|| PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
-}
-
 // 只接受主应用标识，排除同一个 EXE 提供的其他应用和未打包程序。
 fn main_app(handle: HANDLE) -> bool {
     let mut buf = [0u16; 128];
@@ -72,7 +62,7 @@ fn main_app(handle: HANDLE) -> bool {
         && buf[..APP.len()].iter().copied().eq(APP.encode_utf16())
 }
 
-fn recent(handle: HANDLE) -> bool {
+fn age(handle: HANDLE) -> Option<Duration> {
     let mut times = [FILETIME::default(); 4];
     // SAFETY: 四个时间字段均由本函数持有。
     if unsafe {
@@ -85,14 +75,12 @@ fn recent(handle: HANDLE) -> bool {
         )
     } == 0
     {
-        return false;
+        return None;
     }
     let ticks = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
-    let Some(unix) = ticks.checked_sub(116_444_736_000_000_000) else {
-        return false;
-    };
+    let unix = ticks.checked_sub(116_444_736_000_000_000)?;
     let created = SystemTime::UNIX_EPOCH + Duration::from_nanos(unix.saturating_mul(100));
-    created.elapsed().is_ok_and(|age| age < LIMIT)
+    created.elapsed().ok()
 }
 
 // 遇到可见窗口立即中止；枚举本身失败也按不安全处理。
@@ -105,65 +93,76 @@ unsafe extern "system" fn check_window(hwnd: HWND, owner: LPARAM) -> i32 {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Client {
-    process_id: u32,
-    parent_process_id: u32,
-    session_id: u32,
-    executable_path: Option<String>,
-    command_line: Option<String>,
-}
+type Check = std::result::Result<(), &'static str>;
 
 // 只接管当前系统外壳启动的唯一无参数主程序。协议、自动化、已有主实例和工作进程均跳过。
-fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> bool {
-    let Some(app) = all.iter().find(|p| p.process_id == pid) else {
-        return false;
-    };
-    let Some(shell_process) = all.iter().find(|p| p.process_id == shell) else {
-        return false;
-    };
+fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> Check {
+    let app = all
+        .iter()
+        .find(|p| p.process_id == pid)
+        .ok_or("进程已退出")?;
+    let shell_process = all
+        .iter()
+        .find(|p| p.process_id == shell)
+        .ok_or("无法核对系统外壳")?;
     let matches = |path: &str| path.eq_ignore_ascii_case(&exe.to_string_lossy());
-    let from_start = all.iter().any(|p| p.process_id == app.parent_process_id
-        && p.session_id == app.session_id && p.executable_path.as_deref().is_some_and(|path| {
-            let Ok(windows) = std::env::var("SystemRoot") else {return false};
-            path.eq_ignore_ascii_case(&format!(r"{windows}\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"))
-        }));
+    let from_start = all.iter().any(|p| {
+        if p.process_id != app.parent_process_id || p.session_id != app.session_id {
+            return false;
+        }
+        let (Some(path), Ok(windows)) = (&p.executable_path, std::env::var("SystemRoot")) else {
+            return false;
+        };
+        path.eq_ignore_ascii_case(&format!(r"{windows}\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"))
+    });
+
     if shell == 0
         || (app.parent_process_id != shell && !from_start)
         || app.session_id != shell_process.session_id
-        || !app.executable_path.as_deref().is_some_and(matches)
-        || !app.command_line.as_deref().is_some_and(|line| {
-            let line = line.trim();
-            matches(line)
-                || line
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .is_some_and(matches)
-        })
     {
-        return false;
+        return Err("启动来源不匹配");
     }
-    all.iter()
+    let line = app
+        .command_line
+        .as_deref()
+        .ok_or("无法核实启动参数")?
+        .trim();
+    if !app.executable_path.as_deref().is_some_and(matches)
+        || !(matches(line)
+            || line
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .is_some_and(matches))
+    {
+        return Err("不是无参数启动");
+    }
+    for p in all
+        .iter()
         .filter(|p| p.session_id == app.session_id && p.process_id != pid && p.process_id != shell)
-        .all(|p| {
-            let Some(path) = &p.executable_path else {
-                return false;
-            };
-            if !matches(path) {
-                return p.parent_process_id != pid && !super::official_path(Path::new(path));
+    {
+        let path = p.executable_path.as_deref().ok_or("无法核对其他实例")?;
+        if !matches(path) {
+            if p.parent_process_id == pid || super::official_path(Path::new(path)) {
+                return Err("检测到工作进程或其他版本");
             }
-            p.command_line
-                .as_deref()
-                .and_then(arguments)
-                .is_some_and(|args| {
-                    if p.parent_process_id == pid && args.iter().any(|v| v == "--type=renderer") {
-                        return false;
-                    }
-                    args.iter()
-                        .any(|v| v.starts_with("--type=") || v.starts_with("--user-data-dir="))
-                })
-        })
+            continue;
+        }
+        let args = p
+            .command_line
+            .as_deref()
+            .and_then(arguments)
+            .ok_or("无法核对其他实例参数")?;
+        if p.parent_process_id == pid && args.iter().any(|v| v == "--type=renderer") {
+            return Err("渲染进程已启动");
+        }
+        if !args
+            .iter()
+            .any(|v| v.starts_with("--type=") || v.starts_with("--user-data-dir="))
+        {
+            return Err("已有主实例");
+        }
+    }
+    Ok(())
 }
 
 fn ready(dir: &Path, port: u16) -> bool {
@@ -173,40 +172,89 @@ fn ready(dir: &Path, port: u16) -> bool {
             .all(|name| fs::read_to_string(dir.join(name)).is_ok_and(|v| v == port.to_string()))
 }
 
-fn replace(dir: &Path, port: u16, host: &Installation, pid: u32) -> Result<bool> {
+// 两段时间分别受限。系统时钟变化或停顿也不能使已运行的实例重新获得资格。
+fn timing(detected: Duration, elapsed: Duration, current: Duration) -> Check {
+    if detected >= DISCOVERY {
+        return Err("发现进程过晚");
+    }
+    if elapsed >= VALIDATION || current < detected || current >= DISCOVERY + VALIDATION {
+        return Err("核验超时");
+    }
+    Ok(())
+}
+
+// 在所有慢操作之后再次读取进程树，按同一进程句柄检查窗口和年龄。
+fn validate(
+    dir: &Path,
+    port: u16,
+    host: &Installation,
+    pid: u32,
+    detected: Duration,
+    started: Instant,
+) -> std::result::Result<(OwnedHandle, fs::File), &'static str> {
+    if detected >= DISCOVERY {
+        return Err("发现进程过晚");
+    }
     let mut shell = 0;
     // SAFETY: 仅读取本桌面外壳的进程编号。
     unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut shell) };
-    if shell == 0 || !ready(dir, port) {
-        return Ok(false);
+    if shell == 0 {
+        return Err("系统外壳不可用");
     }
-    // 与安装器和卸载流程互斥，不在替换服务或撤销设置时重开应用。
-    let Ok(lock) = fs::File::options()
+    let lock = fs::File::options()
         .write(true)
         .open(dir.join("install.lock"))
-    else {
-        return Ok(false);
-    };
-    if lock.try_lock().is_err() {
-        return Ok(false);
+        .map_err(|_| "安装锁不可用")?;
+    lock.try_lock().map_err(|_| "正在维护安装")?;
+    if !ready(dir, port) {
+        return Err("开关或端口设置已变更");
     }
-    let query = format!(
-        "SELECT ProcessId,ParentProcessId,SessionId,ExecutablePath,CommandLine FROM Win32_Process WHERE Name='ChatGPT.exe' OR Name='Codex.exe' OR Name='StartMenuExperienceHost.exe' OR ProcessId={shell}"
-    );
-    let Ok(clients) = WMIConnection::new().and_then(|wmi| wmi.raw_query::<Client>(&query)) else {
-        return Ok(false);
-    };
-    if !eligible(&clients, pid, shell, &host.exe)
-        || !locate().is_ok_and(|v| v.exe == host.exe)
-        || release::compatible(&host.version).is_err()
-        || TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err()
-    {
-        return Ok(false);
+    if !locate().is_ok_and(|v| v.exe == host.exe) || release::compatible(&host.version).is_err() {
+        return Err("客户端版本或路径已变更");
     }
-    let Some(handle) = open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE) else {
-        return Ok(false);
-    };
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|_| "联动端口被占用")?;
+    let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).ok_or("无法取得新进程句柄")?;
     let raw = handle.as_raw_handle();
+    if image(raw).as_ref() != Some(&host.exe) || !main_app(raw) {
+        return Err("应用标识或路径不匹配");
+    }
+    let snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
+    eligible(&snapshot.clients, pid, shell, &host.exe)?;
+    // SAFETY: 回调只读窗口归属，保留已显示或核验失败的进程。
+    if unsafe { EnumWindows(Some(check_window), pid as LPARAM) } == 0 {
+        return Err("窗口已显示或无法核验");
+    }
+    let current = age(raw).ok_or("无法核对创建时间")?;
+    timing(detected, started.elapsed(), current)?;
+    Ok((handle, lock))
+}
+
+// 仅保存最近一次结果，参数、目录、端口和会话信息不写入文件。
+fn record(dir: &Path, detected: Option<Duration>, elapsed: Duration, reason: &str) {
+    let timestamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ms = detected
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|| "未知".to_string());
+    let detail = format!(
+        "{timestamp} · 发现 {ms} ms · 核验 {} ms · {reason}",
+        elapsed.as_millis()
+    );
+    let _ = crate::storage::atomic_write(&dir.join(LAST_LAUNCH), detail.as_bytes());
+}
+
+/// 最近一次冷启动判定，独立于持续刷新的连接状态。
+pub fn last_launch(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(LAST_LAUNCH))
+        .ok()
+        .map(|v| v.chars().take(160).collect())
+}
+
+fn replace(dir: &Path, port: u16, host: &Installation, pid: u32, raw: HANDLE) -> Result<bool> {
+    let started = Instant::now();
+    let detected = age(raw);
     let Some(parent) = host.exe.parent() else {
         return Ok(false);
     };
@@ -217,16 +265,26 @@ fn replace(dir: &Path, port: u16, host: &Installation, pid: u32) -> Result<bool>
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: 再次按同一进程句柄核实包、映像、窗口和时限。任何不确定情况都保留原进程。
-    if image(raw).as_ref() != Some(&host.exe)
-        || !main_app(raw)
-        || !ready(dir, port)
-        || unsafe { EnumWindows(Some(check_window), pid as LPARAM) } == 0
-        || !recent(raw)
-    {
-        return Ok(false);
+    let result = detected
+        .ok_or("无法核对创建时间")
+        .and_then(|age| validate(dir, port, host, pid, age, started));
+    let elapsed = started.elapsed();
+    match result {
+        Err(reason) => {
+            record(dir, detected, elapsed, &format!("跳过 · {reason}"));
+            Ok(false)
+        }
+        Ok((handle, _lock)) => {
+            let result = restart(&handle, &mut command);
+            let reason = match &result {
+                Ok(true) => "已带主题参数重开，等待连接",
+                Ok(false) => "跳过 · 进程已退出或无法结束",
+                Err(e) => e.as_str(),
+            };
+            record(dir, detected, elapsed, reason);
+            result
+        }
     }
-    restart(&handle, &mut command)
 }
 
 // 等待原进程确实退出再传入参数，避免单实例锁将启动请求转回旧进程。
@@ -246,21 +304,44 @@ fn restart(handle: &OwnedHandle, command: &mut Command) -> Result<bool> {
 }
 
 impl StartMenu {
+    /// 已连接或处于冷却期时只记住现有进程，避免下一轮将其视为新启动。
+    pub fn baseline(&mut self) {
+        self.previous = snapshot();
+    }
+
+    // 先保留新基线，已检测或已有的实例都不再重试。
+    fn arrivals(&mut self, next: Option<HashSet<u32>>) -> Vec<u32> {
+        let old = std::mem::replace(&mut self.previous, next);
+        match (old, &self.previous) {
+            (Some(old), Some(now)) => now.difference(&old).copied().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// 检查新出现的进程。只有匹配官方程序时才执行完整核验。
     pub fn poll(&mut self, dir: &Path, port: u16, host: &Installation) -> Result<bool> {
-        let next = snapshot();
-        let old = std::mem::replace(&mut self.previous, next);
-        let (Some(old), Some(now)) = (old, &self.previous) else {
-            return Ok(false);
-        };
-        for &pid in now.difference(&old) {
+        for pid in self.arrivals(snapshot()) {
             let Some(handle) = open(pid, 0) else { continue };
             let raw = handle.as_raw_handle();
-            if image(raw).as_ref() == Some(&host.exe)
-                && main_app(raw)
-                && recent(raw)
-                && replace(dir, port, host, pid)?
+            if image(raw).as_ref() != Some(&host.exe) {
+                continue;
+            }
+            // 不让子进程或带联动标记的重开进程覆盖最近一次主进程判定。
+            let Some(args) = command_line(raw).as_deref().and_then(arguments) else {
+                record(dir, age(raw), Duration::ZERO, "跳过 · 无法读取启动参数");
+                continue;
+            };
+            if args
+                .iter()
+                .any(|a| a.starts_with("--type=") || a == super::MAIN_MARKER)
             {
+                continue;
+            }
+            if !args.is_empty() {
+                record(dir, age(raw), Duration::ZERO, "跳过 · 带有自定义启动参数");
+                continue;
+            }
+            if replace(dir, port, host, pid, raw)? {
                 return Ok(true);
             }
         }
@@ -285,8 +366,53 @@ mod tests {
     }
 
     #[test]
+    fn quick_reopen_between_connection_checks_is_seen_once() {
+        let mut menu = StartMenu::default();
+        assert!(menu.arrivals(Some(HashSet::from([1, 42]))).is_empty());
+        assert_eq!(menu.arrivals(Some(HashSet::from([1, 43]))), [43]);
+        assert!(menu.arrivals(Some(HashSet::from([1, 43]))).is_empty());
+        assert!(menu.arrivals(None).is_empty());
+        assert!(menu.arrivals(Some(HashSet::from([1, 44]))).is_empty());
+    }
+
+    #[test]
+    fn discovery_and_validation_have_separate_deadlines() {
+        let ms = Duration::from_millis;
+        assert!(timing(ms(470), ms(50), ms(520)).is_ok());
+        assert_eq!(timing(ms(500), ms(1), ms(501)), Err("发现进程过晚"));
+        for (seen, elapsed, now) in [(100, 400, 500), (100, 20, 900), (100, 1, 99)] {
+            assert_eq!(timing(ms(seen), ms(elapsed), ms(now)), Err("核验超时"));
+        }
+    }
+
+    #[test]
+    fn decision_survives_connection_status_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(last_launch(dir).is_none());
+        record(
+            dir,
+            Some(Duration::from_millis(73)),
+            Duration::from_millis(8),
+            "跳过 · 已有主实例",
+        );
+        fs::write(dir.join("status"), "等待 ChatGPT 启动").unwrap();
+        assert!(
+            last_launch(dir)
+                .unwrap()
+                .ends_with("发现 73 ms · 核验 8 ms · 跳过 · 已有主实例")
+        );
+        record(dir, None, Duration::ZERO, "跳过 · 无法核对创建时间");
+        assert!(
+            last_launch(dir)
+                .unwrap()
+                .ends_with("跳过 · 无法核对创建时间")
+        );
+    }
+
+    #[test]
     fn only_bare_shell_launch_without_an_existing_main() {
-        let check = |list: &[Client]| eligible(list, 42, 1, Path::new(EXE));
+        let check = |list: &[Client]| eligible(list, 42, 1, Path::new(EXE)).is_ok();
         let mut list = vec![client(1, 0, ""), client(42, 1, "")];
         assert!(check(&list));
         for args in [
@@ -314,6 +440,13 @@ mod tests {
         assert!(!check(&list));
         list[2] = client(51, 42, "--type=renderer");
         assert!(!check(&list));
+        assert_eq!(
+            eligible(&list, 42, 1, Path::new(EXE)),
+            Err("渲染进程已启动")
+        );
+        list[2] = client(51, 42, "--type=crashpad-handler");
+        list.push(client(52, 51, "--type=crashpad-handler"));
+        assert!(check(&list));
         list[2].executable_path = Some(r"C:\bin\codex.exe".into());
         assert!(!check(&list));
         list[2].executable_path = None;
@@ -336,6 +469,43 @@ mod tests {
         assert!(!ready(dir, 43211));
         fs::remove_file(dir.join("enabled")).unwrap();
         assert!(!ready(dir, 43210));
+    }
+
+    #[test]
+    #[ignore = "仅在显式诊断时只读计时，不启动、连接或关闭真实客户端"]
+    fn measure_shell_snapshot() {
+        let mut shell = 0;
+        // SAFETY: 仅读取系统外壳的进程编号。
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut shell) };
+        assert_ne!(shell, 0);
+        let mut times = Vec::new();
+        let mut reason = Ok(());
+        for _ in 0..5 {
+            let start = Instant::now();
+            let host = locate().unwrap();
+            let tree = capture(Some(shell)).unwrap();
+            assert!(tree.clients.iter().any(|p| p.process_id == shell));
+            let app = tree
+                .clients
+                .iter()
+                .find(|p| {
+                    p.executable_path.as_deref().map(Path::new) == Some(host.exe.as_path())
+                        && p.command_line
+                            .as_deref()
+                            .and_then(arguments)
+                            .is_some_and(|args| args.is_empty())
+                })
+                .expect("需要已从原版图标普通启动的窗口");
+            let h = open(app.process_id, 0).unwrap();
+            assert!(main_app(h.as_raw_handle()));
+            reason = eligible(&tree.clients, app.process_id, shell, &host.exe);
+            times.push(start.elapsed().as_micros());
+        }
+        eprintln!("只读核验耗时（微秒）{times:?}，当前实例判定 {reason:?}");
+        assert!(matches!(
+            reason,
+            Err("渲染进程已启动" | "检测到工作进程或其他版本")
+        ));
     }
 
     #[test]
@@ -374,7 +544,7 @@ mod tests {
         };
         let mut original = fixture().env(KEY, "idle").spawn().unwrap();
         let handle = open(original.id(), PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).unwrap();
-        assert!(recent(handle.as_raw_handle()));
+        assert!(age(handle.as_raw_handle()).is_some());
         let started = restart(&handle, fixture().env(KEY, tmp.path())).unwrap();
         assert!(started && original.wait().unwrap().success());
         let until = Instant::now() + Duration::from_secs(3);

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     env,
     net::{Ipv4Addr, Ipv6Addr},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -7,7 +7,6 @@ use std::{
     process, ptr, slice,
 };
 
-use serde::Deserialize;
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LocalFree, WAIT_TIMEOUT},
     NetworkManagement::IpHelper::{
@@ -19,11 +18,11 @@ use windows_sys::Win32::{
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     UI::Shell::CommandLineToArgvW,
 };
-use wmi::WMIConnection;
 
 use crate::{Result, target::Target};
 mod launch;
-pub use launch::StartMenu;
+mod processes;
+pub use launch::{StartMenu, last_launch};
 
 const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 const MISSING: &str = "未找到 Microsoft Store 安装的 OpenAI.Codex，请确认已安装桌面版。";
@@ -235,23 +234,6 @@ impl Instance {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Process {
-    process_id: u32,
-    parent_process_id: u32,
-    session_id: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Client {
-    process_id: u32,
-    session_id: u32,
-    executable_path: Option<String>,
-    command_line: Option<String>,
-}
-
 // 用系统规则拆分带引号和空格的参数，拒绝无法识别的命令行。
 fn arguments(line: &str) -> Option<Vec<String>> {
     if line.is_empty() {
@@ -361,29 +343,20 @@ pub(crate) fn find_instance(
     target: Target,
     profile: &Path,
 ) -> Result<Option<Instance>> {
-    let connection = WMIConnection::new().map_err(|_| QUERY)?;
-    let all: Vec<Process> = connection
-        .raw_query("SELECT ProcessId, ParentProcessId, SessionId FROM Win32_Process")
-        .map_err(|_| QUERY)?;
-    let processes: HashMap<_, _> = all.into_iter().map(|p| (p.process_id, p)).collect();
+    let snapshot = processes::capture(None)?;
     let mut id = process::id();
-    let session = processes.get(&id).ok_or(QUERY)?.session_id;
     let mut parents = HashSet::new();
-    while let Some(p) = processes.get(&id) {
+    while let Some(&parent) = snapshot.parents.get(&id) {
         if !parents.insert(id) {
             break;
         }
-        id = p.parent_process_id;
+        id = parent;
     }
-    let apps: Vec<Client> = connection.raw_query(
-        "SELECT ProcessId, SessionId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='ChatGPT.exe' OR Name='Codex.exe'"
-    ).map_err(|_| QUERY)?;
     let mut found = None;
-    for app in apps {
-        if app.session_id != session
-            || !app
-                .executable_path
-                .is_some_and(|s| s.eq_ignore_ascii_case(&exe.to_string_lossy()))
+    for app in snapshot.clients {
+        if !app
+            .executable_path
+            .is_some_and(|s| s.eq_ignore_ascii_case(&exe.to_string_lossy()))
         {
             continue;
         }

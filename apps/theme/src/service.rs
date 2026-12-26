@@ -342,7 +342,7 @@ fn clear(instance: &Instance, owner: &str) {
 }
 
 fn repair(dir: &Path, port: u16) -> Result<()> {
-    // WMI 与 Shell 的 COM 单元分开，修复只触及安装时已备份的入口。
+    // Shell 使用独立 STA 线程，修复只触及安装时已备份的入口。
     thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -394,7 +394,7 @@ pub fn run(folder: &Path) -> Result<()> {
     storage::atomic_write(&dir.join("owner"), owner.as_bytes())
         .map_err(|_| "无法写入本轮服务标记。")?;
     let mut target: Option<Instance> = None;
-    let mut waiting = None;
+    let mut host = None;
     let mut menu = windows::StartMenu::default();
     let mut cooldown = Instant::now();
     let mut last = String::new();
@@ -435,30 +435,32 @@ pub fn run(folder: &Path) -> Result<()> {
         if target.as_ref().is_some_and(|client| !client.running()) {
             next = Instant::now();
         }
-        let mut busy = false;
         if next <= Instant::now() {
             let mut delay = 3;
             let mut healthy = false;
             let status = (|| -> Result<&str> {
                 if !target.as_ref().is_some_and(Instance::running) {
                     target = None;
-                    delay = 5;
+                    // 刚重开时端口可能还没绑定，短暂加快连接检查，避免首屏等满五秒。
+                    delay = if Instant::now() < cooldown { 0 } else { 5 };
                     target = if let Some(edge) = fixture.as_ref() {
                         if !edge.running() {
                             return Ok("等待测试窗口");
                         }
                         Some(Instance::attach(edge.pid, port)?)
                     } else {
-                        let host = windows::locate()?;
-                        controls.host.clone_from(&host.version);
+                        host = None;
+                        let current = windows::locate()?;
+                        controls.host.clone_from(&current.version);
                         release::compatible(&controls.host)?;
-                        let app = windows::existing(&host.exe, Target::Main)?;
+                        // 保留已核实的主程序路径。即使本轮遇到普通窗口，也能观察接下来的快速重开。
+                        let current = host.insert(current);
+                        let app = windows::existing(&current.exe, Target::Main)?;
                         if app.as_ref().is_some_and(|v| v.port != port) {
                             return Err(
                                 "客户端使用了其他安装的端口，请从本次配置的入口重新打开。".into()
                             );
                         }
-                        waiting = app.is_none().then_some(host);
                         app
                     };
                 }
@@ -466,15 +468,17 @@ pub fn run(folder: &Path) -> Result<()> {
                     healthy = true;
                     return Ok("等待 ChatGPT 启动");
                 };
-                delay = 3;
+                delay = if Instant::now() < cooldown { 0 } else { 3 };
                 let ids = pages(client)?;
                 if ids.is_empty() {
                     return Ok("等待 ChatGPT 窗口");
                 }
                 // 面板打开时及时保存选择，关闭后恢复低频保活。
-                if apply(client, &ids, &owner, &dir, &mut catalog, &mut controls)? {
-                    delay = 0;
-                }
+                delay = if apply(client, &ids, &owner, &dir, &mut catalog, &mut controls)? {
+                    0
+                } else {
+                    3
+                };
                 if health {
                     crate::diagnostics::probe(client, &dir, port)?;
                     healthy = true;
@@ -493,12 +497,7 @@ pub fn run(folder: &Path) -> Result<()> {
                 health = false;
             }
             let mut message = status.map(str::to_owned).unwrap_or_else(|e| {
-                // 冷启动恰好落在两次采样之间时，保留已有基线完成最后一次核验。
-                busy = e == windows::MAIN_BUSY;
-                if !busy {
-                    waiting = None;
-                }
-                if busy {
+                if e == windows::MAIN_BUSY {
                     "等待普通启动的 ChatGPT 完全退出后重开".into()
                 } else {
                     e
@@ -513,19 +512,22 @@ pub fn run(folder: &Path) -> Result<()> {
             }
             next = Instant::now() + Duration::from_secs(delay);
         }
-        // 仅空闲时短轮询。真实客户端已连接、测试窗口、普通窗口和维护阶段均不接管。
-        if let Some(host) = &waiting
+        // 已有受管窗口时只更新进程编号基线。普通窗口退出后无需等到下一次连接检查。
+        if let Some(host) = &host
             && fixture.is_none()
             && !health
-            && cooldown <= Instant::now()
             && dir.join("start-menu").is_file()
         {
+            if target.is_some() || cooldown > Instant::now() {
+                menu.baseline();
+                thread::sleep(Duration::from_millis(350));
+                continue;
+            }
             match menu.poll(&dir, port, host) {
                 Ok(false) => {}
                 result => {
                     cooldown = Instant::now() + Duration::from_secs(10);
                     next = Instant::now() + Duration::from_millis(700);
-                    waiting = None;
                     if let Err(message) = result {
                         let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
                         last = message;
@@ -537,9 +539,6 @@ pub fn run(folder: &Path) -> Result<()> {
         } else {
             menu = windows::StartMenu::default();
             thread::sleep(Duration::from_millis(350));
-        }
-        if busy {
-            waiting = None;
         }
     }
     if let Some(client) = target.as_ref() {

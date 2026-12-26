@@ -22,6 +22,7 @@
 ### 安装与诊断
 
 - `cargo test --locked -p codex-theme --lib windows::launch` 检查无参数启动、旧实例、独立配置、渲染进程、来源、开关和端口。仅用测试进程自身启动的子进程验证退出和重开，禁止对日常客户端进行冷启动实验。
+- `cargo test --locked -p codex-theme --lib windows::` 还覆盖原生命令行读取、返回范围校验、快速重开、分段时限及最近判定。仅在明确需要诊断已有普通窗口时，执行 `cargo test --locked -p codex-theme --lib windows::launch::tests::measure_shell_snapshot -- --ignored --nocapture` 只读测量五轮进程树核验，预期因渲染或工作进程已存在而跳过。此项不连接调试端口，不执行重启。
 - 另在独立 Windows 测试用户下核对原版入口。安装后开启联动，确认开始菜单仅一个官方 ChatGPT 图标，完全退出后等待服务空闲，再点该图标并用独立终端执行 verify。核对 mode 为 theme、默认配置及单个主实例。依次验证已有窗口、关闭联动、修复、卸载与重装，不应自动补建图标。
 
 - `cargo test --locked -p codex-theme --lib` 在临时目录生成指向虚构商店版本的快捷方式，验证多位置发现、重名保护、用户自行替换、巡检、修复、回滚与卸载。保留依赖真实入口的手动测试为忽略项。

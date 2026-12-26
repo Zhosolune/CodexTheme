@@ -105,7 +105,7 @@ fn icon_for(exe: &Path, light: bool) -> Result<Vec<u8>> {
     Ok(icon)
 }
 
-// 初始化和释放都在同一线程上执行，避免与负责 WMI 的工作线程共用 COM 单元。
+// 在同一线程上初始化和释放 Shell 的 COM 单元。
 pub struct Apartment;
 impl Apartment {
     /// 在当前线程进入快捷方式所需的 COM 单元。

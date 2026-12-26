@@ -75,6 +75,7 @@ pub fn status(root: &Path) -> Value {
     let dir = folder.join("resident");
     json!({"installedVersion":deployment::installed_version(root),"safeMode":dir.join("safe-mode").is_file(),
         "startMenu":dir.join("start-menu").is_file(),
+        "lastLaunch":crate::windows::last_launch(&dir),
         "autoCheck":dir.join("auto-check").is_file(),"configured":!release::REPOSITORY.is_empty(),
         "backup":folder.join(deployment::BACKUP).is_file(),"lastUpdate":last(&dir)})
 }
