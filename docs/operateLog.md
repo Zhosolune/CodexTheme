@@ -1,5 +1,13 @@
 # 操作记录
 
+## 2026-12-27 04:34 · 新增、重构 · GitHub 分发与维护
+
+- 目标是保持离线安装、原生常驻与个人数据隔离，支持发行检查、在线升级、上一版回退、宿主保护、安全模式及 Agent 维护。
+- `apps/theme/src/{deployment,registration,changes,setup}.rs` 提取安装事务，按白名单备份、恢复，复用安装锁，校验目标版本和窗口样式。`apps/theme/src/{release,https,maintenance,controls,service,service_main,diagnostics,windows,lib}.rs`、`apps/theme/src/panel.mjs` 接入发布策略、维护界面和 CLI。`apps/theme/Cargo.toml`、`Cargo.lock` 复用 SHA-256、URL 与 WinHTTP。
+- `scripts/package.ps1`、`.github/workflows/windows.yml` 拆出程序及字体更新包。`tests/{host,service-ui}.mjs` 验证隔离窗口、更新说明、安全模式和配置恢复。`README.md`、`docs/{Agent维护.md,CodexTheme.txt,testing.md}` 补充用户和 Agent 操作、验证及发行条件。
+- 已测试。Rust 常规 28 项、核心脚本 22 项、静默 UI 8 组、格式与 Clippy 均通过。沙箱内端口归属查询受限，单项及完整回归在沙箱外隔离通过。x64 打包及交付检验 3 项通过，含完整载荷备份还原、分包摘要和字体复用、临时目录发布版 CLI JSON 与错误码。模拟发行、注册和验活失败，不接入个人环境。
+- 待测试。发布仓库未配置，默认离线，尚需实际 GitHub 不可变 Release 联调及全新 Windows 用户交互式安装、升级、回退和卸载。明确不兼容清单暂空，拦截使用测试样本验证。未操作日常客户端、常驻服务或远程仓库。
+
 ## 2026-12-27 04:09 · 修改 · 修复 Mermaid 默认节点文字与底色相同
 
 - `packages/theme-core/theme.mjs` 在主题指定强调色时，用低优先级的 `--mermaid-node-color` 单独设置默认节点底色，兼顾强调文字和图表正文。保留全局强调色、显式图表样式与主题包格式。

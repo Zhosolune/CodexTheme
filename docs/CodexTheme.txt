@@ -18,6 +18,13 @@ Codex Theme · Windows 当前用户安装版
 .\CodexThemeService.exe verify | Out-Host
 doctor 检查安装环境和启动入口，verify 还会检查主窗口中的面板和实际生效的样式。主动切到官方外观时显示官方模式。
 退出码 0 表示通过或仅有提示，1 表示异常，2 表示参数错误。若提示入口缺失，运行安装器选择「更新或修复」。
-安装器检测到安装或更新失败时会尝试恢复本轮修改。强制退出或断电会丢失此次恢复快照。
+外观面板显示版本、更新说明和客户端兼容提示。默认关闭自动检查，未配置 GitHub 仓库时请使用离线安装包。
+自动检查只读取版本信息。点击「立即更新」后校验程序，按需下载字体，重启主题服务并验活。客户端保持运行。
+诊断个人主题问题时选择「进入安全模式」。设置保留到手动退出，退出后恢复主题与字体。面板打不开时运行以下命令。
+.\CodexThemeService.exe safe-mode on --json | Out-Host
+.\CodexThemeService.exe safe-mode off --json | Out-Host
+安装器检测到失败会尝试还原文件、入口及原运行状态。完整安装更新后可在安装器选择「更新或修复」再选「回退上一版」。
+保留一份程序备份，不覆盖个人选择。强制结束或断电后请重新运行完整安装器修复。
+安装器命令为 install、repair、update、rollback、uninstall。服务另支持 status、check-update、auto-check on/off。命令末尾追加 --json 可供 Agent 读取。
 卸载时还原受管快捷方式，清除未被修改的专用入口及登录启动项。保留 .local/resident/themes 下的个人主题和字体选择。
 请再次完全退出客户端以关闭本次会话已经打开的调试端口。

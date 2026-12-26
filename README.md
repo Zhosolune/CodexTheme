@@ -28,7 +28,17 @@ Set-Location "$env:LOCALAPPDATA\Programs\CodexTheme"
 
 安装器只识别当前用户上述位置的 `ChatGPT.lnk` 和 `Codex.lnk`，跳过只读、非官方目标和带自定义参数的入口，不改写任务栏固定项。后台巡检只维护已接管且仍存在的入口。手动删除后需要重新创建入口时，运行安装器选择「更新或修复」。若两个专用名称都被占用，请先核对同名文件。
 
-安装或更新期间，解压、配置入口或启动新服务失败时，安装器会按写入的相反顺序还原本轮修改，并尝试恢复原先运行中的服务。若文件被其他程序改动或占用，会报告未完成的恢复。快照只在本次安装进程内保留，断电、强制结束安装器或成功升级后的版本回退不在此范围内。
+### 更新、回退与安全模式
+
+- **离线更新**。运行新版本安装器，选择「更新或修复」。默认不联网。未指定 GitHub 发布仓库的构建会在外观面板明确显示离线提示。
+- **在线更新**。已配置仓库时，打开外观面板，点击「检查更新」查看当前版本、最新正式版与纯文本更新说明。勾选「自动检查」后，服务会在启动后及持续运行期间每 24 小时查询一次。取消后停止后续调度，正在进行的请求可正常结束。只有点击「立即更新」或执行更新命令才下载。更新优先复用已校验的字体，仅重启主题服务。官方客户端保持运行。
+- **回退**。更新前在 `.local/previous.zip.sha256` 保存一份带摘要的程序和资源备份。再次运行安装器，选择「更新或修复 → 回退上一版」，或执行安装器的 `rollback --json`。回退成功后消耗这份备份。同一服务程序的修复保留已有备份。残缺安装请使用完整安装包修复。旧开发目录仅备份和替换服务，不支持在线更新。
+- **安全模式**。点击「进入安全模式」暂停个人主题、自定义样式、字体与宽度覆盖，解锁官方设置。模式保持到手动退出。面板无法使用时，在服务目录执行 `.\CodexThemeService.exe safe-mode on --json | Out-Host`，将 `on` 改为 `off` 恢复。安全模式与平时切换基础主题独立，退出后使用原有配置。
+- **宿主兼容性**。诊断和面板会标明 Store 客户端版本。未知版本允许试用，建议执行 `verify`。明确不兼容时暂停注入、安装和入口维护，可运行诊断或卸载。遇到不适配时使用修复了兼容性的完整安装包。
+
+新服务启动时校验常驻锁、新会话标记和目标版本，有受管窗口时检查实际面板及 CSS。未启动客户端或普通入口未联动时只验服务。安装或更新失败后逆序还原文件和入口，并按原运行状态尝试恢复旧服务。遇到文件被外部占用或改动时会报告恢复不完整。备份不含个人主题及选择。断电、强制结束进程不在自动恢复范围内，请用完整安装器修复。
+
+详细命令、JSON 字段和处理顺序见 [AI Agent 安装与排障指南](docs/Agent维护.md)。
 
 ### 对话区宽度
 
@@ -72,10 +82,24 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 node --test tests/core.test.mjs
 node tests/ui.mjs
 ./scripts/package.ps1
-cargo test --locked -p codex-theme --bin CodexTheme-Setup verify_delivery -- --ignored
+cargo test --locked -p codex-theme verify_delivery -- --ignored
 ```
 
 x64 产物位于 `dist/CodexTheme-Setup-x64.exe`。Windows arm64 在对应的 MSVC 主机上构建。请分发脚本生成的安装器，单独构建安装器二进制会缺少内嵌资源。每个仓库有独立的 Cargo.lock 和 Windows 手动构建工作流。GitHub Actions 生成可下载的产物，发布时选用本仓库的产物，不自动创建 Release。
+
+#### 发布在线更新
+
+当前仓库没有绑定发布地址。发行方在 [release.rs](apps/theme/src/release.rs) 固定 `REPOSITORY` 为受控的 `owner/repo`，维护 `OBSERVED`、`BLOCKED` 两份精确的 Store 四段版本列表，提前在构建中启用。前者只表示有适配样本。发布前核对工作区 Cargo 版本，创建对应的正式版标签 `vX.Y.Z`。配置变动需要重新构建，首次接入须安装该构建。
+
+| x64 交付物 | 用途 |
+| --- | --- |
+| `CodexTheme-Setup-x64.exe` | 完整离线安装及 Agent 维护 |
+| `CodexTheme-Update-x64.zip` | 服务、说明、许可和覆盖全部文件的 SHA-256 清单 |
+| `CodexTheme-Fonts-x64.zip` | 清单与本机字体或其许可不匹配时按需下载 |
+
+将三份同一构建的文件原名上传至同一草稿，确认无误再发布为不可变正式 Release。arm64 相应替换文件名后缀。工作流只生成构建产物。在线检查读 [GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，按固定仓库和数字资产 ID [下载发行附件](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。只接受系统证书验证通过的 HTTPS 和一次指向 GitHub 发行文件域的跳转。默认要求不可变发布、架构文件名、唯一资产、长度和 GitHub SHA-256 摘要，解包后再核对版本、架构、白名单和文件摘要。发布权限和 GitHub API 是信任边界，摘要校验不提供独立的作者签名。不要将仓库交给不可信的发布者。
+
+工程参考了船板 [install.mjs](https://github.com/Anarcadia/chuanban-antigravity-theme-patch/blob/main/install.mjs) 的升级锁、程序与个人数据分离、验活及回退流程。运行时使用本项目的原生程序，更新不执行远程脚本。
 
 开发时优先运行[静默分组测试](docs/testing.md)，发布前执行完整回归。跨版本兼容性测试只需交换[主题包](docs/主题包.md)。
 

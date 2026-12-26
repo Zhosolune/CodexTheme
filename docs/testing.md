@@ -22,8 +22,10 @@
 ### 安装与诊断
 
 - `cargo test --locked -p codex-theme --lib` 在临时目录生成指向虚构商店版本的快捷方式，验证多位置发现、重名保护、用户自行替换、巡检、修复、回滚与卸载。保留依赖真实入口的手动测试为忽略项。
-- `cargo test --locked -p codex-theme --bin CodexTheme-Setup` 使用微型内存安装包模拟解压中断及注册失败，覆盖首次安装、常规更新和旧版就地维护。正式打包后再单独执行 README 中的 `verify_delivery`。
+- `cargo test --locked -p codex-theme --lib deployment::` 用微型安装包覆盖新装、旧版就地维护、注册失败、连续更新、修复、失败恢复、主动回退和个人文件保护。`cargo test --locked -p codex-theme --lib release::` 用内存中的 GitHub 响应和资产检查正式版筛选、宿主策略、下载失败、来源与摘要、路径白名单和字体复用。HTTP 跳转策略另见 `https::`。
+- 打包后执行 `cargo test --locked -p codex-theme verify_delivery -- --ignored`。检查实际 EXE 内嵌文件、备份与还原、在线分包的首次加载和字体复用，还在隔离目录调用发布版 JSON 命令，验证开关、参数错误、缺失备份和未配置源。测试不注册入口，不启动真实常驻服务，不访问 GitHub。
 - `node tests/ui.mjs --suite service` 在独立 Edge 中启动测试服务，由另一个测试进程运行正式的只读窗口探针。分别核对主题已应用、样式被禁用、移除主题后回到官方外观，另检查不匹配端口被拒绝。只在测试编译时允许显式指定该测试页与进程。
+- 该分组还核对启动验活的会话和版本、离线面板、模拟更新说明纯文本、未知宿主提示、个人样式进入安全模式和重载后的恢复。测试编译的面板禁用真实网络。实际发布前另在全新 Windows 用户下手工测试安装、升级、回退和卸载，使用已配置的测试仓库验证真实 GitHub 下载。
 
 ### 样式性能与排版兼容
 

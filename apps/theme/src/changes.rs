@@ -21,7 +21,7 @@ const ERROR: &str = "安装文件不可读写，请检查文件占用、权限�
 const CONFLICT: &str = "文件被其他程序修改，已保留现场。";
 
 // 只备份普通文件，避免读取被替换为重解析点或异常过大的安装文件。
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 && m.len() <= 64 * 1024 * 1024 => {
             fs::read(path).map(Some).map_err(|_| ERROR.into())

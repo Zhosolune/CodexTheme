@@ -142,7 +142,8 @@ export async function withHost({headed=false,service=false,edge=false},run){
       assert.ok(service&&!worker,'本轮主题服务只能启动一次');
       const enabled=join(folder,'.local','resident','enabled');
       worker=launch(exe,'service_host',folder,{
-        STUDIO_EDGE_PID:String(server.process().pid),STUDIO_EDGE_PORT:String(port),STUDIO_TEST_PACKAGE:fixture?'1':'0'
+        STUDIO_EDGE_PID:String(server.process().pid),STUDIO_EDGE_PORT:String(port),STUDIO_TEST_PACKAGE:fixture?'1':'0',
+        CODEX_THEME_HEALTH:'1'
       },()=>rm(enabled,{force:true}),8000);
       cleanups.push(worker.close);
       await ready(enabled,worker.child,signal);

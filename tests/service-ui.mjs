@@ -331,6 +331,9 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     console.log('草墨石砚点击至读到新颜色 '+elapsed.toFixed(1)+' ms');
     await saved('4');
     await verify('theme');
+    const owner=await readFile(join(dir,'owner'),'utf8');
+    const version=(await panel.locator('.maintenance strong').innerText()).match(/当前 v([\d.]+)/)[1];
+    assert.equal(await readFile(join(dir,'ready'),'utf8'),owner+' '+version);
     // 模拟外部禁用样式，服务和面板仍在时也必须识别实际失效。
     const disabled=value=>daily.evaluate(flag=>{
       window[Symbol.for('local.codex.theme.studio.sheet')].disabled=flag;
@@ -437,6 +440,35 @@ export async function openClient({folder,browser,startService},{service,hasPacka
       assert.ok(Math.abs(leading-1.74)<.01,'导入主题的回答排版未生效');
       assert.equal(await panel.locator('details summary').textContent(),'我的主题 · 1');
     }
+    // 在已应用个人样式时进入安全模式，重载后仍然隔离，退出后还原。
+    const choiceFile=join(dir,'choice');
+    const prior=await readFile(choiceFile,'utf8');
+    assert.match(await panel.locator('.maintenance strong').innerText(),/当前 v\d+\.\d+\.\d+/);
+    assert.ok(await panel.getByRole('button',{name:'检查更新'}).isDisabled());
+    // 只在当前同步帧展示模拟发行数据，不接入下载进程。说明中的标签必须保持纯文本。
+    const updateView=await daily.evaluate(selected=>{
+      const {panel}=window[Symbol.for('local.codex.theme.studio.sheet')];
+      const root=document.querySelector('[data-codex-theme-studio]').shadowRoot;
+      panel.refresh(selected,{current:'1.0.0',host:'99.0.0.0',compatibility:'unknown',configured:true,auto:true,
+        release:{latest:'1.1.0',notes:'<b>纯文本说明</b>',available:true}});
+      const row=root.querySelector('.maintenance');
+      return [row.innerText.includes('最新 v1.1.0'),row.innerText.includes('尚未验证兼容性'),
+        row.innerText.includes('立即更新'),row.querySelector('input').checked,
+        row.querySelector('.notes').textContent,row.querySelectorAll('b').length];
+    },JSON.parse(prior));
+    assert.deepEqual(updateView,[true,true,true,true,'更新说明\n<b>纯文本说明</b>',0]);
+    await panel.getByRole('button',{name:'进入安全模式'}).click();
+    await color('');
+    await verify('native');
+    assert.equal(await locked.count(),0);
+    assert.equal(await panel.locator('details summary').count(),0);
+    assert.equal(await readFile(choiceFile,'utf8'),prior);
+    await daily.reload();
+    await setup();
+    await panel.getByRole('button',{name:'退出安全模式'}).click({timeout:8000});
+    await color('#ab3366');
+    await verify('theme');
+    assert.equal(await readFile(choiceFile,'utf8'),prior);
     await daily.reload();
     await color('#ab3366');
     await setup();

@@ -46,6 +46,39 @@ function New-ThemeArchive($path,$exe,$prefix,$instructions,$notices) {
     }finally{$zip.Dispose()}
 }
 
+# 两份在线资产均来自本次完整载荷，清单覆盖复用的本地字体。
+function New-UpdateArchives($payload,$dist,$arch,$version) {
+    $manifest = [ordered]@{version=$version;arch=$arch;files=[ordered]@{}}
+    $source = [IO.Compression.ZipFile]::OpenRead($payload)
+    try {
+        foreach ($kind in @('Fonts','Update')) {
+            $path = Join-Path $dist "CodexTheme-$kind-$arch.zip"
+            $stream = [IO.File]::Create($path)
+            try {
+                $zip = [IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create,$true,[Text.Encoding]::UTF8)
+                try {
+                    foreach ($item in $source.Entries) {
+                        if ($item.FullName.StartsWith('assets/fonts/') -ne ($kind -eq 'Fonts')) {continue}
+                        $entry = $zip.CreateEntry($item.FullName)
+                        $inputStream = $item.Open()
+                        try {
+                            $manifest.files[$item.FullName] = (Get-FileHash -InputStream $inputStream -Algorithm SHA256).Hash.ToLowerInvariant()
+                        } finally {$inputStream.Dispose()}
+                        $inputStream = $item.Open()
+                        $outputStream = $entry.Open()
+                        try {$inputStream.CopyTo($outputStream)} finally {$inputStream.Dispose();$outputStream.Dispose()}
+                    }
+                    if ($kind -eq 'Update') {
+                        $writer = [IO.StreamWriter]::new($zip.CreateEntry('manifest.json').Open(),[Text.UTF8Encoding]::new($false))
+                        try {$writer.Write(($manifest | ConvertTo-Json -Compress))} finally {$writer.Dispose()}
+                    }
+                } finally {$zip.Dispose()}
+            } finally {$stream.Dispose()}
+            Get-Item -LiteralPath $path | Select-Object FullName,Length
+        }
+    } finally {$source.Dispose()}
+}
+
 Push-Location -LiteralPath $root
 $previous=$env:THEME_PAYLOAD
 $payload=$null
@@ -61,6 +94,8 @@ try {
     if($LASTEXITCODE -ne 0){throw '主题服务编译失败'}
     $payload=Join-Path $dist ([IO.Path]::GetRandomFileName())
     New-ThemeArchive $payload (Join-Path $bin 'CodexThemeService.exe') '' 'docs/CodexTheme.txt' $notices
+    $version=($metadata.packages | Where-Object name -eq 'codex-theme').version
+    New-UpdateArchives $payload $dist $arch $version
     $env:THEME_PAYLOAD=$payload
     & cargo build --locked --release --target $hostTarget -p codex-theme --bin CodexTheme-Setup
     if($LASTEXITCODE -ne 0){throw '安装程序编译失败'}

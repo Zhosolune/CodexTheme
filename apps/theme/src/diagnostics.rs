@@ -1,6 +1,6 @@
 //! 按需执行的只读诊断。报告不包含端口、窗口内容、个人路径或主题名。
 use crate::{Result, cdp, links, service, target::Target, windows};
-use codex_theme::registration;
+use codex_theme::{maintenance, registration, release};
 use serde::Serialize;
 use std::{ffi::OsString, fs, path::Path, thread};
 use uuid::Uuid;
@@ -13,6 +13,7 @@ struct Check {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Report {
     command: &'static str,
     version: &'static str,
@@ -21,6 +22,9 @@ struct Report {
     mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     windows: Option<usize>,
+    host_version: Option<String>,
+    compatibility: Option<&'static str>,
+    safe_mode: bool,
     checks: Vec<Check>,
 }
 
@@ -32,6 +36,9 @@ impl Report {
             ok: true,
             mode: None,
             windows: None,
+            safe_mode: false,
+            host_version: None,
+            compatibility: None,
             checks: Vec::new(),
         }
     }
@@ -131,6 +138,14 @@ fn configured_port(dir: &Path) -> Option<u16> {
 fn diagnose(root: &Path, verify: bool) -> Report {
     let mut report = Report::new(verify);
     let dir = root.join(".local/resident");
+    report.safe_mode = dir.join("safe-mode").is_file();
+    if report.safe_mode {
+        report.push(
+            "safeMode",
+            "warn",
+            "安全模式已启用，个人主题与样式暂停使用。",
+        )
+    }
     let port = configured_port(&dir);
     let running = registration::service_running(&dir);
     report.check(
@@ -162,7 +177,28 @@ fn diagnose(root: &Path, verify: bool) -> Report {
             return report;
         }
     };
-    report.push("client", "ok", format!("商店客户端 {}", app.version));
+    report.host_version = Some(app.version.clone());
+    report.compatibility = Some(release::compatibility(&app.version));
+    if let Err(reason) = release::compatible(&app.version) {
+        report.push("client", "error", reason);
+        return report;
+    }
+    if report.compatibility == Some("unknown") {
+        report.push(
+            "client",
+            "warn",
+            format!(
+                "商店客户端 {} 尚未验证，异常时请启用安全模式。",
+                app.version
+            ),
+        );
+    } else {
+        report.push(
+            "client",
+            "ok",
+            format!("商店客户端 {} 有适配样本。", app.version),
+        );
+    }
     let Some(port) = port else {
         return report;
     };
@@ -208,6 +244,10 @@ fn diagnose(root: &Path, verify: bool) -> Report {
             if verify && running {
                 match probe(&client, &dir, port) {
                     Ok((count, mode)) => {
+                        if report.safe_mode && mode != "native" {
+                            report.push("safeMode", "error", "窗口尚未进入安全模式，请稍后重试。");
+                            return report;
+                        }
                         report.mode = Some(mode);
                         report.windows = Some(count);
                         report.push(
@@ -244,24 +284,28 @@ fn diagnose(root: &Path, verify: bool) -> Report {
 
 /// 仅显式命令尝试附加父控制台，保持后台启动静默，支持 PowerShell 管道。
 pub(crate) fn command(root: &Path, args: &[OsString]) -> i32 {
-    use windows_sys::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-    };
-    // SAFETY: 不创建窗口，也不替换调用方为管道或重定向提供的有效句柄。
-    unsafe {
-        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        if handle.is_null() || handle as isize == -1 {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+    maintenance::console();
+    let json = args.last().is_some_and(|v| v == "--json");
+    let args = &args[..args.len() - usize::from(json)];
+    let command = args.first().and_then(|v| v.to_str()).unwrap_or("");
+    let usage = "用法  CodexThemeService doctor|verify|status|check-update|safe-mode on/off|auto-check on/off [--json]";
+    let result = match (command, args.len()) {
+        ("doctor" | "verify", 1) => {
+            let report = diagnose(root, command == "verify");
+            println!("{}", report.render(json));
+            return i32::from(!report.ok);
         }
-    }
-    let valid = matches!(args.len(), 1 | 2) && (args.len() == 1 || args[1] == "--json");
-    if !valid || !(args[0] == "doctor" || args[0] == "verify") {
-        println!("用法  CodexThemeService.exe doctor|verify [--json]");
-        return 2;
-    }
-    let report = diagnose(root, args[0] == "verify");
-    println!("{}", report.render(args.len() == 2));
-    i32::from(!report.ok)
+        ("status", 1) => Ok(maintenance::status(root)),
+        ("check-update", 1) => {
+            release::check(release::CURRENT).map(|info| serde_json::json!({"release":info}))
+        }
+        ("auto-check" | "safe-mode", 2) if args[1] == "on" || args[1] == "off" => {
+            maintenance::set(&root.join(".local/resident"), command, args[1] == "on")
+                .map(|_| maintenance::status(root))
+        }
+        _ => return maintenance::report("usage", Err(usage.into()), json),
+    };
+    maintenance::report(command, result, json)
 }
 
 #[test]

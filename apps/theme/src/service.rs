@@ -1,9 +1,10 @@
-use crate::catalog::Catalog;
 use crate::{
     Result, cdp, links, storage,
     target::Target,
     windows::{self, Instance},
 };
+use crate::{catalog::Catalog, controls::Controls};
+use codex_theme::release;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
@@ -188,14 +189,26 @@ fn apply(
     owner: &str,
     dir: &Path,
     catalog: &mut Catalog,
+    controls: &mut Controls,
 ) -> Result<bool> {
-    let selected = selection(dir, catalog);
+    // 安全模式绕过个人配置解析，始终展示未定制的官方外观。
+    let selected = if controls.safe {
+        Selection {
+            choice: "native".into(),
+            last: "4".into(),
+            fonts: BTreeMap::new(),
+            conversation_width: ConversationWidth::default(),
+        }
+    } else {
+        selection(dir, catalog)
+    };
+    let settings = controls.view(dir);
     let update = cdp::expression(owner);
     let request = format!(
         "(()=>{{const result={update};if(!result?.active)return result;
         const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
         if(sheet.panel&&sheet.panel.revision!=={}){{sheet.panel.dispose();delete sheet.panel;}}
-        return sheet.panel?.refresh({})??{{missing:true}};}})()",
+        return sheet.panel?.refresh({},{settings})??{{missing:true}};}})()",
         catalog.revision,
         json!(selected)
     );
@@ -218,7 +231,7 @@ fn apply(
             "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
             if(sheet?.owner!=={})return null;
             if(!sheet.panel)({panel})(sheet,{BUILTINS}.concat({}),{gallery},{typography},{labels},{structure},{reply_tracker},{});
-            return sheet.panel.refresh({});}})()",
+            return sheet.panel.refresh({},{settings});}})()",
             json!(owner),
             json!(catalog.entries()),
             catalog.revision,
@@ -235,6 +248,9 @@ fn apply(
         let Ok(result) = result else { continue };
         if result["request"].is_object() {
             requests.push((page, result["request"].clone()))
+        }
+        if controls.safe {
+            continue;
         }
         if let Some(font) = result["font"].as_str().filter(|s| s.len() < 20) {
             fonts.push((page, font.to_owned()));
@@ -256,6 +272,13 @@ fn apply(
         .map(|(_, choice)| choice)
         .unwrap_or_else(|| selected.clone());
     for (page, op) in requests {
+        if op.get("maintenance").is_some() {
+            controls.request(dir, &op);
+            continue;
+        }
+        if controls.safe {
+            continue;
+        }
         let response = catalog
             .request(page, &op)
             .unwrap_or_else(|e| json!({"error":e}));
@@ -325,7 +348,9 @@ fn repair(dir: &Path, port: u16) -> Result<()> {
             .spawn(|| {
                 let _com = links::Apartment::start()?;
                 let places = links::Locations::current()?;
-                links::maintain(dir, &places, &windows::locate()?.exe, port)
+                let app = windows::locate()?;
+                release::compatible(&app.version)?;
+                links::maintain(dir, &places, &app.exe, port)
             })
             .join()
             .map_err(|_| "检查入口失败")?
@@ -372,9 +397,30 @@ pub fn run(folder: &Path) -> Result<()> {
     let mut last = String::new();
     let mut check = Instant::now() + Duration::from_secs(10);
     let mut warning = false;
-    let mut catalog = Catalog::load(&dir);
+    let mut controls = Controls::new(&dir);
+    let mut catalog = if controls.safe {
+        Catalog::default()
+    } else {
+        Catalog::load(&dir)
+    };
+    let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
+    let ready = format!("{owner} {}", release::CURRENT);
     let mut next = Instant::now();
     while enabled.is_file() {
+        controls.tick(&dir);
+        let safe = dir.join("safe-mode").is_file();
+        if controls.safe != safe {
+            // 变更代次使所有窗口丢弃旧面板、待确认的导入及尚未提交的选择。
+            let revision = catalog.revision + 1;
+            catalog = if safe {
+                Catalog::default()
+            } else {
+                Catalog::load(&dir)
+            };
+            catalog.revision = revision;
+            controls.safe = safe;
+            next = Instant::now();
+        }
         if fixture.is_none() && Instant::now() >= check {
             // 安装或还原期间让出入口文件，防止两个进程同时替换同一个快捷方式。
             if let Ok(_install) = lock(&dir, "install.lock") {
@@ -384,6 +430,7 @@ pub fn run(folder: &Path) -> Result<()> {
         }
         if next <= Instant::now() {
             let mut delay = 3;
+            let mut healthy = false;
             let status = (|| -> Result<&str> {
                 if !target.as_ref().is_some_and(Instance::running) {
                     target = None;
@@ -394,7 +441,10 @@ pub fn run(folder: &Path) -> Result<()> {
                         }
                         Some(Instance::attach(edge.pid, port)?)
                     } else {
-                        let app = windows::existing(&windows::locate()?.exe, Target::Main)?;
+                        let host = windows::locate()?;
+                        controls.host = host.version;
+                        release::compatible(&controls.host)?;
+                        let app = windows::existing(&host.exe, Target::Main)?;
                         if app.as_ref().is_some_and(|v| v.port != port) {
                             return Err(
                                 "客户端使用了其他安装的端口，请从本次配置的入口重新打开。".into()
@@ -404,6 +454,7 @@ pub fn run(folder: &Path) -> Result<()> {
                     };
                 }
                 let Some(client) = target.as_ref() else {
+                    healthy = true;
                     return Ok("等待 ChatGPT 启动");
                 };
                 delay = 3;
@@ -412,11 +463,26 @@ pub fn run(folder: &Path) -> Result<()> {
                     return Ok("等待 ChatGPT 窗口");
                 }
                 // 面板打开时及时保存选择，关闭后恢复低频保活。
-                if apply(client, &ids, &owner, &dir, &mut catalog)? {
+                if apply(client, &ids, &owner, &dir, &mut catalog, &mut controls)? {
                     delay = 0;
+                }
+                if health {
+                    crate::diagnostics::probe(client, &dir, port)?;
+                    healthy = true;
                 }
                 Ok("已连接 · 在 ChatGPT 设置的外观页切换主题")
             })();
+            // 由客户端内的 Agent 启动时，父进程链需等安装器退出才断开，避免互相等待。
+            if health
+                && (healthy
+                    || status
+                        .as_ref()
+                        .is_err_and(|e| e == windows::MAIN_BUSY || e == windows::PARENT_BUSY))
+            {
+                storage::atomic_write(&dir.join("ready"), ready.as_bytes())
+                    .map_err(|_| "无法写入验活记录。")?;
+                health = false;
+            }
             let mut message = status.map(str::to_owned).unwrap_or_else(|e| {
                 if e == windows::MAIN_BUSY {
                     "等待普通启动的 ChatGPT 完全退出后重开".into()
@@ -440,6 +506,7 @@ pub fn run(folder: &Path) -> Result<()> {
     }
     let _ = fs::remove_file(dir.join("status"));
     let _ = fs::remove_file(dir.join("owner"));
+    let _ = fs::remove_file(dir.join("ready"));
     Ok(())
 }
 
@@ -596,7 +663,14 @@ pub fn check_panel(client: &Instance, ids: &[String]) -> Result<()> {
             selected.last = "4".into();
             selected.conversation_width.mode = mode;
             fs::write(dir.join("choice"), json!(selected).to_string()).unwrap();
-            apply(client, ids, &owner, &dir, &mut Catalog::default())?;
+            apply(
+                client,
+                ids,
+                &owner,
+                &dir,
+                &mut Catalog::default(),
+                &mut Controls::default(),
+            )?;
             let info = probe()?;
             eprintln!("设置面板 {info}");
             if info["total"].as_u64().unwrap_or_default() < 23

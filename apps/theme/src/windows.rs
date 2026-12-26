@@ -28,6 +28,7 @@ const MISSING: &str = "未找到 Microsoft Store 安装的 OpenAI.Codex，请确
 const QUERY: &str = "无法核实主题服务进程，请检查 Windows 进程查询权限。";
 pub(crate) const MAIN_MARKER: &str = "--codex-theme-studio-main";
 pub const MAIN_BUSY: &str = "主窗口已在运行，但未开启联动。请等任务结束后完全退出 ChatGPT（含托盘），再从已配置的入口打开。";
+pub const PARENT_BUSY: &str = "正在等待启动程序退出。";
 
 /// 来自当前用户已注册的应用包，排除同名命令行工具。
 pub struct Installation {
@@ -388,7 +389,7 @@ pub(crate) fn find_instance(
             managed_port(app.command_line.as_deref().ok_or(QUERY)?, target, profile)?
         {
             if parents.contains(&app.process_id) {
-                return Err("正在等待启动程序退出。".into());
+                return Err(PARENT_BUSY.into());
             }
             if found.is_some() {
                 return Err("检测到多个匹配实例，无法安全选择窗口。".into());

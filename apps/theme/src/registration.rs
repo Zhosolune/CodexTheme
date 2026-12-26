@@ -10,7 +10,7 @@ use std::{
     fs,
     net::{Ipv4Addr, TcpListener},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
@@ -61,7 +61,11 @@ fn uninstall(dir: &Path, places: &Locations, service: &Path, port: u16) -> Resul
 }
 
 /// 在安装器持有安装目录锁期间配置当前用户入口，失败由外层一起撤销文件和入口。
-pub fn configure(folder: &Path, changes: Option<&mut Changes>) -> Result<()> {
+pub fn configure(
+    folder: &Path,
+    changes: Option<&mut Changes>,
+    version: Option<&str>,
+) -> Result<()> {
     let _com = links::Apartment::start()?;
     let places = Locations::current()?;
     let service = folder.parent().ok_or("找不到安装目录")?.join(SERVICE);
@@ -108,21 +112,22 @@ pub fn configure(folder: &Path, changes: Option<&mut Changes>) -> Result<()> {
         return Err("缺少 CodexThemeService.exe，请重新安装 Codex Theme。".into());
     }
     let app = windows::locate()?;
+    crate::release::compatible(&app.version)?;
     let bytes = port.to_string();
     changes.write(&record, bytes.as_bytes())?;
     links::configure(&dir, &places, &app.exe, port, false, changes)?;
     links::startup(&dir, &places, &service, true, changes)?;
     changes.write(&dir.join("enabled"), bytes.as_bytes())?;
-    launch(folder, true)
+    launch(folder, true, version)
 }
 
 /// 恢复的旧版本可能没有窗口归属标记，仅要求持锁，不重复修改入口。
 pub fn resume(folder: &Path) -> Result<()> {
-    launch(folder, false)
+    launch(folder, false, None)
 }
 
 // 新服务需持锁并写入新的会话标记，避免把初始化中途退出当作安装成功。
-fn launch(folder: &Path, require_owner: bool) -> Result<()> {
+fn launch(folder: &Path, require_owner: bool, version: Option<&str>) -> Result<()> {
     let dir = folder.join("resident");
     let root = folder.parent().ok_or("无法定位安装目录")?;
     if service_running(&dir) {
@@ -134,18 +139,31 @@ fn launch(folder: &Path, require_owner: bool) -> Result<()> {
     }
     let owner = dir.join("owner");
     let previous = fs::read_to_string(&owner).ok();
-    let mut child = Command::new(root.join(SERVICE))
+    let mut command = Command::new(root.join(SERVICE));
+    // 常驻子进程不能持有 Agent 正在等待结束的 JSON 管道。
+    command
         .current_dir(root)
-        .spawn()
-        .map_err(|_| "常驻程序无法启动。")?;
-    for _ in 0..60 {
+        .env_remove("CODEX_THEME_HEALTH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if version.is_some() {
+        command.env("CODEX_THEME_HEALTH", "1");
+    }
+    let mut child = command.spawn().map_err(|_| "常驻程序无法启动。")?;
+    for _ in 0..150 {
         if child.try_wait().is_ok_and(|v| v.is_some()) {
             return Err("常驻程序启动后退出。".into());
         }
         if service_running(&dir)
             && (!require_owner
                 || fs::read_to_string(&owner).is_ok_and(|id| {
-                    previous.as_ref() != Some(&id) && uuid::Uuid::parse_str(&id).is_ok()
+                    previous.as_ref() != Some(&id)
+                        && uuid::Uuid::parse_str(&id).is_ok()
+                        && version.is_none_or(|v| {
+                            fs::read_to_string(dir.join("ready"))
+                                .is_ok_and(|msg| msg == format!("{id} {v}"))
+                        })
                 }))
         {
             return Ok(());
@@ -156,5 +174,5 @@ fn launch(folder: &Path, require_owner: bool) -> Result<()> {
     if child.kill().is_ok() {
         let _ = child.wait();
     }
-    Err("常驻服务启动超时。".into())
+    Err("常驻服务未通过版本与启动验活。".into())
 }

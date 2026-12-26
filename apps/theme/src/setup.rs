@@ -1,28 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use codex_theme::{Result, changes::Changes, links::SERVICE, registration};
+use codex_theme::{
+    Result,
+    deployment::{self, Bundle, FILES},
+    links::SERVICE,
+    maintenance, registration, release,
+};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{Cursor, Read},
     path::{Path, PathBuf},
-    thread,
-    time::Duration,
 };
-use zip::ZipArchive;
 
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
-const FILES: [&str; 9] = [
-    SERVICE,
-    "assets/fonts/GoogleSansCode.ttf",
-    "assets/fonts/GoogleSansFlex.ttf",
-    "assets/fonts/Inter.ttf",
-    "assets/fonts/SarasaMonoSlabSC-Regular.ttf",
-    "assets/fonts/SarasaUiSC-Regular.ttf",
-    "assets/fonts/OFL.txt",
-    "第三方许可.txt",
-    "使用说明.txt",
-];
-
 // 老版就地升级时沿用已有记录。全新安装使用固定的当前用户目录。
 fn location() -> Result<PathBuf> {
     let exe = env::current_exe().map_err(|_| "无法定位安装程序。")?;
@@ -43,66 +33,73 @@ fn location() -> Result<PathBuf> {
     )
 }
 
-// 仅安装编译时内嵌的白名单文件，不接受外部提供的路径。
-fn extract(root: &Path, payload: &[u8], legacy: bool, changes: &mut Changes) -> Result<()> {
-    let err = "安装包不完整或文件不可写。";
-    let mut zip = ZipArchive::new(Cursor::new(payload)).map_err(|_| err)?;
-    if zip.len() != FILES.len() {
-        return Err(err.into());
-    }
-    fs::create_dir_all(root.join("assets/fonts")).map_err(|_| err)?;
-    for name in FILES.iter().rev() {
-        // 旧版程序目录可能也是源码目录，保留其字体、说明和许可文件。
-        if legacy && *name != SERVICE {
-            continue;
-        }
-        let mut bytes = vec![];
-        zip.by_name(name)
-            .map_err(|_| err)?
-            .read_to_end(&mut bytes)
-            .map_err(|_| err)?;
-        changes.write(&root.join(name), &bytes)?;
-    }
-    Ok(())
-}
-
-// 新装或更新失败时先撤销本轮入口和安装文件，再按原运行状态恢复旧服务。
-fn install(
-    root: &Path,
-    payload: &[u8],
-    legacy: bool,
-    register: impl FnOnce(&Path, &mut Changes) -> Result<()>,
-) -> Result<()> {
+// 同一入口处理交互确认和显式 Agent 命令，锁内再次检查状态。
+fn execute(root: &Path, action: &str) -> Result<Value> {
     let folder = root.join(".local");
     let dir = folder.join("resident");
-    let running = registration::service_running(&dir);
-    let mut changes = Changes::default();
-    changes.remove(&dir.join("enabled"))?;
-    let result = (|| {
-        for _ in 0..150 {
-            if !registration::service_running(&dir) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        if registration::service_running(&dir) {
-            return Err("服务仍在退出，请稍后重试。".into());
-        }
-        extract(root, payload, legacy, &mut changes)?;
-        if !legacy {
-            changes.write(&folder.join("installed"), b"1")?;
-        }
-        register(&folder, &mut changes)
-    })();
-    if let Err(error) = result {
-        changes.rollback().map_err(|why| format!("{error} {why}"))?;
-        if running && dir.join("enabled").is_file() {
-            registration::resume(&folder)
-                .map_err(|why| format!("{error} 已还原文件，旧服务恢复失败。{why}"))?;
-        }
-        return Err(format!("{error} 已撤销本次安装变更。"));
+    if action != "install" && !dir.join("port").is_file() && !folder.join("installed").is_file() {
+        return Err("未找到此目录的安装记录。".into());
     }
-    Ok(())
+    let _guard = deployment::lock(root)?;
+    let installed = dir.join("port").is_file();
+    let managed = folder.join("installed").is_file();
+    let legacy = installed && !managed;
+    let old = deployment::installed_version(root);
+    if action == "uninstall" {
+        if !installed && !managed {
+            return Err("未找到此目录的安装记录。".into());
+        }
+        registration::configure(&folder, None, None)?;
+        if managed {
+            for name in FILES {
+                let path = root.join(name);
+                if path.is_file() {
+                    fs::remove_file(path).map_err(|_| "入口已还原，但部分安装文件仍在使用。")?
+                }
+            }
+            fs::remove_file(folder.join("installed")).map_err(|_| "清除安装记录失败。")?;
+        }
+        for name in [
+            "version",
+            deployment::BACKUP,
+            maintenance::WORKER,
+            "resident/last-update",
+        ] {
+            let path = folder.join(name);
+            if path.is_file() {
+                fs::remove_file(path).map_err(|_| "清除维护文件失败。")?
+            }
+        }
+        return Ok(json!({"installedVersion":null}));
+    }
+    if action == "install"
+        && (installed || managed || FILES.iter().any(|name| root.join(name).exists()))
+    {
+        return Err("已安装或安装目录已有同名文件，请核对后使用修复。".into());
+    }
+    if action != "install" && !installed && !managed {
+        return Err("安装状态已经变化。".into());
+    }
+    let next = match action {
+        "update" => maintenance::update(root, None)?,
+        "rollback" => {
+            let backup = deployment::previous(root, legacy)?;
+            deployment::activate(root, &backup, legacy, true)?;
+            backup
+        }
+        "install" | "repair" => {
+            if old.as_deref().and_then(release::version) > release::version(release::CURRENT) {
+                return Err("安装包早于当前版本，请使用新版安装包或执行 rollback。".into());
+            }
+            let package = Bundle::embedded(PAYLOAD)?;
+            deployment::activate(root, &package, legacy, false)?;
+            package
+        }
+        _ => return Err("未知安装操作。".into()),
+    };
+    Ok(
+        json!({"previousVersion":old,"installedVersion":next.version(),"backup":folder.join(deployment::BACKUP).is_file()}),
+    )
 }
 
 fn run() -> Result<()> {
@@ -112,8 +109,7 @@ fn run() -> Result<()> {
     let root = location()?;
     let folder = root.join(".local");
     let dir = folder.join("resident");
-    let installed = dir.join("port").is_file();
-    let legacy = installed && !folder.join("installed").is_file();
+    let installed = dir.join("port").is_file() || folder.join("installed").is_file();
     let prompt=MessageDialog::new().set_title("Codex Theme").set_description(format!(
         "安装位置  {}\n\n安装将添加当前用户登录启动项，备份并调整桌面和开始菜单的 ChatGPT 或 Codex 官方快捷方式。没有可用入口时将创建 ChatGPT (Codex Theme)。通过这些入口启动会开启本机调试端口，其他本机程序也可能访问。仅在可信电脑上使用。不会重启当前客户端。\n\n卸载将还原入口并保留个人主题。",root.display()));
     let action = prompt
@@ -134,47 +130,32 @@ fn run() -> Result<()> {
     if action == "取消" {
         return Ok(());
     }
-    fs::create_dir_all(&dir).map_err(|_| "无法写入安装目录。")?;
-    let guard = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("setup.lock"))
-        .map_err(|_| "安装目录不可写。")?;
-    guard.try_lock().map_err(|_| "已有安装任务。")?;
-    if installed != dir.join("port").is_file() {
-        return Err("安装状态已经变化，请重新打开安装器。".into());
-    }
-    if action == "卸载" {
-        if !installed && !folder.join("installed").is_file() {
-            return Err("未找到此目录的安装记录。".into());
-        }
-        registration::configure(&folder, None)?;
-        if folder.join("installed").exists() {
-            for name in FILES {
-                let path = root.join(name);
-                if path.is_file() {
-                    fs::remove_file(path).map_err(|_| "入口已还原，但部分安装文件仍在使用。")?
-                }
+
+    let command = match action.as_str() {
+        "安装" => "install",
+        "更新或修复" if folder.join(deployment::BACKUP).is_file() => {
+            let choice=MessageDialog::new().set_title("Codex Theme · 版本维护")
+                .set_description("可安装当前安装包，或回退到上次更新前的程序和资源。两种操作都会保留当前个人主题与配置。")
+                .set_buttons(MessageButtons::YesNoCancelCustom("使用安装包".into(),"回退上一版".into(),"取消".into())).show();
+            match choice {
+                MessageDialogResult::Custom(v) if v == "使用安装包" => "repair",
+                MessageDialogResult::Custom(v) if v == "回退上一版" => "rollback",
+                _ => return Ok(()),
             }
-            fs::remove_file(folder.join("installed")).map_err(|_| "清除安装记录失败。")?;
         }
+        "更新或修复" => "repair",
+        "卸载" => "uninstall",
+        _ => return Ok(()),
+    };
+    execute(&root, command)?;
+    if command == "rollback" {
+        message("已回退到上一版，个人主题和配置已保留。");
+        return Ok(());
+    }
+    if command == "uninstall" {
         message("已还原登录启动项和快捷方式。保留的用户主题可在重新安装后使用。");
         return Ok(());
     }
-    if action != "安装" && action != "更新或修复" {
-        return Ok(());
-    }
-    codex_theme::windows::locate()?;
-    if !installed
-        && !folder.join("installed").is_file()
-        && FILES.iter().any(|name| root.join(name).exists())
-    {
-        return Err("安装目录已有同名文件，已停止以免覆盖。".into());
-    }
-    install(&root, PAYLOAD, legacy, |home, changes| {
-        registration::configure(home, Some(changes))
-    })?;
     message(
         "Codex Theme 已启用。若当前窗口未连接，请在方便时完全退出 ChatGPT，再从已配置的桌面或开始菜单入口打开（新建入口名为 ChatGPT (Codex Theme)）。前往设置 → 外观 → Codex Theme 导入主题。",
     );
@@ -189,106 +170,33 @@ fn message(text: &str) {
 }
 
 fn main() {
-    if let Err(err) = run() {
-        message(&err)
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.is_empty() {
+        if let Err(err) = run() {
+            message(&err);
+            std::process::exit(1)
+        }
+        return;
     }
-}
-
-#[test]
-fn reject_empty_payload() {
-    assert!(
-        extract(
-            tempfile::tempdir().unwrap().path(),
-            &[],
-            false,
-            &mut Changes::default()
+    maintenance::console();
+    let json = args.last().is_some_and(|s| s == "--json");
+    let command = args[0].to_str().unwrap_or("");
+    let (name, result) = if args.len() == 1 + usize::from(json)
+        && matches!(
+            command,
+            "install" | "repair" | "update" | "rollback" | "uninstall"
+        ) {
+        (command, location().and_then(|root| execute(&root, command)))
+    } else {
+        (
+            "usage",
+            Err("用法  CodexTheme-Setup install|repair|update|rollback|uninstall [--json]".into()),
         )
-        .is_err()
-    )
+    };
+    std::process::exit(maintenance::report(name, result, json));
 }
 
-// 按正式文件表构造微型安装包，不执行其中的服务程序。
-#[cfg(test)]
-fn test_package() -> Vec<u8> {
-    use std::io::Write;
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for name in FILES {
-        zip.start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(b"new").unwrap();
-    }
-    zip.finish().unwrap().into_inner()
-}
-
-#[test]
-fn restore_fresh_update_and_legacy_after_registration_failure() {
-    for (installed, legacy) in [(false, false), (true, false), (true, true)] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let dir = root.join(".local/resident");
-        let marker = root.join(".local/installed");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("choice"), b"personal").unwrap();
-        if installed {
-            fs::create_dir_all(root.join("assets/fonts")).unwrap();
-            for name in FILES {
-                fs::write(root.join(name), b"old").unwrap();
-            }
-            fs::write(dir.join("enabled"), b"45678").unwrap();
-            if !legacy {
-                fs::write(&marker, b"1").unwrap();
-            }
-        }
-        let err = install(root, &test_package(), legacy, |_, changes| {
-            assert_eq!(fs::read(root.join(SERVICE)).unwrap(), b"new");
-            assert_eq!(
-                fs::read(root.join(FILES[1])).unwrap(),
-                if legacy { b"old" } else { b"new" }
-            );
-            changes.write(&dir.join("enabled"), b"45679")?;
-            changes.write(&dir.join("desktop.original"), b"backup")?;
-            Err("模拟注册失败".into())
-        })
-        .unwrap_err();
-        assert!(err.contains("模拟注册失败"));
-        for name in FILES {
-            if installed {
-                assert_eq!(fs::read(root.join(name)).unwrap(), b"old");
-            } else {
-                assert!(!root.join(name).exists());
-            }
-        }
-        assert_eq!(marker.exists(), installed && !legacy);
-        assert_eq!(
-            fs::read(dir.join("enabled")).ok(),
-            installed.then(|| b"45678".to_vec())
-        );
-        assert_eq!(fs::read(dir.join("choice")).unwrap(), b"personal");
-        assert!(!dir.join("desktop.original").exists());
-    }
-}
-
-#[test]
-fn restore_previous_resources_on_partial_extraction() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    fs::create_dir_all(root.join(".local/resident")).unwrap();
-    fs::write(root.join("使用说明.txt"), b"original").unwrap();
-    fs::create_dir(root.join("assets")).unwrap();
-    fs::create_dir(root.join("assets/fonts")).unwrap();
-    fs::create_dir(root.join("assets/fonts/OFL.txt")).unwrap();
-    assert!(
-        install(root, &test_package(), false, |_, _| panic!(
-            "解压失败应提前返回"
-        ))
-        .is_err()
-    );
-    assert!(!root.join("第三方许可.txt").exists());
-    assert_eq!(fs::read(root.join("使用说明.txt")).unwrap(), b"original");
-    assert!(root.join("assets/fonts/OFL.txt").is_dir());
-}
-
-// 对实际交付的安装器运行正式解包逻辑，只写临时目录，不触发登录项或快捷方式修改。
+// 对实际交付的安装器运行正式解包逻辑，命令测试只在临时目录使用副本。
 #[test]
 #[ignore = "需要先执行 scripts/package.ps1"]
 fn verify_delivery() {
@@ -317,19 +225,61 @@ fn verify_delivery() {
         + 22;
     let temp = tempfile::tempdir().unwrap();
     eprintln!("验证目录 {}", temp.path().display());
-    extract(
-        temp.path(),
-        &image[start..end],
-        false,
-        &mut Changes::default(),
-    )
-    .unwrap();
-    assert!(
-        fs::read(temp.path().join(SERVICE)).unwrap() == fs::read(release.join(SERVICE)).unwrap()
-    );
+    let bundle = Bundle::embedded(&image[start..end]).unwrap();
+    assert!(bundle.file(SERVICE).unwrap() == fs::read(release.join(SERVICE)).unwrap());
     for name in FILES.iter().filter(|n| n.starts_with("assets/")) {
-        assert!(fs::read(temp.path().join(name)).unwrap() == fs::read(root.join(name)).unwrap());
+        assert!(bundle.file(name).unwrap() == fs::read(root.join(name)).unwrap());
     }
+    let cli = temp.path().join(SERVICE);
+    let installer = temp.path().join("setup.exe");
+    fs::write(&installer, image).unwrap();
+    fs::write(&cli, bundle.file(SERVICE).unwrap()).unwrap();
+    let local = temp.path().join(".local");
+    let resident = local.join("resident");
+    fs::create_dir_all(&resident).unwrap();
+    for name in ["port", "enabled"] {
+        fs::write(resident.join(name), b"44000").unwrap()
+    }
+    fs::write(local.join("installed"), b"1").unwrap();
+    fs::write(local.join("version"), release::CURRENT).unwrap();
+    fs::write(resident.join("choice"), b"personal").unwrap();
+    let call = |program: &Path, args: &[&str], code: i32| {
+        let result = std::process::Command::new(program)
+            .current_dir(temp.path())
+            .env("LOCALAPPDATA", temp.path())
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code));
+        let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(data["ok"], code == 0);
+        data
+    };
+    assert_eq!(
+        call(&cli, &["status"], 0)["installedVersion"],
+        release::CURRENT
+    );
+    assert_eq!(call(&cli, &["safe-mode", "on"], 0)["safeMode"], true);
+    assert_eq!(call(&cli, &["safe-mode", "off"], 0)["safeMode"], false);
+    call(&cli, &["safe-mode", "maybe"], 2);
+    call(&installer, &["invalid"], 2);
+    assert!(
+        call(&installer, &["rollback"], 1)["error"]
+            .as_str()
+            .unwrap()
+            .contains("备份")
+    );
+    if release::REPOSITORY.is_empty() {
+        call(&cli, &["check-update"], 1);
+        call(&installer, &["update"], 1);
+        call(&cli, &["auto-check", "on"], 1);
+    } else {
+        assert_eq!(call(&cli, &["auto-check", "on"], 0)["autoCheck"], true);
+    }
+    assert_eq!(call(&cli, &["auto-check", "off"], 0)["autoCheck"], false);
+    assert_eq!(fs::read(resident.join("choice")).unwrap(), b"personal");
+    assert_eq!(fs::read(resident.join("enabled")).unwrap(), b"44000");
     let dir = temp.path().to_path_buf();
     temp.close().unwrap();
     assert!(!dir.exists());

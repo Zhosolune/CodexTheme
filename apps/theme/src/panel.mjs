@@ -25,6 +25,13 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     .row{justify-content:space-between;gap:10px}
     .heading{flex:1 1 175px;gap:4px 10px}
     .actions{gap:10px}
+    .maintenance{padding:12px 16px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+    .maintenance .row{justify-content:flex-start;gap:6px 10px}
+    .maintenance p:not(:empty){margin-top:6px}
+    .maintenance .notes{white-space:pre-wrap;max-height:9em;overflow:auto;user-select:text}
+    .maintenance label{display:flex;align-items:center;gap:5px;cursor:pointer}
+    .maintenance input{margin:0;accent-color:var(--accent)}
+    .maintenance strong{font-size:13px;font-weight:500;flex:auto}
     .official{padding:11px 16px;border-radius:0 0 15px 15px;background:color-mix(in srgb,currentColor 4%,transparent)}
     .intro{flex:1 1 280px;gap:4px 10px}
     h3,p{margin:0}
@@ -209,7 +216,44 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   officialTitle.prepend(lock);
   intro.append(officialTitle,note);
   official.append(intro,native,restore);
-  surface.append(section,official);
+  // 更新说明始终以纯文本展示。只传递枚举操作，安装目标由本地进程重新校验。
+  const maintenance=el('div','','maintenance'),tools=el('div','','row');
+  const versions=el('strong'),compat=el('p'),notice=el('p'),notes=el('p','','notes');
+  notice.setAttribute('role','status');
+  let state;
+  function maintain(maintenance,values={}){
+    if(request)return;
+    request={maintenance,...values};
+    // 请求处理结束后状态可能与上次完全相同，避免留下过期的进度文案。
+    if(maintenance==='update')notice.textContent='正在准备更新…';
+  }
+  const check=action('检查更新',()=>maintain('check'));
+  const update=action('立即更新',()=>maintain('update',{version:state.release.latest}));
+  const safe=action('进入安全模式',()=>maintain('safe-mode',{on:!state.safe}));
+  const automatic=el('label'),auto=el('input');
+  auto.type='checkbox';
+  auto.addEventListener('change',event=>{if(event.isTrusted)maintain('auto-check',{on:auto.checked})});
+  automatic.append(auto,'自动检查');
+  tools.append(versions,check,update,automatic,safe);
+  maintenance.append(tools,compat,notice,notes);
+  surface.append(section,maintenance,official);
+  function showMaintenance(info){
+    if(!info||JSON.stringify(info)===JSON.stringify(state))return;
+    state=info;
+    const {release,safe:paused,host,configured,busy}=info;
+    versions.textContent='当前 v'+info.current+' · 最新 '+(release?'v'+release.latest:'未检查');
+    safe.textContent=paused?'退出安全模式':'进入安全模式';
+    section.hidden=official.hidden=paused;
+    auto.checked=info.auto;
+    auto.disabled=!configured;
+    check.disabled=busy||!configured;
+    update.hidden=!release?.available;
+    update.disabled=busy;
+    compat.textContent=[paused?'安全模式 · 已暂停个人主题和样式，原配置保留。':'',
+      host?'客户端 '+host+(info.compatibility==='unknown'?' · 尚未验证兼容性':' · 有适配样本'):''].filter(Boolean).join(' ');
+    notice.textContent=info.message||(!configured?'此构建未配置发布仓库，可使用离线安装包更新。':'');
+    notes.textContent=release?.notes?'更新说明\n'+release.notes:'';
+  }
   shadow.append(style,surface);
 
   const {textFonts,codeFonts,defaults:fontDefaults,faces,fontCss}=createTypography();
@@ -401,7 +445,8 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     syncOfficial();
   }
   let mountedOnce=false;
-  function refresh(selected){
+  function refresh(selected,info){
+    showMaintenance(info);
     const change={...pending,request};
     request=pending=null;
     if(!change.selection&&JSON.stringify(current)!==JSON.stringify(selected))apply(selected);
