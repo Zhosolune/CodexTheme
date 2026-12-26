@@ -76,17 +76,19 @@ export function createTypography(){
     const ui=textFonts[fonts.ui][1],body=textFonts[fonts.body][1],code=codeFonts[fonts.code][1];
     const meadow=finish==='meadow',editor=meadow?slab:body;
     return `
+      /* 客户端的 font 简写会重置继承值，设置字体时一并恢复 Unicode 默认表情呈现。 */
       :root,body,[data-app-shell-frame],[data-settings-panel]{
+        font-variant-emoji:unicode !important;
         --font-ui-family:${ui} !important;--font-sans:${ui} !important;--default-font-family:${ui} !important;
         --font-code-family:${code} !important;--font-mono:${code} !important;--default-mono-font-family:${code} !important;
         --codex-content-font-family:${body} !important;font-family:${ui} !important}
       :is([data-sidebar-navigation-root],[data-settings-panel],[data-app-shell-titlebar],[role=menu],button,select){font-family:${ui} !important}
       :is([data-markdown-text-style],[data-markdown-text-tone],[data-message-author-role],[data-user-message-bubble],.ProseMirror){
-        font-family:${body} !important;--font-sans:${body} !important}
+        font-family:${body} !important;--font-sans:${body} !important;font-variant-emoji:unicode !important}
       :is([data-composer-input],[data-composer-input] :where(textarea,.ProseMirror)){
-        font-family:${editor} !important;--font-sans:${editor} !important}
+        font-family:${editor} !important;--font-sans:${editor} !important;font-variant-emoji:unicode !important}
       :is(pre,code,kbd,samp,[data-code-block-source],[data-markdown-copy="inline-code"],[data-markdown-copy="code-block"]){
-        font-family:${code} !important}
+        font-family:${code} !important;font-variant-emoji:unicode !important}
       /* 文件路径、汇总和逐文件增删行数共用代码字体，摘要标题与操作按钮保持界面字体。 */
       :where([class~="group/turn-diff-file-row"] button) :is(.text-default,.text-codex-description),
       :where([class~="group/turn-diff-header"],[class~="group/turn-diff-file-row"]) :is(.text-codex-git-added,.text-codex-git-deleted){

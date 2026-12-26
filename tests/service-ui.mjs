@@ -255,6 +255,12 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     assert.match(custom[0],/^"Microsoft YaHei UI"/);
     assert.match(custom[1],/^"Anthropic Serif"/);
     assert.match(custom[2],/^"Sarasa Mono Slab SC"/);
+    const checkEmojiStyle=async expected=>{
+      const styles=await daily.evaluate(()=>Object.fromEntries(['p','li','th','td','h3','code','pre code','.ProseMirror']
+        .map(selector=>[selector,getComputedStyle(document.querySelector(selector)).fontVariantEmoji])));
+      for(const [selector,value] of Object.entries(styles))assert.equal(value,expected,selector+' 的表情呈现方式');
+    };
+    await checkEmojiStyle('unicode');
     assert.equal(await daily.locator('[data-markdown-text-style] p').first().evaluate(el=>
       getComputedStyle(el).fontVariationSettings),'normal','自选字体不继承 Google Sans Flex 的字宽轴');
     assert.match(await daily.locator('.ProseMirror').evaluate(el=>getComputedStyle(el).fontFamily),/^"Sarasa Mono Slab SC"/);
@@ -267,6 +273,7 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     assert.deepEqual(await fonts(),custom);
     await select('切至 ChatGPT 基础主题','');
     assert.ok((await fonts()).every(v=>!v.includes('Anthropic')&&!v.includes('Sarasa')));
+    await checkEmojiStyle('normal');
     await saved('native',state=>state.last==='4');
     await daily.reload();
     assert.equal(await panel.count(),0);

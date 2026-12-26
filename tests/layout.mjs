@@ -5,6 +5,37 @@ import {createFileLabels} from '../packages/theme-core/file-labels.mjs';
 import {createReplyTracker} from '../apps/theme/src/replies.mjs';
 import {watchStructure} from '../apps/theme/src/structure.mjs';
 
+/** 用显式彩色变体作像素基准，同时核对普通符号、中英文与显式文本变体的排版。 */
+export async function checkEmoji(page){
+  const css=createTypography().fontCss({ui:'google',body:'serif',code:'slab'},'meadow');
+  await page.setContent(`<style>
+    @font-face{font-family:"Studio Sarasa Slab";src:url("../../assets/fonts/SarasaMonoSlabSC-Regular.ttf")}
+    body{margin:0;color:black;background:white;font-size:24px;line-height:48px}
+    ${css}
+  </style>
+  <article data-markdown-text-style="assistant-message"><span>✅ ❌ ❎</span>
+    中文 Aa09 ✓ × → ★ ☑ ✔ © ™ ❤ ✔\uFE0F ✔\uFE0E</article>
+  <div data-composer-input><div class="ProseMirror"><span>✅ ❌ ❎</span> 输入 abc 123</div></div>`);
+  await page.evaluate(async()=>{
+    await document.fonts.load('24px "Studio Sarasa Slab"');
+    await document.fonts.ready;
+  });
+  const capture=()=>page.screenshot({clip:{x:0,y:0,width:800,height:96}});
+  const actual=await capture();
+  // 同一位置只改变表情呈现方式，避免不同机器的字体版本和像素取整差异。
+  await page.evaluate(()=>{
+    for(const el of document.querySelectorAll('article,.ProseMirror'))
+      el.style.setProperty('font-variant-emoji','normal','important');
+  });
+  const original=await capture();
+  await page.evaluate(()=>{
+    for(const span of document.querySelectorAll('span'))span.textContent='✅\uFE0F ❌\uFE0F ❎\uFE0F';
+  });
+  const expected=await capture();
+  assert.ok(!original.equals(expected),'更纱 Slab 未复现单色表情');
+  assert.ok(actual.equals(expected),'默认表情应与显式彩色变体一致，其他字形与排版应保持不变');
+}
+
 /** 对照独立 SVG、变更列表和两种原生图标坐标系的实际渲染像素。 */
 export async function checkFileIcons(page){
   await page.setContent(`<style>

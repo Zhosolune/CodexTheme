@@ -1,5 +1,11 @@
 # 操作记录
 
+## 2026-12-27 02:45 修改 · 恢复默认彩色表情
+
+- `packages/theme-core/typography.mjs` 配置字体时使用 `font-variant-emoji: unicode`，避免等距更纱 Slab 抢先绘制单色对勾和叉号。客户端的 `font` 简写会重置继承值，因此在正文、输入和代码区域一并设置。保留原字体顺序及显式变体选择符。
+- `tests/frontend-ui.mjs`、`tests/layout.mjs`、`tests/service-ui.mjs` 新增混排像素对照和主题启停检查，覆盖正文、列表、表格、标题、代码与输入框。
+- 已测试。隔离 Edge 复现后验证三种表情与显式彩色变体像素一致，普通符号及中英文排版保持原样。核心 21 项、Rust 常规 15 项、静默 UI 全部 8 组和 x64 安装包校验通过。未操作日常客户端或替换常驻服务。
+
 ## 2026-12-26 22:39 修改 · 正文文件链接与变更列表共用 SVG 图标
 
 - 修改 `packages/theme-core/file-labels.mjs`、`apps/theme/src/panel.mjs` 和 `apps/theme/src/replies.mjs`。按图案与颜色在页面内按需创建 SVG 符号，助手回答内的工作区文件和变更行共用引用。保留原生图标槽、文件名和交互，沿用回答局部监听处理改名、复用与清理。独立预览继续输出完整图标。
