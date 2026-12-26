@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {checkResidentCss} from './css-performance.mjs';
 
-export const structureMarkers=['framed','rail','menubar','icon','tools','file-label','file-icon','changes','next']
+export const structureMarkers=['framed','rail','menubar','icon','tools','file-label','file-icon','changes','next','reference','glyph','symbols']
   .map(key=>'[data-codex-theme-'+key+']').join(',');
 
 // 统计真实服务在流式输出、菜单变化及文件改名时的文档查询，防止局部更新退回全页扫描。
@@ -13,7 +13,7 @@ async function checkLocalUpdates(fixture){
     const history=turns[0].querySelector('[data-markdown-text-style="assistant-message"]');
     let historyWrites=0;
     const observer=new MutationObserver(changes=>{historyWrites+=changes.length});
-    observer.observe(history,{subtree:true,attributes:true,attributeFilter:['data-codex-theme-next']});
+    observer.observe(history,{subtree:true,childList:true,attributeFilter:['data-codex-theme-next','data-codex-theme-reference','href']});
     const scans=[];
     const original=Document.prototype.querySelectorAll,one=Document.prototype.querySelector;
     Document.prototype.querySelectorAll=function(s){scans.push(s);return original.call(this,s)};
@@ -40,8 +40,52 @@ async function checkLocalUpdates(fixture){
     }
   });
   // CDP 保活可能查询客户端根节点，排除与正文、文件、工具栏及设置无关的查询。
-  assert.deepEqual(result.scans.filter(s=>/markdown|turn-diff|settings|block-actions|svg|menubar|composer-surface/.test(s)),[]);
+  assert.deepEqual(result.scans.filter(s=>/markdown|turn-diff|settings|block-actions|svg|menubar|composer-surface|file-reference|file-icon/.test(s)),[]);
   assert.deepEqual([result.changed,result.kind,result.historyWrites],[true,'code',0]);
+}
+
+// 正文和变更行必须共用图案，标签与原生图标槽仍归客户端管理。
+async function checkReferences(page){
+  const result=await page.evaluate(async()=>{
+    const reply=document.createElement('article');
+    reply.dataset.markdownTextStyle='assistant-message';
+    reply.innerHTML=`<span data-file-reference="true" role="button" tabindex="0" data-prompt-link-href="/src/foo.MJS#L42">
+      <span data-underline-on-hover><span><svg width="16" height="16" viewBox="0 0 16 16" data-user-message-file-icon="workspace"><path d="M0 0h16v16H0z"/></svg></span><span>foo.MJS</span></span>
+      </span><a href="https://example.org/foo.mjs"><svg data-user-message-file-icon="workspace"></svg></a>`;
+    const link=reply.firstElementChild,svg=link.querySelector('svg'),path=svg.firstChild;
+    const row=document.querySelector('[data-studio-file-icon="JS"] use');
+    const original=link.textContent;
+    const id=()=>svg.querySelector('use')?.getAttribute('href');
+    let clicks=0;
+    link.addEventListener('click',()=>clicks++);
+    document.body.append(reply);
+    try{
+      await Promise.resolve();
+      const glyph=svg.querySelector('use');
+      const js=id(),symbol=js&&document.getElementById(js.slice(1));
+      const shared=!!symbol&&symbol.textContent==='JS'&&js===row?.getAttribute('href');
+      const native=getComputedStyle(path).display==='none'&&svg.getBoundingClientRect().width===16;
+      link.click();
+      link.dataset.promptLinkHref='C:/src/example.rs:4:12';
+      await Promise.resolve();
+      const renamed=id()!==js&&svg.querySelector('use')===glyph&&document.getElementById(id().slice(1)).textContent==='R';
+      const text=link.textContent===original&&link.tabIndex===0&&clicks===1;
+      link.removeAttribute('data-file-reference');
+      await Promise.resolve();
+      const restored=!id()&&svg.firstChild===path&&getComputedStyle(path).display!=='none';
+      link.dataset.fileReference='true';
+      link.dataset.promptLinkHref='/other.js';
+      await Promise.resolve();
+      svg.replaceChildren(path);
+      await Promise.resolve();
+      const remounted=id()===js&&svg.querySelectorAll('use').length===1;
+      const ignored=!reply.querySelector('a use');
+      reply.dataset.markdownTextStyle='user-message';
+      await Promise.resolve();
+      return {shared,native,renamed,text,restored,remounted,ignored,removed:!id()};
+    }finally{reply.remove()}
+  });
+  assert.deepEqual(result,{shared:true,native:true,renamed:true,text:true,restored:true,remounted:true,ignored:true,removed:true});
 }
 
 // 同一轮布局同时改变多张表格的宽度，重算次数应与单表接近。
@@ -170,6 +214,7 @@ export async function checkPerformance(page){
     assert.ok(await page.locator('[data-codex-theme-file-label]').count()>0);
     const selectors=await page.evaluate(()=>Array.from(window[Symbol.for('local.codex.theme.studio.sheet')].cssRules,r=>r.cssText).join('\n'));
     checkResidentCss(selectors);
+    await checkReferences(page);
     await checkSurfaces(page);
     await checkTableRecalcs(page);
     assert.match(selectors,/data-codex-theme-next/);
@@ -198,11 +243,20 @@ export async function checkPerformance(page){
     assert.deepEqual(states,[Array(5).fill(true),[false,false,false,true,false],Array(5).fill(true)]);
     const boxes=await fixture.evaluate(({thread,turns,menu})=>{
       const turn=thread.querySelector('.turn');
-      for(let i=0;i<40;i++)turns.push(turn.cloneNode(true));
+      for(let i=0;i<40;i++){
+        const clone=turn.cloneNode(true);
+        clone.querySelector('[data-markdown-text-style="assistant-message"]').insertAdjacentHTML('beforeend',
+          '<span data-file-reference="true" data-prompt-link-href="/src/app.mjs"><svg data-user-message-file-icon="workspace" width="16" height="16"></svg>app.mjs</span>'.repeat(5));
+        turns.push(clone);
+      }
       thread.append(...turns);
       return [...menu.children].map(el=>{const r=el.getBoundingClientRect();return [r.x+20,r.y+r.height/2]});
     });
     await page.waitForTimeout(300);
+    assert.deepEqual(await fixture.evaluate(({turns})=>{
+      const refs=turns.flatMap(turn=>[...turn.querySelectorAll('[data-codex-theme-glyph]')]);
+      return [refs.length,new Set(refs.map(el=>el.getAttribute('href'))).size];
+    }),[200,1]);
     await checkLocalUpdates(fixture);
     const cost=[];
     for(let i=0;i<15;i++){

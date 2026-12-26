@@ -1,8 +1,49 @@
 import assert from 'node:assert/strict';
 import {presets,stylesheet} from '../packages/theme-core/theme.mjs';
 import {createTypography} from '../packages/theme-core/typography.mjs';
+import {createFileLabels} from '../packages/theme-core/file-labels.mjs';
 import {createReplyTracker} from '../apps/theme/src/replies.mjs';
 import {watchStructure} from '../apps/theme/src/structure.mjs';
+
+/** 对照独立 SVG、变更列表和两种原生图标坐标系的实际渲染像素。 */
+export async function checkFileIcons(page){
+  await page.setContent(`<style>
+    body{margin:0;color:#386b4b;background:white}
+    button{padding:0;border:0;background:white;color:inherit}
+    svg{display:block;width:16px;height:16px}
+    main{display:flex;align-items:flex-start}
+  </style><main></main>`);
+  await page.evaluate(`(()=>{
+    const labels=(${createFileLabels})({panel:true}),preview=(${createFileLabels})();
+    const sheet=new CSSStyleSheet();
+    sheet.replaceSync(labels.css);
+    document.adoptedStyleSheets=[sheet];
+    const main=document.querySelector('main');
+    for(const name of ['example.mjs','README.md','code.rs','a.png','demo.bin']){
+      const column=document.createElement('div');
+      for(const source of [preview,labels]){
+        const row=document.createElement('div');
+        row.className='group/turn-diff-file-row';
+        row.innerHTML='<button><span><span class="text-default">'+name+'</span></span></button>';
+        source.sync(document,'',[row]);
+        column.append(row.querySelector('svg'));
+      }
+      for(const size of [16,10]){
+        const link=document.createElement('span');
+        link.dataset.fileReference='true';
+        link.dataset.promptLinkHref='/src/'+name;
+        link.innerHTML='<svg viewBox="0 0 '+size+' '+size+'" data-user-message-file-icon="workspace"><path d="M0 0h10v10H0z"/></svg>';
+        labels.reference(link.firstChild,true);
+        column.append(link.firstChild);
+      }
+      main.append(column);
+    }
+  })()`);
+  const slice=y=>page.screenshot({clip:{x:0,y,width:80,height:16}});
+  const original=await slice(0);
+  assert.ok(!original.equals(await slice(64)),'文件图标为空');
+  for(const y of [16,32,48])assert.ok(original.equals(await slice(y)),'文件图标不一致，位置 '+y);
+}
 
 /** 用独立预览作参照，比较局部更新后的几何、外边距及选择器权重。 */
 export async function checkAdjacentBlocks(page){

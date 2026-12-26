@@ -1,4 +1,4 @@
-/** 变更卡片专用的本地图标和目录显示，不访问文件系统或加载外部资源。 */
+/** 变更卡片与正文文件引用共用本地图标，不访问文件系统或加载外部资源。 */
 export function createFileLabels({panel=false}={}){
   const rowSelector='[class~="group/turn-diff-file-row"]';
   // 等宽徽标以扩展名分组，特殊文件名优先于扩展名。
@@ -20,27 +20,24 @@ export function createFileLabels({panel=false}={}){
     return glyphs.get(name)??glyphs.get(suffix)??['file','currentColor'];
   }
 
+  const paths={
+    file:'M5 2h6l5 5v11H5z M11 2v5h5M8 11h5M8 14h4',
+    lock:'M4 9h12v9H4z M6 9V6a4 4 0 0 1 8 0v3M10 12v3',
+    image:'M2 3h16v14H2z M2 14l5-5 4 4 3-3 4 4 M13 6h1v1h-1z'
+  };
+  const node=(doc,name)=>doc.createElementNS('http://www.w3.org/2000/svg',name);
   // 仅构造固定的本地 SVG。文件名本身不会拼入标记或样式。
-  function makeIcon(doc,mark,color){
-    const node=name=>doc.createElementNS('http://www.w3.org/2000/svg',name);
-    const svg=node('svg');
-    svg.setAttribute('viewBox','0 0 20 20');
-    svg.setAttribute('aria-hidden','true');
-    svg.setAttribute('data-studio-file-icon',mark);
-    const paths={
-      file:'M5 2h6l5 5v11H5z M11 2v5h5M8 11h5M8 14h4',
-      lock:'M4 9h12v9H4z M6 9V6a4 4 0 0 1 8 0v3M10 12v3',
-      image:'M2 3h16v14H2z M2 14l5-5 4 4 3-3 4 4 M13 6h1v1h-1z'
-    };
+  function draw(svg,mark,color){
+    const doc=svg.ownerDocument;
     if(paths[mark]){
-      const p=node('path');
+      const p=node(doc,'path');
       p.setAttribute('d',paths[mark]);
       p.setAttribute('fill','none');
       p.setAttribute('stroke',color);
       p.setAttribute('stroke-width','1.6');
       svg.append(p);
     }else{
-      const text=node('text');
+      const text=node(doc,'text');
       text.setAttribute('x','10');
       text.setAttribute('y','14.5');
       text.setAttribute('text-anchor','middle');
@@ -50,7 +47,67 @@ export function createFileLabels({panel=false}={}){
       text.textContent=mark;
       svg.append(text);
     }
+  }
+
+  // 同一图案只定义一次。引用节点不含文字，复制文件名时不会混入 JS、TS 等徽标。
+  const symbols=new Map();
+  let library;
+  function symbolId(doc,mark,color){
+    const key=mark+':'+color;
+    if(symbols.has(key))return symbols.get(key);
+    if(!library){
+      library=node(doc,'svg');
+      library.setAttribute('aria-hidden','true');
+      library.setAttribute('data-codex-theme-symbols','');
+      library.style.display='none';
+      doc.body.append(library);
+    }
+    const symbol=node(doc,'symbol');
+    symbol.setAttribute('viewBox','0 0 20 20');
+    draw(symbol,mark,color);
+    let index=symbols.size;
+    do{symbol.id='codex-theme-file-'+index++}while(doc.getElementById(symbol.id));
+    library.append(symbol);
+    symbols.set(key,symbol.id);
+    return symbol.id;
+  }
+
+  // 常驻版两处共用图案。独立预览保留可单独复制的完整 SVG。
+  function makeIcon(doc,mark,color,href){
+    const svg=node(doc,'svg');
+    svg.setAttribute('viewBox','0 0 20 20');
+    svg.setAttribute('aria-hidden','true');
+    svg.setAttribute('data-studio-file-icon',mark);
+    if(panel){
+      const use=node(doc,'use');
+      use.setAttribute('href',href);
+      svg.append(use);
+    }else draw(svg,mark,color);
     return svg;
+  }
+
+  /** 只装饰助手回复的原生文件图标，保留尺寸、交互、文本和原始图形。 */
+  function reference(svg,active){
+    const link=active&&svg.matches('[data-user-message-file-icon="workspace"]')&&svg.closest('[data-file-reference]');
+    const href=link&&link.getAttribute('data-prompt-link-href');
+    const use=svg.querySelector(':scope > [data-codex-theme-glyph]');
+    const name=href&&href.split(/[?#]/,1)[0].replace(/:\d+(?::\d+)?$/,'').split(/[\\/]/).pop();
+    if(!name){
+      use?.remove();
+      svg.removeAttribute('data-codex-theme-reference');
+      return;
+    }
+    const doc=svg.ownerDocument;
+    const id='#'+symbolId(doc,...iconFor(name));
+    if(use?.getAttribute('href')===id)return;
+    const glyph=use??node(doc,'use');
+    glyph.setAttribute('href',id);
+    if(!use){
+      glyph.setAttribute('data-codex-theme-glyph','');
+      glyph.setAttribute('aria-hidden','true');
+      svg.append(glyph);
+      svg.setAttribute('data-codex-theme-reference','');
+    }
   }
 
   // 目录只用于显示。保留 Windows 盘符、UNC 共享和远程 POSIX 根目录，不访问磁盘。
@@ -102,6 +159,9 @@ export function createFileLabels({panel=false}={}){
   const marker=':is([data-studio-file-icon],[data-studio-file-dir])';
   function clear(doc){
     for(const node of doc.querySelectorAll(rowSelector+' '+marker))node.remove();
+    library?.remove();
+    library=null;
+    symbols.clear();
   }
   // 常驻面板只传入发生变化的行，独立预览仍可同步整个文档。
   function sync(doc,previewRoot,rows=doc.querySelectorAll(rowSelector)){
@@ -112,9 +172,10 @@ export function createFileLabels({panel=false}={}){
       const name=file.textContent.trim();
       const [mark,color]=iconFor(name);
       const icon=label.querySelector(':scope > [data-studio-file-icon]');
-      if(icon?.dataset.studioFileIcon!==mark){
+      const href=panel?'#'+symbolId(doc,mark,color):null;
+      if(icon?.dataset.studioFileIcon!==mark||(panel&&icon.firstElementChild?.getAttribute('href')!==href)){
         icon?.remove();
-        file.before(makeIcon(doc,mark,color));
+        file.before(makeIcon(doc,mark,color,href));
       }
       const original=label.querySelector(':scope > .text-codex-description:not([data-studio-file-dir])');
       const {cwd,full}=previewRoot?{cwd:previewRoot}:metadata(file.closest('button'),name);
@@ -135,7 +196,10 @@ export function createFileLabels({panel=false}={}){
   }
   // 装饰节点独立于原始路径，退出主题时直接移除，保留客户端原有文本。
   const withIcon=panel?'[data-codex-theme-file-icon]':':has(> [data-studio-file-icon])';
-  const css=`
+  const css=(panel?`
+    [data-codex-theme-reference] > :not([data-codex-theme-glyph]){display:none!important}
+    [data-codex-theme-glyph]{pointer-events:none!important}
+  `:'')+`
     [data-studio-file-icon]{
       order:-2!important;flex:none!important;align-self:center!important;width:16px!important;height:16px!important;
       pointer-events:none!important;overflow:visible!important
@@ -145,5 +209,5 @@ export function createFileLabels({panel=false}={}){
     ${rowSelector} ${withIcon}{display:flex;align-items:baseline;min-width:0;column-gap:.5em}
     ${rowSelector} ${withIcon} > .text-default{order:-1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   `;
-  return {sync,clear,css,resolvePath,iconFor};
+  return {sync,clear,css,resolvePath,iconFor,reference};
 }

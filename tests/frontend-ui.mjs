@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {presets,stylesheet} from '../packages/theme-core/theme.mjs';
-import {checkAdjacentBlocks,checkMarkdown} from './layout.mjs';
+import {checkAdjacentBlocks,checkFileIcons,checkMarkdown} from './layout.mjs';
 
 export const previewUrl=new URL('./fixtures/client.html',import.meta.url).href;
 
@@ -200,6 +200,7 @@ export async function testLayout(page){
   await checkMarkdown(page);
   await checkReplyLayout(page);
   await checkAdjacentBlocks(page);
+  await checkFileIcons(page);
 }
 
 /** 验证真实预览页面的控件、文件行和各档视口。 */

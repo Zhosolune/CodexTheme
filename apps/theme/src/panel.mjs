@@ -378,7 +378,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     const width=next.conversationWidth??defaultWidth;
     gallery.mark(next.choice);
     for(const [key,button] of personal)button.setAttribute("aria-pressed",String(key===next.choice));
-    if(enabled)stopTracking??=watchStructure(fileLabels,createReplyTracker());
+    if(enabled)stopTracking??=watchStructure(fileLabels,createReplyTracker(fileLabels));
     else {stopTracking?.();stopTracking=null}
     sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):''));
     if(!enabled)fileLabels.clear(document);
