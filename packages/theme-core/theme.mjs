@@ -300,7 +300,21 @@ const flatSide='html[data-codex-window-type="electron"] [data-app-shell-frame][d
 const shell='[data-app-shell-frame][data-app-shell-application-menu-bar="true"]';
 const docked=shell+'[data-app-shell-responsive-sidebar="false"][data-app-shell-sidebar-open="true"]';
 const backing='[data-app-shell-surface-backing="true"]';
-const framed=docked+':has('+backing+')';
+const changeHeader='[class~="group/turn-diff-header"]';
+// 独立预览没有常驻脚本。面板版用等价的结构标记，避免每次焦点变化重新匹配整棵窗口树。
+const standalone={
+  framed:docked+':has('+backing+')',menubar:':has(> [role="menubar"])',icon:':has(svg)',
+  fileLabel:':has(> .text-default):has(> .text-codex-description)',tools:':has(> button)',
+  withIcon:':has(> [data-studio-file-icon])',changes:'[class]:has(> '+changeHeader+')'
+};
+const tracked={
+  framed:docked+'[data-codex-theme-framed]',menubar:'[data-codex-theme-menubar]',
+  // 保持与 :has() 相同的选择器权重，用户自定义 CSS 的覆盖顺序不变。
+  icon:':where([data-codex-theme-icon]):is(button)',
+  fileLabel:'[data-codex-theme-file-label][data-codex-theme-file-label]',
+  tools:':where([data-codex-theme-tools]):is(*,button)',withIcon:'[data-codex-theme-file-icon]',
+  changes:'[class][data-codex-theme-changes]'
+};
 const send=':is([data-composer-trailing-controls],'+input+') .bg-composer-primary:not([data-composer-voice-start])';
 const project='[data-app-action-sidebar-project-row]';
 const thread='[data-app-action-sidebar-thread-row]';
@@ -312,18 +326,14 @@ const reply='[data-markdown-text-style="assistant-message"]';
 const tableRoot='[data-markdown-table]';
 const tableActions=tableRoot+' > [data-block-actions]';
 const codeBar='[data-code-block] > [data-markdown-copy="exclude"]';
-// 只匹配本轮编辑摘要的直接父容器，避免命中普通附件或独立的差异查看器。
-const changeHeader='[class~="group/turn-diff-header"]';
-const changes='[class]:has(> '+changeHeader+')';
 const changeRow='[class~="group/turn-diff-file-row"]';
 const surfaces={
   side:flatSide+',[data-sidebar-navigation-root],aside[data-app-shell-leading-sidebar]',
   project,thread,chat:'[data-app-shell-main-surface="default"],main[data-thread-navigation-content]',
-  bubble,code,changes,input,toolbar,send,menu:popup
+  bubble,code,input,toolbar,send,menu:popup
 };
 // 文字规则只覆盖实际承载内容的节点，不改整个文档或图标字体。
 const typography={
-  changes:`${changes},${changes} :is(button,span:not(.sr-only))`,
   side:`${side} :is(.sidebar-item,[data-app-action-sidebar-section-toggle],label,.profile):not(${project},${thread})`,
   project:`${project},${project} [data-app-action-sidebar-project-label],${project} span`,
   thread:`${thread},${thread} [data-thread-title],${thread} [data-thread-title] [dir]`,
@@ -408,20 +418,20 @@ function inlineBox(fields,outline,finish){
 }
 
 // 只调整文件标签的视觉顺序，复制路径和点击打开文件仍由客户端处理。
-function changeFileLayout(rule,fields){
-  const label=changeRow+' button :is(span,div):has(> .text-default):has(> .text-codex-description)';
+function changeFileLayout(rule,fields,structure){
+  const label=changeRow+' button :is(span,div)'+structure.fileLabel;
   const ellipsis=set('min-width','0')+set('overflow','hidden')+set('white-space','nowrap')+set('text-overflow','ellipsis');
   rule(label,set('display','flex')+set('flex-direction','row')+set('align-items','baseline')+
     set('min-width','0')+set('column-gap','.5em'));
   // 目录先省略，文件名过长时也不能把右侧的统计挤出去。
   rule(label+' > .text-default',ellipsis+set('order','-1')+set('flex','0 0 auto')+set('max-width','calc(100% - .5em)'));
-  rule(label+':has(> [data-studio-file-icon]) > .text-default',set('max-width','calc(100% - 16px - 1em)'));
+  rule(label+structure.withIcon+' > .text-default',set('max-width','calc(100% - 16px - 1em)'));
   rule(label+' > .text-codex-description',ellipsis+set('flex','0 1 auto')+set('font-size','max(10px, calc(1em - 2px))')+
     (fields?.cardPath?'':set('color','color-mix(in srgb, currentColor 60%, transparent)')));
 }
 
 // 行按钮自带底色。只在自定义卡片背景时清空它，避免重复混色。
-function changeStyles(rule,fields,colors){
+function changeStyles(rule,fields,colors,changes){
   const {cardBg,cardHeader,cardTitle,cardFile,cardPath,cardAdded,cardDeleted,cardLine,
     cardHover,cardButton,cardButtonText,opacity=100}=fields;
   const head=changes+' > '+changeHeader;
@@ -449,7 +459,7 @@ function changeStyles(rule,fields,colors){
 }
 
 // 仅匹配 Markdown 表格。保留客户端的滚动容器、列宽和单元格对齐约定。
-function tableStyles(rule,c,f={}){
+function tableStyles(rule,c,f={},structure){
   const {radius=12,borderWidth=1,paddingX=12,paddingY=8,opacity=100,weight='600',font,size}=f;
   const table=tableRoot+' table',cell=table+' > :is(thead,tbody) > tr > :is(th,td)';
   const line=borderWidth+'px solid '+(f.borderColor??c.line??'var(--studio-line, var(--app-color-border, currentColor))');
@@ -471,7 +481,7 @@ function tableStyles(rule,c,f={}){
   rule(tableRoot,set('container-type','inline-size')+set('isolation','isolate'));
   rule(tableActions,set('position','static')+set('display','flex')+set('justify-content','flex-end')+
     set('color',f.tableText??c.text??'inherit'));
-  rule(tableActions+' > :has(> button)',set('background','transparent')+set('box-shadow','none')+
+  rule(tableActions+' > '+structure.tools,set('background','transparent')+set('box-shadow','none')+
     set('border-color','transparent')+set('opacity','1')+set('pointer-events','auto'));
   const roomy=tableRoot+':has(> [data-block-actions]):not(:has(th:nth-child(5)))';
   rule('@container (min-width:560px)',
@@ -481,7 +491,7 @@ function tableStyles(rule,c,f={}){
 }
 
 // 只让一个背景层参与混色，保留前景文字、图标及原有的点击区域。
-function regionStyles(appearance,palette,partial,finish){
+function regionStyles(appearance,palette,partial,finish,structure){
   const colors={...nativeColors,...palette};
   let css='';
   const rule=(selector,styles)=>{if(styles) css+=selector+'{'+styles+'}\n'};
@@ -489,7 +499,7 @@ function regionStyles(appearance,palette,partial,finish){
     if(key==='table') continue;
     const {opacity=100,radius,font,size,color,background,weight,decoration,hoverColor}=fields;
     const format=Object.hasOwn(tags,key);
-    const surface=format?prose+' '+tags[key]+exclude:surfaces[key];
+    const surface=format?prose+' '+tags[key]+exclude:key==='changes'?structure.changes:surfaces[key];
     const shade=k=>tint(colors[k],opacity);
     const bg=k=>set('background-color',shade(k));
     const clear=set('background-color','transparent');
@@ -498,7 +508,8 @@ function regionStyles(appearance,palette,partial,finish){
       const fallback=key==='code'||key==='inline'?'monospace':'sans-serif';
       // 正文、列表和引用的行高统一交给回答排版，避免固定字号压过用户指定的行高。
       const leading=partial||['chat','list','quote'].includes(key)?'':set('line-height','1.45');
-      rule(typography[key]??surface,(font?set('font-family','"'+font+'", '+fallback):'')+
+      const text=key==='changes'?surface+', '+surface+' :is(button,span:not(.sr-only))':typography[key]??surface;
+      rule(text,(font?set('font-family','"'+font+'", '+fallback):'')+
         (size?set('font-size',size+'px')+leading:''));
     }
     if(format){
@@ -524,7 +535,7 @@ function regionStyles(appearance,palette,partial,finish){
     }
     frameStyles(rule,surface,key,fields,colors);
     if(key==='changes'){
-      changeStyles(rule,fields,colors);
+      changeStyles(rule,fields,colors,surface);
       continue;
     }
     // 仅调整内容圆角时保留外层底色，避免透明菜单与侧栏的混色随之改变。
@@ -563,15 +574,15 @@ function regionStyles(appearance,palette,partial,finish){
         rule(surface,bg(key));
     }
   }
-  if(!partial||appearance.changes) changeFileLayout(rule,appearance.changes);
-  if(!partial||appearance.table) tableStyles(rule,palette,appearance.table);
+  if(!partial||appearance.changes) changeFileLayout(rule,appearance.changes,structure);
+  if(!partial||appearance.table) tableStyles(rule,palette,appearance.table,structure);
   // 旧的增量表格主题在没有独立排版参数时仍保留表后留白。
   if(partial&&appearance.table) rule(reply+' '+tableRoot+' + :is(p,ul,ol)',set('margin-block-start','1em'));
   return css;
 }
 
 // 只为明确指定的颜色输出声明，选择器没有声明时也不生成空规则。
-function paletteStyles(c,appearance,partial){
+function paletteStyles(c,appearance,partial,{framed,menubar,icon}){
   let css='';
   const rule=(selector,styles)=>{
     if(styles) css+=selector+'{'+styles+'}\n';
@@ -613,7 +624,7 @@ function paletteStyles(c,appearance,partial){
   // 两处工具栏共用图标交互，菜单及单元格中的按钮不受影响。
   const bars=[c.code&&codeBar,(!partial||appearance.table)&&tableActions].filter(Boolean);
   if(bars.length){
-    const action=':is('+bars.join(',')+') button:has(svg):not(:disabled,[aria-disabled="true"],[role="menu"] *)';
+    const action=':is('+bars.join(',')+') button'+icon+':not(:disabled,[aria-disabled="true"],[role="menu"] *)';
     const hover=action+':is(:hover,:focus-visible)';
     const flat=set('background','transparent')+set('box-shadow','none');
     rule(action+','+hover+'::before,'+hover+'::after',flat+set('border-color','transparent'));
@@ -662,9 +673,9 @@ function paletteStyles(c,appearance,partial){
   // 顶部菜单和侧栏共用底色，标题左上角只随对话区圆角的显式设置改变。
   const opacity=appearance.side?.opacity??100;
   if(c.side||opacity<100) rule(shell,set(partial?'background-color':'background',tint(c.side??nativeColors.side,opacity)));
-  rule(shell+' > :has(> [role="menubar"])',paint('sideText','--color-text --color-text-secondary color'));
+  rule(shell+' > '+menubar,paint('sideText','--color-text --color-text-secondary color'));
   rule(shell+' > * > [role="menubar"] > [role="menuitem"]',paint('sideText','color'));
-  rule(shell+' > :has(> [role="menubar"]) svg',paint('sideIcon','color'));
+  rule(shell+' > '+menubar+' svg',paint('sideIcon','color'));
   if(opacity<100) rule('html[data-codex-window-type="electron"] '+docked+' '+side+', '+docked+' aside[data-app-shell-leading-sidebar]',set('background-color','transparent'));
   const radius=appearance.chat?.radius;
   const corner=radius!==undefined||!partial;
@@ -689,7 +700,7 @@ function paletteStyles(c,appearance,partial){
 }
 
 // 同一套宿主选择器适配各来源的外观。用户显式调整的区域效果和自定义 CSS 优先。
-function presetStyles(c,appearance,p){
+function presetStyles(c,appearance,p,{framed,changes}){
   let css='';
   const rule=(sel,body)=>{if(body)css+=sel+'{'+body+'}\n'};
   const line=c.line&&c.line!==p.line?c.line:p.border;
@@ -776,12 +787,14 @@ function presetStyles(c,appearance,p){
 }
 
 /** 每次替换工作室自己的样式表，撤销的项目自然回退到客户端当前样式。 */
-export function stylesheet(theme) {
+/** 编译主题。仅在宿主维护窗口和工具栏结构标记时启用面板模式。 */
+export function stylesheet(theme,{panel=false}={}) {
   const data=validate(theme);
   const {colors,css,appearance={},partial=false,finish}=data;
   const preset=finishes.get(finish);
-  return paletteStyles(colors,appearance,partial)+(preset?presetStyles(colors,appearance,preset):'')+
-    regionStyles(appearance,colors,partial,finish)+layoutStyles(data,reply,set)+css;
+  const structure=panel?tracked:standalone;
+  return paletteStyles(colors,appearance,partial,structure)+(preset?presetStyles(colors,appearance,preset,structure):'')+
+    regionStyles(appearance,colors,partial,finish,structure)+layoutStyles(data,reply,set)+css;
 }
 
 // 计算 WCAG 相对亮度，供文字对比度提示使用。

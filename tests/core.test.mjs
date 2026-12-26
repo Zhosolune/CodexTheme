@@ -7,6 +7,20 @@ import {updateSheet} from '../apps/theme/src/sheet.mjs';
 
 const theme={colors:presets[0].colors,css:'.sidebar-item {color: pink}'};
 
+test('常驻面板单独编译结构选择器，独立预览和用户 CSS 保留原始语义',()=>{
+  const custom='.project:has(svg){color:blue}';
+  for(const preset of presets){
+    const value={...preset,css:custom};
+    const preview=stylesheet(value);
+    const panel=stylesheet(value,{panel:true});
+    assert.ok(panel.endsWith(custom));
+    assert.doesNotMatch(preview,/data-codex-theme-/);
+    assert.match(panel,/data-codex-theme-framed/);
+    assert.doesNotMatch(panel.slice(0,-custom.length),/:has\(\[data-app-shell-surface-backing|:has\(svg\)|:has\(> \.text-default|:has\(> \[data-studio-file-icon/);
+  }
+  assert.doesNotMatch(createFileLabels({panel:true}).css,/:has\(/);
+});
+
 test('回答排版可独立覆盖，完整预设采用推荐排版，空增量和旧包不产生额外字段',()=>{
   const empty={partial:true,colors:{},css:''};
   assert.deepEqual(validate({...empty,layout:{}}),empty);

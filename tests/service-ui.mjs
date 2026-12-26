@@ -5,6 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import {checkMeadowFonts} from './layout.mjs';
 import {checkConversationWidth} from './width.mjs';
+import {checkPerformance,structureMarkers} from './performance.mjs';
 import {previewUrl} from './frontend-ui.mjs';
 
 // 只使用带有测试标记的本地预览页面。未带标记的对照页面必须始终不受服务影响。
@@ -423,11 +424,24 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     assert.equal(await locked.count(),4);
   }
 
+  // 既能单独启动，也能接续导入和重载后的会话。
+  async function performanceSuite(){
+    await select('草墨石砚','#386b4b');
+    await widthPanel.getByRole('button',{name:'宽',exact:true}).click();
+    await saved('4',s=>s.conversationWidth.mode==='wide');
+    await checkPerformance(daily);
+    await select('切至 ChatGPT 基础主题','');
+    assert.equal(await daily.locator(structureMarkers).count(),0);
+    await select('启用 Codex Theme','#386b4b');
+    assert.ok(await daily.locator(structureMarkers).count()>0);
+  }
+
   // 所有服务组均检查正常退出。完整回归还验证最后一次应用的样式和锁定状态均已撤销。
   async function close(){
     await stop();
     assert.equal(await daily.evaluate(()=>document.adoptedStyleSheets.length),0);
     assert.equal(await panel.count(),0);
+    assert.equal(await daily.locator(structureMarkers).count(),0);
     if(service){
       assert.deepEqual(await borders(),[true,true,true]);
       assert.equal(await locked.count(),0);
@@ -437,5 +451,5 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     }
     await daily.close();
   }
-  return {width,appearance,fonts:fontsSuite,service:serviceSuite,close};
+  return {width,appearance,fonts:fontsSuite,service:serviceSuite,performance:performanceSuite,close};
 }

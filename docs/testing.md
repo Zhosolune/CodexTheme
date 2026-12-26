@@ -14,9 +14,12 @@
 | `node tests/ui.mjs --suite appearance` | 外观布局、官方配置隔离和切换 | 无头 Edge 和测试服务 |
 | `node tests/ui.mjs --suite fonts` | 字体选择、实际加载及持久化 | 无头 Edge 和测试服务 |
 | `node tests/ui.mjs --suite service` | 注入范围、文件列表、导入和撤销 | 无头 Edge 和测试服务 |
+| `node tests/ui.mjs --suite performance` | 动态结构标记、长会话菜单响应、设置关闭与清理 | 无头 Edge 和测试服务 |
 | `node tests/ui.mjs` | 本仓库全部常规组 | 无头 Edge 和测试服务各一次 |
 
 只有人工观察时才加 `--headed`，例如 `node tests/ui.mjs --suite width --headed`。普通失败不会自动切换为可见模式。
+
+性能组在测试页额外复制 40 轮会话，移动鼠标时同步更新菜单焦点和内容，检查 15 次同步样式计算的中位数低于 16.7 ms，移除设置并读取布局低于 100 ms。这里不包含客户端路由、网络及显示器出帧耗时。实机对照应使用同一窗口、会话与主题，另行记录鼠标移动到下一帧回调、返回应用到主界面恢复的耗时。
 
 ## 环境与排查
 

@@ -1,5 +1,14 @@
 # 操作记录
 
+## 2026-12-26 11:22 修改 · 优化菜单悬停与设置返回
+
+- 原因：窗口底板、目录留白、工具栏及变更卡片的结构选择器在焦点和内容变化时反复引发大范围样式重算。
+- 修改 `apps/theme/build.rs`、`apps/theme/src/{catalog.rs,service.rs,panel.mjs}`，新增 `apps/theme/src/structure.mjs`。常驻面板按结构变化更新标记，切回基础主题或卸载面板时撤销。
+- 修改 `packages/theme-core/{theme.mjs,file-labels.mjs,src/theme.rs}`。内置与导入主题按面板模式编译，独立预览、主题包和用户自定义 CSS 仍沿用原规则。
+- 新增 `tests/performance.mjs`，修改 `tests/{core.test.mjs,corner.mjs,service-ui.mjs,ui.mjs}`、`docs/testing.md`，覆盖长会话菜单、移除设置、动态标记、清理与圆角像素对照。
+- 已测试：Rust 常规 15 项、格式检查、Clippy、核心 20 项、静默 UI 8 组、x64 构建及安装包内容校验通过。沙箱内回环端口归属查询受限，沙箱外单测及完整回归通过。
+- 实机临时加载候选样式及监听，草墨石砚、宽模式同窗口交叉测量。菜单移动至下一帧回调中位数从 207.35 ms 降至 36.95、36.22 ms（每轮 18 次），设置返回均值从 762.3 ms 降至 495.7 ms（各 3 次）。暂停样式对照为 28.91、388.5 ms。仍略高于建议目标 35、450 ms。两轮各抽查 79 个元素的关键样式与几何，差异为零。已恢复原样式，未重启或更新正式服务。
+
 ## 2026-12-26 10:17 · 重构 · 独立开发、构建与交付
 
 - 从原仓库 `afd3d0f` 拆分 `apps/theme/`、`packages/theme-core/`、`tests/` 与资源。保留 Windows 主题服务、安装器、设置面板和主题导入。以 `tests/fixtures/client.html` 取代跨项目预览页面依赖，单独验证安装器。

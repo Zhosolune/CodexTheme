@@ -16,7 +16,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=THEME_PAYLOAD");
     let out = env::var_os("OUT_DIR").unwrap();
     let out = Path::new(&out);
-    let rules = Rules::new().unwrap();
+    let rules = Rules::new().unwrap().for_panel();
     let mut catalog = rules.catalog().unwrap();
     let items = catalog.as_array_mut().unwrap();
     items.insert(0, json!({"id":"native","name":"原版","css":""}));

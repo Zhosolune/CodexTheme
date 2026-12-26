@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {presets,stylesheet} from '../packages/theme-core/theme.mjs';
+import {watchStructure} from '../apps/theme/src/structure.mjs';
 
 // 复现 Windows 停靠侧栏。原生外框从菜单下沿开始，正文比它低 8 px，标题控件悬浮在正文上方。
 const shell=`<style>
@@ -33,6 +34,7 @@ export async function testCorner(browser){
     const page=await browser.newPage({viewport:{width:96,height:72},deviceScaleFactor:scale});
     try{
       await page.setContent(shell);
+      const stop=await page.evaluateHandle(watchStructure);
       for(const id of ['4','chuanban-forest-night-dark','3']){
         const theme=presets.find(p=>p.id===id);
         const style=await page.addStyleTag({content:stylesheet({...theme,css:''})});
@@ -40,12 +42,15 @@ export async function testCorner(browser){
           document.querySelector('[data-app-shell-surface-backing]'),'::before').backgroundColor);
         assert.equal(background,'rgb('+theme.colors.chat.slice(1).match(/../g).map(v=>parseInt(v,16)).join(', ')+')');
         const actual=await page.screenshot();
+        await style.evaluate((el,css)=>el.textContent=css,stylesheet({...theme,css:''},{panel:true}));
+        assert.ok(actual.equals(await page.screenshot()),theme.name+' 的常驻面板与独立预览圆角不一致');
         await page.evaluate(()=>document.body.classList.add('reference'));
         const reference=await page.screenshot();
         assert.ok(actual.equals(reference),theme.name+' 在 '+scale*100+'% 缩放时有额外绘制');
         await page.evaluate(()=>document.body.classList.remove('reference'));
         await style.evaluate(el=>el.remove());
       }
+      await stop.evaluate(cleanup=>cleanup());
     }finally{await page.close()}
   }
   console.log('浅色、深色和原有预设的左上角在四档缩放下均与单层外框一致。');

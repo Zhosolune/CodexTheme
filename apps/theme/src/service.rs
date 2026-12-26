@@ -19,6 +19,7 @@ use std::{
 use uuid::Uuid;
 
 const PANEL: &str = include_str!("panel.mjs");
+const STRUCTURE: &str = include_str!("structure.mjs");
 const GALLERY: &str = include_str!("../../../packages/theme-core/gallery.mjs");
 const FILE_LABELS: &str = include_str!("../../../packages/theme-core/file-labels.mjs");
 
@@ -208,12 +209,13 @@ fn apply(
     if !missing.is_empty() {
         let labels = FILE_LABELS.replacen("export function", "function", 1);
         let panel = PANEL.replacen("export function", "function", 1);
+        let structure = STRUCTURE.replacen("export function", "function", 1);
         let gallery = GALLERY.replacen("export function", "function", 1);
         let typography = theme_core::TYPOGRAPHY.replacen("export function", "function", 1);
         let install = format!(
             "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
             if(sheet?.owner!=={})return null;
-            if(!sheet.panel)({panel})(sheet,{BUILTINS}.concat({}),{gallery},{typography},{labels},{});
+            if(!sheet.panel)({panel})(sheet,{BUILTINS}.concat({}),{gallery},{typography},{labels},{structure},{});
             return sheet.panel.refresh({});}})()",
             json!(owner),
             json!(catalog.entries()),

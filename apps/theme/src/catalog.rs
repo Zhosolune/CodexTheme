@@ -51,6 +51,7 @@ impl Catalog {
         let Ok(rules) = Rules::new() else {
             return catalog;
         };
+        let rules = rules.for_panel();
         for file in list.flatten() {
             if catalog.items.len() >= LIMIT {
                 break;
@@ -94,7 +95,7 @@ impl Catalog {
                     .filter(|s| s.len() <= package::MAX_BYTES * 4 / 3 + 4)
                     .ok_or("主题包不能超过 512 KB。")?;
                 let data = STANDARD.decode(encoded).map_err(|_| "主题包编码错误。")?;
-                let item = entry(&Rules::new()?, &data)?;
+                let item = entry(&Rules::new()?.for_panel(), &data)?;
                 let id = item["id"].as_str().unwrap();
                 let old = self.items.get(id);
                 if old.is_none() && self.items.len() >= LIMIT {

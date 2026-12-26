@@ -7,7 +7,7 @@ import {testLayout,testPreview} from './frontend-ui.mjs';
 import {openClient} from './service-ui.mjs';
 
 const front=['corner','layout','preview'];
-const client=['width','appearance','fonts','service'];
+const client=['width','appearance','fonts','service','performance'];
 const all=[...front,...client];
 
 // 参数错误时不创建进程，也不猜测用户是否希望显示窗口。

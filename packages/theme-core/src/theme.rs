@@ -7,7 +7,7 @@ use crate::Result;
 const RULES: &str = concat!(
     include_str!("../theme.mjs"),
     r#"
-globalThis.runRule = (action, text) => {
+globalThis.runRule = (action, text, panel) => {
   try {
     const value = JSON.parse(text);
     const result = ({
@@ -15,11 +15,11 @@ globalThis.runRule = (action, text) => {
       stored: () => validate(value, {stored:true}),
       validate: () => validate(value),
       css: () => stylesheet(value),
-      catalog: () => presets.map(p=>({...p,typography:typefaces.defaults(p),swatches:[p.colors.side,p.colors.selected,p.colors.accent],css:stylesheet({...p,css:''})})),
+      catalog: () => presets.map(p=>({...p,typography:typefaces.defaults(p),swatches:[p.colors.side,p.colors.selected,p.colors.accent],css:stylesheet({...p,css:''},{panel})})),
       entry: () => {
         const c={side:'#eceff4',selected:'#d4dff1',accent:'#2563bb',chat:'#fafbfd',...value.colors};
         return {name:value.name,short:value.name,meta:value.meta,typography:value.typography,finish:value.finish,mode:luminance(c.chat)>.35?'light':'dark',
-          swatches:[c.side,c.selected,c.accent],css:stylesheet(value)};
+          swatches:[c.side,c.selected,c.accent],css:stylesheet(value,{panel})};
       }
     })[action]();
     return JSON.stringify({result});
@@ -31,7 +31,10 @@ globalThis.runRule = (action, text) => {
 );
 
 /// 驻留在工作线程的主题规则。与预览共用校验和样式编译逻辑，无需 Node.js。
-pub struct Rules(Context);
+pub struct Rules {
+    context: Context,
+    panel: bool,
+}
 
 impl Rules {
     /// 初始化没有文件、网络和宿主 API 的脚本上下文。
@@ -49,18 +52,27 @@ impl Rules {
                 )?;
                 Module::evaluate(ctx, "theme.mjs", RULES)?.finish::<()>()
             })?;
-            Ok(Self(context))
+            Ok(Self {
+                context,
+                panel: false,
+            })
         };
         init().map_err(|_| "主题规则初始化失败。".into())
+    }
+
+    /// 仅为维护结构标记的常驻面板生成目录条目。独立 CSS 和主题包格式不变。
+    pub fn for_panel(mut self) -> Self {
+        self.panel = true;
+        self
     }
 
     // 从固定入口取回结果，校验错误保留原有中文行列提示。
     fn run(&self, action: &str, input: &Value) -> Result<Value> {
         let response: String = self
-            .0
+            .context
             .with(|ctx| {
                 let call: Function = ctx.globals().get("runRule")?;
-                call.call((action, input.to_string()))
+                call.call((action, input.to_string(), self.panel))
             })
             .map_err(|_: rquickjs::Error| "执行主题规则失败。")?;
         let mut data: Value =

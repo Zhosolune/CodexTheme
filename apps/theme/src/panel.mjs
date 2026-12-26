@@ -1,6 +1,6 @@
 /** 在外观页挂载主题与字体面板，保留官方控件的 DOM 和事件树。 */
-export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,revision) {
-  const fileLabels=createFileLabels();
+export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,revision) {
+  const fileLabels=createFileLabels({panel:true});
   let pending=null,current=null;
   const host=document.createElement('div');
   host.setAttribute('data-codex-theme-studio','appearance');
@@ -284,7 +284,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       '[data-thread-scroll-footer] .thread-composer-column:not(:has([data-composer-match-home-size]))';
     // 客户端仅在正文外框左侧至少有 48px 时才挂载目录条。额外 1px 防止缩放取整，
     // 不能依赖目录条本身判断是否留白。极窄窗口优先保证对话列和输入框的操作空间。
-    const rail=timeline+':has([data-thread-user-message-navigation-content]) '+band;
+    const rail=timeline+'[data-codex-theme-rail] '+band;
     return `@media screen {
       ${timeline} ${band},${band}:has([data-composer-input],.composer-surface-chrome){
         --thread-content-max-width:${limit}!important;
@@ -370,6 +370,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     pending={selection:next,time:Date.now()};
   }
   // 切回官方时只保留面板自身的布局规则，不覆盖官方主题或字体。
+  let stopTracking;
   function apply(next){
     const item=items.find(v=>v.id===next.last);
     const enabled=next.choice!=='native';
@@ -377,6 +378,8 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     const width=next.conversationWidth??defaultWidth;
     gallery.mark(next.choice);
     for(const [key,button] of personal)button.setAttribute("aria-pressed",String(key===next.choice));
+    if(enabled)stopTracking??=watchStructure();
+    else {stopTracking?.();stopTracking=null}
     sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):''));
     if(enabled)fileLabels.sync(document);
     else fileLabels.clear(document);
@@ -455,6 +458,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   observer.observe(document.body,{childList:true,subtree:true});
   sheet.panel={refresh,receiveFont,revision,respond,dispose(){
     disposed=true;
+    stopTracking?.();
     releaseFonts();
     clearTimeout(timer);
     observer.disconnect();

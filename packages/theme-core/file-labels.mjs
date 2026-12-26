@@ -1,5 +1,5 @@
 /** 变更卡片专用的本地图标和目录显示，不访问文件系统或加载外部资源。 */
-export function createFileLabels(){
+export function createFileLabels({panel=false}={}){
   const rowSelector='[class~="group/turn-diff-file-row"]';
   // 等宽徽标以扩展名分组，特殊文件名优先于扩展名。
   const glyphs=new Map();
@@ -133,6 +133,7 @@ export function createFileLabels(){
     }
   }
   // 装饰节点独立于原始路径，退出主题时直接移除，保留客户端原有文本。
+  const withIcon=panel?'[data-codex-theme-file-icon]':':has(> [data-studio-file-icon])';
   const css=`
     [data-studio-file-icon]{
       order:-2!important;flex:none!important;align-self:center!important;width:16px!important;height:16px!important;
@@ -140,8 +141,8 @@ export function createFileLabels(){
     }
     [data-studio-file-dir]~.text-codex-description{display:none!important}
     [data-studio-file-dir]{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    [class~="group/turn-diff-file-row"] :has(> [data-studio-file-icon]){display:flex;align-items:baseline;min-width:0;column-gap:.5em}
-    [class~="group/turn-diff-file-row"] :has(> [data-studio-file-icon]) > .text-default{order:-1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    ${rowSelector} ${withIcon}{display:flex;align-items:baseline;min-width:0;column-gap:.5em}
+    ${rowSelector} ${withIcon} > .text-default{order:-1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   `;
   return {sync,clear,css,resolvePath,iconFor};
 }
