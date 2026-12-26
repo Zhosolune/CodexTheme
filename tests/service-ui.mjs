@@ -337,6 +337,18 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     },value);
     await disabled(true);
     try{await verify('disabled')}finally{await disabled(false)}
+    // 客户端从根元素读取图表配色，再生成 SVG。图表专用变量不能改动按钮和链接共用的强调色。
+    const diagramColors=await daily.evaluate(()=>{
+      const root=getComputedStyle(document.documentElement);
+      const read=name=>root.getPropertyValue(name).trim();
+      const node='--mermaid-node-color';
+      const colors=[read(node),read('--app-color-background-accent'),read('--app-color-text-accent')];
+      const custom=document.createElement('style');
+      custom.textContent=':root{--mermaid-node-color:#abc123}';
+      document.head.append(custom);
+      try{return [...colors,read(node)]}finally{custom.remove()}
+    });
+    assert.deepEqual(diagramColors,['#e3eae4','#386b4b','#386b4b','#abc123']);
     const skin=await daily.evaluate(()=>{
       const paint=s=>getComputedStyle(document.querySelector(s));
       // 让同一浏览器计算上游的混色值，避免把屏幕采样结果或颜色序列化格式写死。
@@ -434,6 +446,8 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     await saved('native',s=>s.conversationWidth.mode==='narrow');
     await color('');
     await verify('native');
+    assert.equal(await daily.evaluate(()=>getComputedStyle(document.documentElement)
+      .getPropertyValue('--mermaid-node-color').trim()),'','基础主题不保留节点底色');
     assert.equal(await panel.count(),1);
     assert.equal(await independent.evaluate(()=>document.adoptedStyleSheets.length),0);
     assert.equal(await readFile(catalog,'utf8'),before);

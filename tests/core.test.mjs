@@ -8,6 +8,24 @@ import {checkResidentCss} from './css-performance.mjs';
 
 const theme={colors:presets[0].colors,css:'.sidebar-item {color: pink}'};
 
+test('Mermaid 节点底色兼顾流程图强调字和其他图表正文，保留局部主题边界',()=>{
+  const ratio=(a,b)=>{
+    const x=luminance(a)+.05,y=luminance(b)+.05;
+    return Math.max(x,y)/Math.min(x,y);
+  };
+  const nodeColor=value=>stylesheet({...value,css:''},{panel:true}).match(/--mermaid-node-color:(#[\da-f]{6});/)?.[1];
+  for(const preset of presets){
+    const fill=nodeColor(preset);
+    assert.ok(fill,preset.name);
+    assert.ok(ratio(fill,preset.colors.accent)>=3,preset.name+' 流程图');
+    assert.ok(ratio(fill,preset.colors.text)>=4.5,preset.name+' 其他图表');
+  }
+  assert.equal(nodeColor({partial:true,colors:{chat:'#112233'}}),undefined);
+  assert.ok(ratio(nodeColor({partial:true,colors:{accent:'#386b4b'}}),'#386b4b')>=4.5);
+  const mid=nodeColor({partial:true,colors:{accent:'#ffffff',text:'#000000'}});
+  for(const ink of ['#ffffff','#000000'])assert.ok(ratio(mid,ink)>=4.5);
+});
+
 test('常驻面板单独编译结构选择器，独立预览和用户 CSS 保留原始语义',()=>{
   const custom='.project:has(svg){color:blue}';
   for(const preset of presets){

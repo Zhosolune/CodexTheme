@@ -122,6 +122,15 @@ function readable(ink,...surfaces){
   }
   return target;
 }
+// 流程图用强调色写字，时序图等还会在同一底色上使用正文色。优先保留主题色调。
+function mermaidNodeColor({accent,chat,text}){
+  const tint=blend(accent,chat??(luminance(accent)>.179?'#000000':'#ffffff'),.12);
+  const fill=readable(tint,accent);
+  if(!text||contrast(fill,text)>=4.5)return fill;
+  // 中等亮度的强调色可能把底色推向正文色。黑白两种文字并存时还需考虑中灰。
+  const score=bg=>Math.min(contrast(bg,accent),contrast(bg,text));
+  return ['#ffffff','#000000','#757575'].reduce((best,bg)=>score(bg)>score(best)?bg:best);
+}
 function adapt(p){
   const boat=!!p.name;
   const finish=p.id==='4'?'meadow':p.id;
@@ -600,6 +609,8 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
   };
   const paint=(key,properties)=>c[key]?properties.split(' ').map(p=>set(p,c[key])).join(''):'';
   const vars=Object.entries(c).map(([k,v])=>set('--studio-'+k,v)).join('');
+  // 客户端在图表挂载前从文档读取此变量。只给默认节点提供底色，允许自定义配色覆盖。
+  if(c.accent)rule(':where(:root)','--mermaid-node-color:'+mermaidNodeColor(c)+';');
   // 完整主题保留全局明暗和文字映射。局部改正文或背景时避免其他区域继承。
   const global=partial?'':set('color-scheme',luminance(c.chat)>.35?'light':'dark')+
     paint('chat','--app-color-background-surface --app-color-background-editor-opaque --color-surface --color-surface-canvas --color-token-main-surface-primary')+
