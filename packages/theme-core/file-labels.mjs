@@ -1,0 +1,147 @@
+/** 变更卡片专用的本地图标和目录显示，不访问文件系统或加载外部资源。 */
+export function createFileLabels(){
+  const rowSelector='[class~="group/turn-diff-file-row"]';
+  // 等宽徽标以扩展名分组，特殊文件名优先于扩展名。
+  const glyphs=new Map();
+  for(const [names,mark,color] of [
+    ['md mdx markdown','M↓','#5798f6'],['js mjs cjs jsx','JS','#c18a12'],['ts mts cts tsx','TS','#3987d8'],
+    ['json jsonc json5','{}','#c18a12'],['yaml yml','Y','#9d7bea'],['toml ini cfg conf env .env','⚙','#8391a5'],
+    ['rs','R','#d4774d'],['py pyw pyi','Py','#478ac4'],['css scss sass less','#','#6693ef'],
+    ['html htm xml vue svelte','<>','#df7852'],['go','Go','#13a2ba'],['c h','C','#7291cb'],
+    ['cpp cc cxx hpp','C+','#5784d5'],['cs','C#','#a071ce'],['java kt','J','#db784e'],
+    ['sh bash zsh ps1 psm1 cmd bat','>_','#438ed9'],['sql','DB','#3e9ea9'],
+    ['png jpg jpeg svg webp gif ico avif','image','#59aa82'],['.gitignore .gitattributes .gitmodules','git','#dd7859'],
+    ['dockerfile','D','#468ae3'],['lock','lock','#8a95a5'],['txt log','file','#8592a5']
+  ])for(const name of names.split(' '))glyphs.set(name,[mark,color]);
+
+  function iconFor(filename){
+    const name=filename.toLowerCase();
+    const suffix=name.includes('.')?name.split('.').pop():'';
+    return glyphs.get(name)??glyphs.get(suffix)??['file','currentColor'];
+  }
+
+  // 仅构造固定的本地 SVG。文件名本身不会拼入标记或样式。
+  function makeIcon(doc,mark,color){
+    const node=name=>doc.createElementNS('http://www.w3.org/2000/svg',name);
+    const svg=node('svg');
+    svg.setAttribute('viewBox','0 0 20 20');
+    svg.setAttribute('aria-hidden','true');
+    svg.setAttribute('data-studio-file-icon',mark);
+    const paths={
+      file:'M5 2h6l5 5v11H5z M11 2v5h5M8 11h5M8 14h4',
+      lock:'M4 9h12v9H4z M6 9V6a4 4 0 0 1 8 0v3M10 12v3',
+      image:'M2 3h16v14H2z M2 14l5-5 4 4 3-3 4 4 M13 6h1v1h-1z'
+    };
+    if(paths[mark]){
+      const p=node('path');
+      p.setAttribute('d',paths[mark]);
+      p.setAttribute('fill','none');
+      p.setAttribute('stroke',color);
+      p.setAttribute('stroke-width','1.6');
+      svg.append(p);
+    }else{
+      const text=node('text');
+      text.setAttribute('x','10');
+      text.setAttribute('y','14.5');
+      text.setAttribute('text-anchor','middle');
+      text.setAttribute('fill',color);
+      text.setAttribute('stroke','none');
+      text.style.font='700 '+(mark.length===1?16:mark.length===2?13:11)+'px "Segoe UI", sans-serif';
+      text.textContent=mark;
+      svg.append(text);
+    }
+    return svg;
+  }
+
+  // 目录只用于显示。保留 Windows 盘符、UNC 共享和远程 POSIX 根目录，不访问磁盘。
+  const absolute=s=>typeof s==='string'&&/^(?:[a-z]:[\\/]|\/|\\\\[^\\])/i.test(s);
+  function resolvePath(file,dir='',cwd='',full=''){
+    const slash=s=>s.replaceAll('\\','/');
+    if(!file||/[\\/\0]/.test(file)||typeof dir!=='string')return null;
+    const relative=dir?slash(dir).replace(/\/+$/,'')+'/'+file:file;
+    const explicit=absolute(full)&&slash(full).split('/').pop()===file;
+    if(!explicit&&(/…|^(?:~|[a-z]:[^\\/]|[a-z]+:\/\/)/i.test(dir)||(!absolute(relative)&&!absolute(cwd))))return null;
+    const path=slash(explicit?full:absolute(relative)?relative:slash(cwd).replace(/\/+$/,'')+'/'+relative);
+    const root=path.match(/^(?:[A-Za-z]:\/|\/\/[^/]+\/[^/]+\/|\/(?!\/))/)?.[0];
+    if(!root)return null;
+    const parts=[];
+    for(const part of path.slice(root.length).split('/')){
+      if(part==='.'||!part)continue;
+      if(part==='..'){
+        if(!parts.length)return null;
+        parts.pop();
+      }else parts.push(part);
+    }
+    if(parts.pop()!==file)return null;
+    const sep=root==='/'?'/':'\\';
+    const directory=(root+parts.join('/')).replaceAll('/',sep);
+    return {directory,path:directory+(parts.length?sep:'')+file};
+  }
+
+  // 原生行没有路径属性的版本，只查该按钮的上层组件，取最近的 cwd 和匹配文件名的路径。
+  function metadata(button,file){
+    let cwd=button.closest('[data-cwd]')?.getAttribute('data-cwd');
+    let full=button.closest('[data-file-path]')?.getAttribute('data-file-path');
+    const key=Object.keys(button).find(k=>k.startsWith('__reactFiber$'));
+    let node=key&&button[key];
+    for(let depth=0;node&&depth<48;depth++,node=node.return){
+      const p=node.memoizedProps;
+      if(!p)continue;
+      if(!absolute(cwd)&&absolute(p.cwd))cwd=p.cwd;
+      // 上层工作区可能包含其他文件的 path，只在文件行附近采信文件元数据。
+      if(depth<8&&!absolute(full)){
+        full=[p.absolutePath,p.filePath,p.path,p.file?.path,p.change?.path]
+          .find(s=>absolute(s)&&s.split(/[\\/]/).pop()===file);
+      }
+      if(absolute(full)||(depth>=7&&absolute(cwd)))break;
+    }
+    return {cwd,full};
+  }
+
+  // 只增删标记过的装饰节点，保留原始标签和客户端处理点击、复制的逻辑。
+  const marker=':is([data-studio-file-icon],[data-studio-file-dir])';
+  function clear(doc){
+    for(const node of doc.querySelectorAll(rowSelector+' '+marker))node.remove();
+  }
+  function sync(doc,previewRoot){
+    for(const row of doc.querySelectorAll(rowSelector)){
+      const file=row.querySelector('button .text-default');
+      if(!file)continue;
+      const label=file.parentElement;
+      const name=file.textContent.trim();
+      const [mark,color]=iconFor(name);
+      const icon=label.querySelector(':scope > [data-studio-file-icon]');
+      if(icon?.dataset.studioFileIcon!==mark){
+        icon?.remove();
+        file.before(makeIcon(doc,mark,color));
+      }
+      const original=label.querySelector(':scope > .text-codex-description:not([data-studio-file-dir])');
+      const {cwd,full}=previewRoot?{cwd:previewRoot}:metadata(file.closest('button'),name);
+      const info=resolvePath(name,original?.textContent.trim(),cwd,full);
+      const old=label.querySelector(':scope > [data-studio-file-dir]');
+      if(!info){old?.remove();continue}
+      if(old?.title===info.path)continue;
+      const dir=old??doc.createElement('span');
+      dir.className='text-codex-description';
+      dir.setAttribute('data-studio-file-dir','');
+      dir.textContent=info.directory;
+      dir.title=info.path;
+      if(!old){
+        if(original)original.before(dir);
+        else file.after(dir);
+      }
+    }
+  }
+  // 装饰节点独立于原始路径，退出主题时直接移除，保留客户端原有文本。
+  const css=`
+    [data-studio-file-icon]{
+      order:-2!important;flex:none!important;align-self:center!important;width:16px!important;height:16px!important;
+      pointer-events:none!important;overflow:visible!important
+    }
+    [data-studio-file-dir]~.text-codex-description{display:none!important}
+    [data-studio-file-dir]{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    [class~="group/turn-diff-file-row"] :has(> [data-studio-file-icon]){display:flex;align-items:baseline;min-width:0;column-gap:.5em}
+    [class~="group/turn-diff-file-row"] :has(> [data-studio-file-icon]) > .text-default{order:-1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  `;
+  return {sync,clear,css,resolvePath,iconFor};
+}

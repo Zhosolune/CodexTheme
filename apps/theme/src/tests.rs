@@ -1,0 +1,91 @@
+use super::*;
+use serde_json::json;
+use std::{env, fs, net::TcpListener, path::PathBuf, process};
+// 测试窗口和主题文件分别隔离，不复用本机用户配置。
+pub fn folder() -> PathBuf {
+    let path = PathBuf::from(env::var_os("STUDIO_TEST_DIR").expect("需要测试目录"));
+    assert!(path.is_absolute() && path.is_dir());
+    path
+}
+
+#[test]
+fn target_filter() {
+    let target = json!({"type":"page","id":"Abc_-12","url":"app://-/index.html"});
+    assert!(cdp::target_allowed(&target));
+    for (key, value) in [
+        ("type", "webview"),
+        ("type", "iframe"),
+        ("url", "https://example.invalid"),
+        ("url", "app://other/index.html"),
+        ("url", "app://-/index.html.ext"),
+        ("url", "app://-/other.html"),
+        ("id", ""),
+        ("id", "../x"),
+    ] {
+        let mut rejected = target.clone();
+        rejected[key] = json!(value);
+        assert!(!cdp::target_allowed(&rejected));
+    }
+    let mut valid = target;
+    valid["url"] = json!("app://-/index.html?window=2#/thread");
+    assert!(cdp::target_allowed(&valid));
+}
+
+#[test]
+fn loopback_only() {
+    let local = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = local.local_addr().unwrap().port();
+    assert!(windows::owns_port(port, process::id()).unwrap());
+    assert!(!windows::owns_port(port, 0).unwrap());
+    let external = TcpListener::bind("0.0.0.0:0").unwrap();
+    assert!(!windows::owns_port(external.local_addr().unwrap().port(), process::id()).unwrap());
+    drop(local);
+    assert!(!windows::owns_port(port, process::id()).unwrap());
+}
+
+#[test]
+#[ignore = "只在获准的已登录独立开发窗口检查外观设置"]
+fn dev_settings() -> Result<()> {
+    let client = windows::existing(&windows::locate()?.exe, target::Target::Independent)?
+        .ok_or("独立窗口未运行")?;
+    let ids = cdp::targets(&client, None)?;
+    if ids.len() != 1 {
+        return Err(format!("独立应用窗口数量 {}，停止检查", ids.len()));
+    }
+    crate::service::check_panel(&client, &ids)
+}
+
+#[test]
+#[ignore = "仅由独立 Edge 界面测试驱动"]
+fn service_host() {
+    let pid = env::var("STUDIO_EDGE_PID").unwrap().parse::<u32>().unwrap();
+    let port = env::var("STUDIO_EDGE_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let client = windows::Instance::attach(pid, port).unwrap();
+    assert!(cdp::targets(&client, None).unwrap().is_empty());
+    let root = folder();
+    // 单跑导入用例也使用真实打包器。完整回归必须读取工作室实际导出的文件。
+    if env::var("STUDIO_TEST_PACKAGE").as_deref() == Ok("1") {
+        let file = root.join("Codex - 星夜.cdtheme");
+        assert!(!file.exists());
+        let input = json!({
+            "name":"星夜", "partial":true, "colors":{"accent":"#ab3366"}, "css":"",
+            "meta":{"id":"starry-night","version":"1.0.0","description":"隔离导入测试","author":"测试","license":"MIT"},
+            "typography":{"ui":"google","body":"inter","code":"slab"},
+            "layout":{"lineHeight":1.74}
+        });
+        let rules = theme_core::theme::Rules::new().unwrap();
+        fs::write(
+            file,
+            theme_core::package::pack(&rules, &input, false).unwrap(),
+        )
+        .unwrap();
+    }
+    let home = root.join(".local");
+    let dir = home.join("resident");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("enabled"), port.to_string()).unwrap();
+    crate::service::run(&home).unwrap();
+}

@@ -1,0 +1,618 @@
+use crate::catalog::Catalog;
+use crate::{
+    Result, cdp, links, storage,
+    target::Target,
+    windows::{self, Instance},
+};
+use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+    sync::LazyLock,
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const PANEL: &str = include_str!("panel.mjs");
+const GALLERY: &str = include_str!("../../../packages/theme-core/gallery.mjs");
+const FILE_LABELS: &str = include_str!("../../../packages/theme-core/file-labels.mjs");
+
+const BUILTINS: &str = include_str!(concat!(env!("OUT_DIR"), "/builtins.json"));
+
+// 官方和内置选项仅按固定编号识别，个人主题由独立的目录校验。
+fn valid(id: &str) -> bool {
+    // 只从已编译的清单提取编号，不让列表重排改变用户的选择。
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+    }
+    static IDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        serde_json::from_str::<Vec<Entry>>(BUILTINS)
+            .expect("内置主题清单无效")
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    });
+    IDS.contains(id)
+}
+
+// 字体按预设保存，对话宽度由所有 Codex Theme 配色共用。官方设置由客户端保存。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fonts {
+    ui: String,
+    body: String,
+    code: String,
+}
+
+impl Fonts {
+    fn valid(&self) -> bool {
+        let text = |id: &str| {
+            matches!(
+                id,
+                "sarasa" | "yahei" | "segoe" | "serif" | "song" | "inter" | "google"
+            )
+        };
+        text(&self.ui)
+            && text(&self.body)
+            && matches!(
+                self.code.as_str(),
+                "mono" | "slab" | "consolas" | "cascadia" | "googleCode"
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WidthMode {
+    Narrow,
+    #[default]
+    Default,
+    Wide,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationWidth {
+    mode: WidthMode,
+}
+
+impl ConversationWidth {
+    // 仅从旧配置迁移像素值。自定义宽度就近匹配 640、客户端默认 736 或 960。
+    fn from_legacy(value: serde_json::Value) -> Option<Self> {
+        let pixels = value.get("pixels")?.as_u64()?;
+        if !(480..=3840).contains(&pixels) {
+            return None;
+        }
+        let mode = match value.get("mode")?.as_str()? {
+            "custom" if pixels < 688 => WidthMode::Narrow,
+            "custom" if pixels > 848 => WidthMode::Wide,
+            "custom" | "default" => WidthMode::Default,
+            "wide" => WidthMode::Wide,
+            "full" => WidthMode::Full,
+            _ => return None,
+        };
+        Some(Self { mode })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    choice: String,
+    last: String,
+    fonts: BTreeMap<String, Fonts>,
+    #[serde(default, rename = "conversationWidth")]
+    conversation_width: ConversationWidth,
+}
+
+impl Selection {
+    // 旧配置缺少宽度时使用默认值。仅磁盘上的宽度项损坏时，仍保留主题与字体。
+    fn from_disk(raw: &str) -> Option<Self> {
+        if let Ok(saved) = serde_json::from_str::<Self>(raw) {
+            return Some(saved);
+        }
+        let mut value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+        let old = value.as_object_mut()?.remove("conversationWidth")?;
+        let mut saved: Self = serde_json::from_value(value).ok()?;
+        saved.conversation_width = ConversationWidth::from_legacy(old).unwrap_or_default();
+        Some(saved)
+    }
+
+    fn valid(&self, catalog: &Catalog) -> bool {
+        let valid = |id: &str| valid(id) || catalog.contains(id);
+        let preset = |id: &str| id != "native" && valid(id);
+        valid(&self.choice)
+            && preset(&self.last)
+            && (self.choice == "native" || self.choice == self.last)
+            && self
+                .fonts
+                .iter()
+                .all(|(id, fonts)| preset(id) && fonts.valid())
+    }
+}
+
+// 兼容原来只存编号的 choice 文件。首次启用仍保留官方外观。
+fn selection(dir: &Path, catalog: &Catalog) -> Selection {
+    let raw = fs::read_to_string(dir.join("choice")).unwrap_or_default();
+    if let Some(mut saved) = Selection::from_disk(&raw) {
+        saved
+            .fonts
+            .retain(|id, _| valid(id) || catalog.contains(id));
+        if saved.valid(catalog) {
+            return saved;
+        }
+    }
+    let choice = if valid(&raw) { raw.as_str() } else { "native" };
+    Selection {
+        choice: choice.into(),
+        last: if choice == "native" { "4" } else { choice }.into(),
+        fonts: BTreeMap::new(),
+        conversation_width: ConversationWidth::default(),
+    }
+}
+
+fn font_data(id: &str) -> Option<String> {
+    #[cfg(test)]
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    #[cfg(not(test))]
+    let root = std::env::current_exe().ok()?.parent()?.to_owned();
+    theme_core::font_data(&root, id)
+}
+
+// 每次只向请求该字体的受管窗口发一份资源。本机字体可用时不传输任何字节。
+fn supply_font(instance: &Instance, id: &str, owner: &str, font: &str) {
+    let data = font_data(font);
+    let request = format!(
+        "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
+        if(sheet?.owner==={})sheet.panel?.receiveFont({},{});}})()",
+        json!(owner),
+        json!(font),
+        json!(data)
+    );
+    let _ = cdp::send(instance, &[id.to_string()], request, false);
+}
+
+// 空样式仅用于建立和续期独占的样式表。预设由页面就地切换，续期不重置当前样式。
+fn apply(
+    instance: &Instance,
+    ids: &[String],
+    owner: &str,
+    dir: &Path,
+    catalog: &mut Catalog,
+) -> Result<bool> {
+    let selected = selection(dir, catalog);
+    let update = cdp::expression(owner);
+    let request = format!(
+        "(()=>{{const result={update};if(!result?.active)return result;
+        const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
+        if(sheet.panel&&sheet.panel.revision!=={}){{sheet.panel.dispose();delete sheet.panel;}}
+        return sheet.panel?.refresh({})??{{missing:true}};}})()",
+        catalog.revision,
+        json!(selected)
+    );
+    let mut replies = cdp::send(instance, ids, request, false)?;
+    // 只为新窗口和重载后的页面发送完整主题，常规轮询不重复传输 CSS。
+    let missing: Vec<_> = ids
+        .iter()
+        .zip(&replies)
+        .filter(|(_, item)| item.as_ref().is_ok_and(|v| v["missing"] == true))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !missing.is_empty() {
+        let labels = FILE_LABELS.replacen("export function", "function", 1);
+        let panel = PANEL.replacen("export function", "function", 1);
+        let gallery = GALLERY.replacen("export function", "function", 1);
+        let typography = theme_core::TYPOGRAPHY.replacen("export function", "function", 1);
+        let install = format!(
+            "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
+            if(sheet?.owner!=={})return null;
+            if(!sheet.panel)({panel})(sheet,{BUILTINS}.concat({}),{gallery},{typography},{labels},{});
+            return sheet.panel.refresh({});}})()",
+            json!(owner),
+            json!(catalog.entries()),
+            catalog.revision,
+            json!(selected)
+        );
+        replies.extend(cdp::send(instance, &missing, install, false)?);
+    }
+    let mut active = false;
+    let mut opened = false;
+    let mut latest = None;
+    let mut fonts = vec![];
+    let mut requests = vec![];
+    for (page, result) in ids.iter().chain(&missing).zip(replies) {
+        let Ok(result) = result else { continue };
+        if result["request"].is_object() {
+            requests.push((page, result["request"].clone()))
+        }
+        if let Some(font) = result["font"].as_str().filter(|s| s.len() < 20) {
+            fonts.push((page, font.to_owned()));
+        }
+        active |= result["active"] == true;
+        opened |= result["open"] == true;
+        if let Some(value) = result.get("selection")
+            && let Ok(choice) = serde_json::from_value::<Selection>(value.clone())
+            && choice.valid(catalog)
+        {
+            let time = result["time"].as_u64().unwrap_or_default();
+            if latest.as_ref().is_none_or(|(last, _)| time > *last) {
+                latest = Some((time, choice));
+            }
+        }
+    }
+    let changed = latest.is_some() || !requests.is_empty();
+    let mut choice = latest
+        .map(|(_, choice)| choice)
+        .unwrap_or_else(|| selected.clone());
+    for (page, op) in requests {
+        let response = catalog
+            .request(page, &op)
+            .unwrap_or_else(|e| json!({"error":e}));
+        if let Some(id) = response["installed"].as_str() {
+            choice.choice = id.to_owned();
+            choice.last = id.to_owned();
+        } else if let Some(id) = response["removed"].as_str() {
+            choice.fonts.remove(id);
+            if choice.last == id {
+                choice.choice = "native".into();
+                choice.last = "4".into()
+            }
+        } else {
+            // 页面只拿到可读元数据及一次性确认编号。
+            let ack = format!(
+                "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(s?.owner==={})s.panel?.respond({});}})()",
+                json!(owner),
+                response
+            );
+            let _ = cdp::send(instance, std::slice::from_ref(page), ack, false);
+        }
+    }
+    if choice != selected {
+        let bytes = serde_json::to_vec(&choice).map_err(|_| "主题选项无效")?;
+        storage::atomic_write(&dir.join("choice"), &bytes).map_err(|_| "保存主题选择失败")?;
+    }
+    for (page, font) in &fonts {
+        supply_font(instance, page, owner, font);
+    }
+    if active {
+        Ok(opened || changed || !fonts.is_empty())
+    } else {
+        Err("等待应用页面就绪".into())
+    }
+}
+
+fn pages(instance: &Instance) -> Result<Vec<String>> {
+    #[cfg(test)]
+    let fixture = std::env::var("STUDIO_EDGE_PID")
+        .ok()
+        .filter(|p| p == &instance.pid.to_string())
+        .map(|_| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/client.html")
+                .canonicalize()
+                .unwrap();
+            format!("{}?target=main", url::Url::from_file_path(path).unwrap())
+        });
+    cdp::targets(
+        instance,
+        #[cfg(test)]
+        fixture.as_deref(),
+    )
+}
+
+fn clear(instance: &Instance, owner: &str) {
+    if let Ok(ids) = pages(instance) {
+        let _ = cdp::send(instance, &ids, cdp::restore(owner), false);
+    }
+}
+
+fn repair(dir: &Path, port: u16) -> Result<()> {
+    // WMI 与 Shell 的 COM 单元分开，修复只触及安装时已备份的入口。
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _com = links::Apartment::start()?;
+                let places = links::Locations::current()?;
+                links::configure(dir, &places, &windows::locate()?.exe, port, true).map(|_| ())
+            })
+            .join()
+            .map_err(|_| "检查入口失败")?
+    })
+}
+
+fn lock(dir: &Path, name: &str) -> Result<fs::File> {
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(name))
+        .map_err(|_| "无法打开服务锁")?;
+    file.try_lock().map_err(|_| "文件正在使用")?;
+    Ok(file)
+}
+
+/// 登录后等待；用户退出 ChatGPT 时只释放目标。绝不主动结束或重启应用。
+pub fn run(folder: &Path) -> Result<()> {
+    let dir = folder.join("resident");
+    let enabled = dir.join("enabled");
+    let Some(port) = fs::read_to_string(&enabled)
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|v| *v > 0)
+    else {
+        return Ok(());
+    };
+    let Ok(_single) = lock(&dir, "service.lock") else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    let fixture = std::env::var("STUDIO_EDGE_PID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(|pid| Instance::attach(pid, port))
+        .transpose()?;
+    #[cfg(not(test))]
+    let fixture: Option<Instance> = None;
+    let owner = Uuid::new_v4().to_string();
+    let mut target: Option<Instance> = None;
+    let mut last = String::new();
+    let mut check = Instant::now() + Duration::from_secs(10);
+    let mut warning = false;
+    let mut catalog = Catalog::load(&dir);
+    let mut next = Instant::now();
+    while enabled.is_file() {
+        if fixture.is_none() && Instant::now() >= check {
+            // 安装或还原期间让出入口文件，防止两个进程同时替换同一个快捷方式。
+            if let Ok(_install) = lock(&dir, "install.lock") {
+                warning = repair(&dir, port).is_err();
+            }
+            check = Instant::now() + Duration::from_secs(60);
+        }
+        if next <= Instant::now() {
+            let mut delay = 3;
+            let status = (|| -> Result<&str> {
+                if !target.as_ref().is_some_and(Instance::running) {
+                    target = None;
+                    delay = 5;
+                    target = if let Some(edge) = fixture.as_ref() {
+                        if !edge.running() {
+                            return Ok("等待测试窗口");
+                        }
+                        Some(Instance::attach(edge.pid, port)?)
+                    } else {
+                        windows::existing(&windows::locate()?.exe, Target::Main)?
+                    };
+                }
+                let Some(client) = target.as_ref() else {
+                    return Ok("等待 ChatGPT 启动");
+                };
+                delay = 3;
+                let ids = pages(client)?;
+                if ids.is_empty() {
+                    return Ok("等待 ChatGPT 窗口");
+                }
+                // 面板打开时及时保存选择，关闭后恢复低频保活。
+                if apply(client, &ids, &owner, &dir, &mut catalog)? {
+                    delay = 0;
+                }
+                Ok("已连接 · 在 ChatGPT 设置的外观页切换主题")
+            })();
+            let mut message = status.map(str::to_owned).unwrap_or_else(|e| {
+                if e == windows::MAIN_BUSY {
+                    "等待普通启动的 ChatGPT 完全退出后重开".into()
+                } else {
+                    e
+                }
+            });
+            if warning {
+                message.push_str(" · 请检查启动入口")
+            }
+            if message != last {
+                let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
+                last = message;
+            }
+            next = Instant::now() + Duration::from_secs(delay);
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+    if let Some(client) = target.as_ref() {
+        clear(client, &owner)
+    }
+    let _ = fs::remove_file(dir.join("status"));
+    Ok(())
+}
+
+#[test]
+fn presets_are_self_contained() {
+    let items: Vec<Value> = serde_json::from_str(BUILTINS).unwrap();
+    assert!(items.len() >= 24);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect::<HashSet<_>>()
+            .len(),
+        items.len()
+    );
+    assert!(items.iter().all(|item| valid(item["id"].as_str().unwrap())));
+    assert_eq!(items[0]["css"], "");
+    assert!(
+        items[1..24]
+            .iter()
+            .all(|item| item["css"].as_str().unwrap().contains("--studio-chat:"))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for (id, expected) in [
+        ("studio", "native"),
+        ("unknown", "native"),
+        ("4", "4"),
+        ("catppuccin-latte", "catppuccin-latte"),
+    ] {
+        fs::write(dir.path().join("choice"), id).unwrap();
+        assert_eq!(selection(dir.path(), &Catalog::default()).choice, expected);
+    }
+}
+
+#[test]
+fn conversation_width_persists_across_themes_and_accepts_old_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("choice");
+    let catalog = Catalog::default();
+    fs::write(&file, r#"{"choice":"4","last":"4","fonts":{}}"#).unwrap();
+    let mut saved = selection(dir.path(), &catalog);
+    assert_eq!(saved.choice, "4");
+    assert_eq!(saved.conversation_width, ConversationWidth::default());
+    for (id, mode) in [
+        ("4", "narrow"),
+        ("native", "narrow"),
+        ("2", "full"),
+        ("1", "wide"),
+        ("4", "default"),
+    ] {
+        saved.choice = id.into();
+        if id != "native" {
+            saved.last = id.into();
+        }
+        saved.conversation_width = serde_json::from_value(json!({"mode": mode})).unwrap();
+        let value = json!(saved);
+        assert_eq!(value["conversationWidth"], json!({"mode":mode}));
+        fs::write(&file, value.to_string()).unwrap();
+        assert_eq!(selection(dir.path(), &catalog), saved);
+    }
+    for (mode, pixels, expected) in [
+        ("custom", 0, WidthMode::Default),
+        ("custom", 479, WidthMode::Default),
+        ("custom", 480, WidthMode::Narrow),
+        ("custom", 640, WidthMode::Narrow),
+        ("custom", 688, WidthMode::Default),
+        ("custom", 736, WidthMode::Default),
+        ("custom", 848, WidthMode::Default),
+        ("custom", 960, WidthMode::Wide),
+        ("custom", 3840, WidthMode::Wide),
+        ("custom", 3841, WidthMode::Default),
+        ("custom", u16::MAX, WidthMode::Default),
+        ("wide", 512, WidthMode::Wide),
+        ("default", 512, WidthMode::Default),
+        ("full", 1279, WidthMode::Full),
+    ] {
+        let mut value = json!(saved);
+        value["conversationWidth"] = json!({"mode":mode,"pixels":pixels});
+        assert!(serde_json::from_value::<Selection>(value.clone()).is_err());
+        let recovered = Selection::from_disk(&value.to_string()).unwrap();
+        assert_eq!(recovered.conversation_width.mode, expected);
+        assert_eq!(recovered.choice, saved.choice);
+    }
+    for invalid in [
+        json!({"mode":"arbitrary","pixels":1080}),
+        json!({"mode":"custom","pixels":"100vw"}),
+        json!({"mode":"custom","pixels":512.5}),
+    ] {
+        assert!(serde_json::from_value::<ConversationWidth>(invalid.clone()).is_err());
+        let mut value = json!(saved);
+        value["conversationWidth"] = invalid;
+        let recovered = Selection::from_disk(&value.to_string()).unwrap();
+        assert_eq!(recovered.choice, "4");
+        assert_eq!(recovered.conversation_width, ConversationWidth::default());
+    }
+}
+
+#[test]
+fn packaged_font_ids_only() {
+    for id in ["sarasa", "slab", "inter", "google", "googleCode"] {
+        assert!(font_data(id).is_some(), "字体校验失败 {id}");
+    }
+    assert!(font_data("../choice").is_none());
+}
+
+#[test]
+fn separate_fonts_survive_native_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut saved = selection(dir.path(), &Catalog::default());
+    saved.fonts.insert(
+        "4".into(),
+        Fonts {
+            ui: "sarasa".into(),
+            body: "serif".into(),
+            code: "mono".into(),
+        },
+    );
+    assert!(saved.valid(&Catalog::default()));
+    fs::write(
+        dir.path().join("choice"),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(selection(dir.path(), &Catalog::default()), saved);
+    saved.fonts.get_mut("4").unwrap().body = "unknown".into();
+    assert!(!saved.valid(&Catalog::default()));
+    saved.fonts.clear();
+    saved.choice = "0".into();
+    assert!(!saved.valid(&Catalog::default()));
+}
+
+/// 在测试指定的独立窗口验证面板定位和撤销。
+#[cfg(test)]
+pub fn check_panel(client: &Instance, ids: &[String]) -> Result<()> {
+    let root = tempfile::tempdir().map_err(|_| "无法创建临时测试目录")?;
+    let dir = root.path().join("resident");
+    fs::create_dir(&dir).unwrap();
+    let owner = Uuid::new_v4().to_string();
+    let probe = || -> Result<Value> {
+        let mut items = cdp::send(client, ids, include_str!("settings-test.js").into(), true)?;
+        items.remove(0)
+    };
+    let original = probe()?;
+    let result = (|| -> Result<()> {
+        for (key, name, mode, label) in [
+            ("4", "草墨石砚", WidthMode::Default, Some("默认")),
+            ("4", "草墨石砚", WidthMode::Narrow, Some("窄")),
+            ("4", "草墨石砚", WidthMode::Wide, Some("宽")),
+            ("4", "草墨石砚", WidthMode::Full, Some("填充")),
+            ("native", "原版", WidthMode::Full, None),
+        ] {
+            let mut selected = selection(&dir, &Catalog::default());
+            selected.choice = key.into();
+            selected.last = "4".into();
+            selected.conversation_width.mode = mode;
+            fs::write(dir.join("choice"), json!(selected).to_string()).unwrap();
+            apply(client, ids, &owner, &dir, &mut Catalog::default())?;
+            let info = probe()?;
+            eprintln!("设置面板 {info}");
+            if info["total"].as_u64().unwrap_or_default() < 23
+                || info["count"] != 5
+                || info["groups"] != 2
+                || info["fonts"] != if key == "native" { 0 } else { 3 }
+                || info["widthOptions"] != if key == "native" { 0 } else { 4 }
+                || info["widthMode"] != json!(label)
+                || info["widthInputs"] != 0
+                || info["locked"] != (key != "native")
+                || info["titleBorder"] != "0px"
+                || info["panelDivider"] != "none"
+                || info["rowDivider"] != original["rowDivider"]
+                || info["pickerHeight"] != if key == "native" { 0 } else { 28 }
+                || info["above"] != true
+                || info["fit"] != true
+                || info["name"] != name
+                || info["original"] != true
+            {
+                return Err("面板定位或布局异常".into());
+            }
+        }
+        Ok(())
+    })();
+    clear(client, &owner);
+    let final_state = probe()?;
+    assert_eq!(final_state["count"], 0);
+    assert_eq!(final_state["original"], true);
+    assert_eq!(final_state["locked"], false);
+    assert_eq!(final_state["titleBorder"], original["titleBorder"]);
+    root.close().unwrap();
+    result
+}

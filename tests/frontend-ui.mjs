@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import {presets,stylesheet} from '../packages/theme-core/theme.mjs';
+import {checkMarkdown} from './layout.mjs';
+
+export const previewUrl=new URL('./fixtures/client.html',import.meta.url).href;
+
+// 取自已登录的 Windows 独立实例。允许缩放造成的 1 个 CSS 像素取整差异。
+async function checkPreviewLayout(client){
+  const original=client.viewportSize();
+  for(const [width,sidebar,reply,composer] of [
+    [1280,260,736,736],[958,260,645,665],[760,260,447,467],
+    [720,0,668,688],[440,0,388,408],[320,0,268,288]
+  ]){
+    await client.setViewportSize({width,height:640});
+    const box=await client.evaluate(()=>{
+      const rect=selector=>document.querySelector(selector).getBoundingClientRect();
+      const main=rect('main'),editor=rect('[data-composer-surface-variant]');
+      return {
+        left:main.left,top:main.top,title:rect('header').height,reply:rect('.turn').width,
+        bar:rect('.window>.tools').height,input:editor.width,height:editor.height,bottom:innerHeight-editor.bottom,
+        align:Math.abs(rect('.turn').left+rect('.turn').width/2-editor.left-editor.width/2),
+        button:rect('.send').width,overflow:document.documentElement.scrollWidth>innerWidth||
+          document.querySelector('.composerbar').scrollWidth>editor.width+1
+      };
+    });
+    assert.equal(box.left,sidebar);
+    assert.deepEqual([box.top,box.bar,box.title,box.bottom,box.button],[36,36,46,16,28]);
+    assert.ok(Math.abs(box.reply-reply)<=1&&Math.abs(box.input-composer)<=1&&box.align<=1&&
+      Math.abs(box.height-98)<=1&&!box.overflow,JSON.stringify({width,box}));
+  }
+  await client.setViewportSize(original);
+}
+
+// 长目录先省略，文件名和统计保留在同一行。只替换隔离预览中克隆的示例文字。
+async function checkFileLayout(page){
+  const layout=await page.locator('.change-files > div').nth(1).evaluate(sample=>{
+    const row=sample.cloneNode(true);
+    sample.after(row);
+    try{
+      const file=row.querySelector('.text-default'),path=row.querySelector('.text-codex-description');
+      const counts=row.querySelector('.change-count'),button=row.querySelector('button');
+      const rect=el=>el.getBoundingClientRect();
+      const fits=()=>rect(file).right<rect(path).left&&rect(path).right<=rect(counts).left&&
+        rect(counts).right<=rect(button).right&&rect(counts).top<rect(file).bottom;
+      const normal=fits()&&parseFloat(getComputedStyle(file).fontSize)-parseFloat(getComputedStyle(path).fontSize)===2&&
+        getComputedStyle(path).color!==getComputedStyle(file).color;
+      row.style.width='256px';
+      path.textContent='project/components/'.repeat(10);
+      const narrow=fits()&&file.clientWidth===file.scrollWidth&&path.clientWidth<path.scrollWidth;
+      file.textContent='file-name-'.repeat(10)+'.mjs';
+      return {normal,narrow,longName:fits()&&file.clientWidth<file.scrollWidth};
+    }finally{row.remove()}
+  });
+  assert.deepEqual(layout,{normal:true,narrow:true,longName:true});
+}
+
+// 模拟客户端固定在底部的输入框，让两类高层级工具栏随回复滚入和滚出遮挡区。
+async function checkReplyLayout(page){
+  await page.setContent(`<style>
+    body{margin:0;font-size:16px}
+    main{height:300px;overflow:auto}
+    article{padding-block:300px}
+    section{position:relative;height:220px}
+    header{position:sticky;top:0;z-index:10}
+    [data-block-actions]{position:absolute;right:0;top:0;z-index:50}
+    footer{position:relative;display:flow-root;margin-top:-100px;height:100px;background:white}
+    h1{font-size:1.5em;margin:16px 0 8px}h2{font-size:1.25em}h3{font-size:1.125em}
+  </style>
+  <main><article data-markdown-text-style="assistant-message">
+    <h1>一级</h1><h2>二级</h2><h3>三级</h3><p>正文</p>
+    <section data-code-block><header data-markdown-copy="exclude"><button>复制</button></header></section>
+    <section data-markdown-table><div data-block-actions><div><button>展开</button></div></div></section>
+  </article></main><footer><h3>输入框</h3></footer>`);
+  const meadow=presets.find(p=>p.name==='草墨石砚');
+  await page.addStyleTag({content:stylesheet({...meadow,css:''})});
+  const hits=await page.evaluate(()=>{
+    const main=document.querySelector('main');
+    return [...main.querySelectorAll('button')].map(button=>{
+      const top=button.closest('section').getBoundingClientRect().top+main.scrollTop;
+      return [220,80].map(y=>{
+        main.scrollTop=top-y;
+        const rect=button.getBoundingClientRect();
+        if(Math.abs(rect.top-y)>15) throw new Error('工具栏未滚动到测试位置');
+        return document.elementFromPoint(rect.x+5,rect.y+5).closest('footer,button')?.tagName;
+      });
+    });
+  });
+  assert.deepEqual(hits,[['FOOTER','BUTTON'],['FOOTER','BUTTON']]);
+  const sizes=()=>page.locator('h1,h2,h3,p').evaluateAll(nodes=>nodes.map(n=>parseFloat(getComputedStyle(n).fontSize)));
+  assert.deepEqual(await sizes(),[19.2,17.6,16,16,18]);
+  assert.ok(await page.locator('h1').evaluate(el=>{
+    const style=getComputedStyle(el);
+    return style.marginTop===style.marginBottom&&parseFloat(style.marginTop)>=16;
+  }));
+  const custom=await page.addStyleTag({content:stylesheet({...meadow,css:'',appearance:{chat:{size:20}}})});
+  assert.deepEqual(await sizes(),[24,22,20,20,18]);
+  await custom.evaluate(el=>el.remove());
+  await page.addStyleTag({content:stylesheet({...meadow,css:'',appearance:{heading:{size:21}}})});
+  assert.deepEqual((await sizes()).slice(0,3),[21,21,21]);
+}
+
+// 用预览中的真实按钮模拟客户端背景，验证悬停、按下、键盘及复制确认互不干扰。
+async function checkCodeActions(page){
+  const meadow=presets.find(p=>p.name==='草墨石砚');
+  await page.emulateMedia({reducedMotion:'reduce'});
+  const style=await page.addStyleTag({content:
+    'button:hover{background:black;box-shadow:0 0 4px black}'+stylesheet({...meadow,css:''})});
+  const button=page.locator('.codebar button').first(),icon=button.locator('svg');
+  const value=(el,key)=>el.evaluate((node,key)=>getComputedStyle(node)[key],key);
+  try{
+    assert.equal(await value(icon,'transitionDuration'),'0s');
+    assert.equal(await value(icon,'opacity'),'0.7');
+    await button.hover();
+    assert.equal(await value(button,'backgroundColor'),'rgba(0, 0, 0, 0)');
+    assert.equal(await value(button,'boxShadow'),'none');
+    assert.equal(await value(icon,'opacity'),'1');
+    assert.equal(await value(icon,'strokeWidth'),'2px');
+    await page.mouse.down();
+    assert.equal(await value(icon,'color'),'rgb('+meadow.colors.accent.slice(1).match(/../g).map(v=>parseInt(v,16)).join(', ')+')');
+    await page.mouse.up();
+    await button.evaluate(el=>el.dataset.copied='true');
+    assert.equal(await value(icon,'color'),'rgb(32, 118, 69)');
+    assert.match(await value(icon,'clipPath'),/^polygon/);
+    await page.mouse.move(0,0);
+    await button.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await value(page.locator('.codebar button:focus-visible'),'outlineStyle'),'solid');
+    // 表格复用图标效果，窄窗口将工具栏移出表头，整个页面不应横向溢出。
+    const tools=page.locator('[data-markdown-table] [data-block-actions]');
+    const expand=tools.locator('button').first();
+    const table=page.locator('[data-markdown-table] table');
+    // 测量表格与后续内容的实际空隙。标题沿用自身间距，末尾表格不额外占高。
+    const gaps=await table.evaluate(el=>{
+      const root=el.closest('[data-markdown-table]');
+      const gap=(tag,size)=>{
+        const next=document.createElement(tag);
+        next.style.fontSize=size+'px';
+        if(tag==='ul'||tag==='ol'){
+          next.style.marginTop='0'; // 客户端列表默认无上间距。
+          next.append(document.createElement('li'));
+        }
+        (next.firstElementChild??next).textContent='后续内容';
+        root.after(next);
+        const distance=next.getBoundingClientRect().top-root.getBoundingClientRect().bottom;
+        next.remove();
+        return distance;
+      };
+      return [gap('p',14),gap('ul',16),gap('ol',20),gap('h3',16),parseFloat(getComputedStyle(root).marginBottom)];
+    });
+    // 标题只取自身的 1em 上间距，跟随预览正文的 14px。
+    assert.deepEqual(gaps,[14,16,20,14,0]);
+    assert.equal(await value(table,'borderRadius'),'12px');
+    assert.equal(await value(table.locator('th').first(),'backgroundColor'),'rgb(233, 237, 233)');
+    assert.equal(await value(table.locator('td').first(),'backgroundColor'),'rgb(250, 251, 249)');
+    assert.equal(await value(table.locator('td+td').first(),'borderLeftColor'),'rgb(214, 221, 214)');
+    assert.equal(await value(table.locator('tbody tr+tr td').first(),'borderTopWidth'),'1px');
+    assert.equal(await value(tools,'position'),'absolute');
+    assert.equal(await value(expand.locator('svg'),'opacity'),'0.7');
+    await expand.hover();
+    assert.equal(await value(expand,'boxShadow'),'none');
+    assert.equal(await value(expand,'backgroundColor'),'rgba(0, 0, 0, 0)');
+    assert.equal(await value(expand.locator('svg'),'opacity'),'1');
+    const original=page.viewportSize();
+    await page.setViewportSize({width:320,height:640});
+    assert.equal(await value(tools,'position'),'static');
+    assert.ok(await table.evaluate(el=>{
+      const scroll=el.closest('[data-horizontal-scroll]'),area=el.closest('.thread-scroll-container');
+      return scroll.scrollWidth>scroll.clientWidth&&area.scrollWidth===area.clientWidth;
+    }));
+    await page.setViewportSize(original);
+    await checkFileLayout(page);
+    // 模拟客户端无实体边框且文件行有底色的情况，防止预览自带的边框掩盖回归。
+    const card=page.locator('[data-studio-changes]');
+    await card.evaluate(el=>{
+      el.style.border='none';
+      el.querySelector('.change-files div button').style.backgroundColor='rgba(255,255,255,.7)';
+    });
+    const edges=()=>card.evaluate(el=>{
+      const box=el.getBoundingClientRect(),row=el.querySelector('.change-files div button').getBoundingClientRect();
+      return [row.left>box.left,row.right<box.right,getComputedStyle(el).boxShadow];
+    });
+    assert.deepEqual(await edges(),[true,true,'none']);
+    await card.locator('.change-files div button').first().hover();
+    assert.deepEqual(await edges(),[true,true,'none']);
+    await card.evaluate(el=>{
+      el.style.removeProperty('border');
+      el.querySelector('.change-files div button').style.removeProperty('background-color');
+    });
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    assert.equal(await value(icon,'transitionDuration'),'0.12s, 0.12s, 0.12s');
+  }finally{
+    await button.evaluate(el=>delete el.dataset.copied);
+    await style.evaluate(el=>el.remove());
+    await page.emulateMedia({reducedMotion:null});
+  }
+}
+
+/** 使用空白文档测试 Markdown 和工具栏遮挡，无需工作室或原生服务。 */
+export async function testLayout(page){
+  await checkMarkdown(page);
+  await checkReplyLayout(page);
+}
+
+/** 验证真实预览页面的控件、文件行和各档视口。 */
+export async function testPreview(page){
+  await page.goto(previewUrl);
+  await checkCodeActions(page);
+  await checkPreviewLayout(page);
+}

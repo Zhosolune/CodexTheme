@@ -1,0 +1,42 @@
+# Windows UI 测试
+
+在仓库根目录执行。默认静默，开发时先验证受影响的分组，失败后优先复跑输出的重试命令。功能完成、重要重构完成或发布前运行完整回归。不要为了排查普通失败切换到用户的工作室、客户端或正在运行的主题服务。
+
+## 常用命令
+
+| 命令 | 检查范围 | 使用的进程 |
+| --- | --- | --- |
+| `node --test tests/core.test.mjs` | 核心规则与纯逻辑 | Node |
+| `node tests/ui.mjs --suite layout` | Markdown、回答排版、工具栏遮挡 | 无头 Edge |
+| `node tests/ui.mjs --suite preview` | 预览页、滚动、交互与视觉布局 | 无头 Edge |
+| `node tests/ui.mjs --suite corner` | 不同主题与缩放下的圆角 | 无头 Edge |
+| `node tests/ui.mjs --suite width` | 对话宽度、目录留白、缩放、恢复 | 无头 Edge 和测试服务 |
+| `node tests/ui.mjs --suite appearance` | 外观布局、官方配置隔离和切换 | 无头 Edge 和测试服务 |
+| `node tests/ui.mjs --suite fonts` | 字体选择、实际加载及持久化 | 无头 Edge 和测试服务 |
+| `node tests/ui.mjs --suite service` | 注入范围、文件列表、导入和撤销 | 无头 Edge 和测试服务 |
+| `node tests/ui.mjs` | 本仓库全部常规组 | 无头 Edge 和测试服务各一次 |
+
+只有人工观察时才加 `--headed`，例如 `node tests/ui.mjs --suite width --headed`。普通失败不会自动切换为可见模式。
+
+## 环境与排查
+
+- 需要 Windows、Node.js 24 或更高版本、Playwright 和本机 Edge。优先读 `PLAYWRIGHT_PATH` 指向的 Playwright 模块，否则尝试项目依赖及 Codex 自带运行时。
+- 原生组需要 README 所列 MSVC、Windows SDK 和 Rust 工具链。请用预先安装的 Playwright，或用 `npm install --no-save --package-lock=false playwright` 安装本地测试依赖。测试仅离线构建本轮使用的测试程序。缺少依赖时先执行 `cargo fetch --locked`。同一工作树内按顺序执行 Cargo、UI 和打包命令，避免 Windows 链接器覆盖运行中的测试程序。出现 LNK1104 时先等上一轮结束。
+- 查看组名、阶段耗时、异常和重试命令。启动超时时检查 WebView2、Edge 及本机回环连接是否可用。无需手工指定端口，也不要接入已登录的客户端。失败后请保留报错，遇到清理错误只核对本轮输出的临时目录，不按名称批量结束进程或删除文件。
+- 核查桌面干扰时，用 PowerShell 7 执行 `pwsh -NoProfile -File tests/desktop-check.ps1 --suite width`，省去分组即检查完整回归。脚本用 Windows 作业对象限定测试进程树，监听显示和前台事件，并每隔约 25 ms 枚举顶层窗口。静默时出现可见窗口、取得前台或退出后仍有进程都会失败。零面积句柄及 Tao 接收绘制事件的透明工具窗单列，任何前台事件均计入。
+
+## 隔离方式
+
+服务只连接本轮无头 Edge 的独立回环端口和带标记的本地测试页 `tests/fixtures/client.html`。服务测试默认用本仓库的真实打包器生成样本，不依赖工作室。
+
+正常完成、异常、超时及可捕获中断共用清理路径。会核对调试端口是否仍在监听并删除本轮目录。强制断电等情况下清理可能无法执行。
+
+## 跨版本验证
+
+在本仓库导入工作室测试组生成的样本，检查导入、更新、排版、重载、移除和测试主题库隔离。
+
+```powershell
+node tests/ui.mjs --suite service --import-fixture "$env:TEMP\studio-v1.cdtheme"
+```
+
+在 Studio 使用 `--export-fixture`，再把同一个文件交给 Theme 的 `--import-fixture`。这是可选联测，不依赖另一产品的源码目录或运行实例。请使用本轮专属路径，测试完成后清理样本。

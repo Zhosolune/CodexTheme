@@ -1,0 +1,6 @@
+.local/
+node_modules/
+dist/
+/target/
+/CodexThemeService.exe
+/CodexTheme-Setup.exe
