@@ -1,5 +1,13 @@
 # 操作记录
 
+## 2026-12-26 12:01 优化 Markdown 相邻块排版与设置返回
+
+- 原因：设置切换时，正文相邻选择器会增加样式重算，工具栏、文件行和面板监听还会检查无关区域。
+- 新增 `apps/theme/src/replies.mjs`，修改 `apps/theme/src/{structure.mjs,panel.mjs,service.rs}`。按回答局部更新相邻块标记，限制工具栏、文件行及设置挂载检查，处理复用、移除和退出清理。
+- 修改 `packages/theme-core/{reply-layout.mjs,theme.mjs,file-labels.mjs}`。常驻样式读取局部标记，保留选择器权重、独立预览、局部主题和用户样式。
+- 新增 `tests/css-performance.mjs`，修改 `tests/{core.test.mjs,frontend-ui.mjs,layout.mjs,performance.mjs,service-ui.mjs}`、`docs/testing.md`。检查新增高开销选择器、流式更新与重排、历史消息隔离及清理。外观分组曾因快速切换未观察到首次保存，单组复跑通过，已增加首次保存确认。
+- 已测试：核心 21 项、Rust 常规 15 项、格式检查、Clippy、静默 UI 8 组、x64 打包和安装包内容校验通过。实机使用正式进程加临时样式与局部监听，切换后首次返回单列。常规设置返回各 4 次，中位数由 564.5 ms 降至 491 ms，基础主题 431.5 ms。样式重算由 296.5 ms 降至 244 ms，菜单响应约 40 ms。两轮各 246 个元素的关键样式与几何相同。已还原原主题与配置，未替换或重启正式服务。
+
 ## 2026-12-26 11:22 修改 · 优化菜单悬停与设置返回
 
 - 原因：窗口底板、目录留白、工具栏及变更卡片的结构选择器在焦点和内容变化时反复引发大范围样式重算。

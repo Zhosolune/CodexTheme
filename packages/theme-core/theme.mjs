@@ -794,7 +794,7 @@ export function stylesheet(theme,{panel=false}={}) {
   const preset=finishes.get(finish);
   const structure=panel?tracked:standalone;
   return paletteStyles(colors,appearance,partial,structure)+(preset?presetStyles(colors,appearance,preset,structure):'')+
-    regionStyles(appearance,colors,partial,finish,structure)+layoutStyles(data,reply,set)+css;
+    regionStyles(appearance,colors,partial,finish,structure)+layoutStyles(data,reply,set,panel)+css;
 }
 
 // 计算 WCAG 相对亮度，供文字对比度提示使用。

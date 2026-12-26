@@ -1,6 +1,80 @@
 import assert from 'node:assert/strict';
 import {presets,stylesheet} from '../packages/theme-core/theme.mjs';
 import {createTypography} from '../packages/theme-core/typography.mjs';
+import {createReplyTracker} from '../apps/theme/src/replies.mjs';
+import {watchStructure} from '../apps/theme/src/structure.mjs';
+
+/** 用独立预览作参照，比较局部更新后的几何、外边距及选择器权重。 */
+export async function checkAdjacentBlocks(page){
+  await page.setContent(`<style>
+    article,section{display:flex;flex-direction:column}p,ul,ol{margin:11px 0 17px}
+  </style><article data-markdown-text-style="assistant-message">
+    <p>介绍</p> <!-- 间隔 --> <p>说明</p><ol><li><p>列表内</p><p>说明</p></li></ol>
+    <p>引用</p><blockquote>引用内容</blockquote><p>代码</p><div class="CodeViewport-demo">代码</div>
+    <p>分隔线</p><hr><p>表格</p><div data-markdown-table>表格</div>
+    <ul><li>项</li></ul><div data-markdown-table>表格</div>
+    <pre><p>代码区域</p><p>不改变间距</p></pre><section></section>
+  </article><article data-markdown-text-style="user-message"><p>用户</p><p>文本</p></article>`);
+  const cleanup=await page.evaluateHandle('('+watchStructure+')(undefined,('+createReplyTracker+')())');
+  const value={...presets.find(p=>p.id==='4'),css:''};
+  const cases=[value,...['paragraphGap','listGap','quoteGap','codeGap','dividerGap','tableGap'].map(key=>
+    ({partial:true,colors:{},layout:{[key]:0},css:''}))];
+  const styles=cases.map(t=>[stylesheet(t),stylesheet(t,{panel:true})]);
+  const checks=await page.evaluate(async styles=>{
+    const sheet=new CSSStyleSheet();
+    document.adoptedStyleSheets=[sheet];
+    const reply=document.querySelector('article'),other=reply.nextElementSibling,tail=reply.querySelector('section');
+    const result=[];
+    function render(css){
+      sheet.replaceSync(css);
+      return JSON.stringify([...document.querySelectorAll('article,article *')].map(el=>{
+        const r=el.getBoundingClientRect(),s=getComputedStyle(el);
+        return [r.x,r.y,r.width,r.height,s.marginBlockStart,s.marginBlockEnd,s.listStyleType];
+      }));
+    }
+    async function compare(label,all=false){
+      await Promise.resolve();
+      for(const [reference,tracked] of all?styles:styles.slice(0,1)){
+        if(render(reference)!==render(tracked))result.push(label);
+      }
+    }
+    await compare('初始排版',true);
+    tail.innerHTML='<p>流式段落</p> <!-- 占位 --> <div>待定</div>';
+    await compare('新增段落');
+    const block=tail.lastElementChild;
+    block.className='CodeViewport-late';
+    await compare('复用为代码块');
+    block.removeAttribute('class');
+    block.setAttribute('data-markdown-table','');
+    await compare('复用为表格');
+    block.removeAttribute('data-markdown-table');
+    block.setAttribute('data-code-block','');
+    await compare('切换代码属性');
+    block.before(document.createElement('ul'));
+    await compare('插入列表',true);
+    tail.querySelector('ul').remove();
+    block.remove();
+    await compare('移除尾部');
+    const moved=reply.firstElementChild;
+    other.append(moved);
+    await compare('跨消息移动');
+    if(moved.hasAttribute('data-codex-theme-next'))result.push('移动后标记残留');
+    other.dataset.markdownTextStyle='assistant-message';
+    await compare('转为助手消息');
+    other.dataset.markdownTextStyle='user-message';
+    await compare('转回用户消息');
+    reply.remove();
+    await Promise.resolve();
+    if(reply.querySelector('[data-codex-theme-next]'))result.push('卸载后标记残留');
+    document.body.prepend(reply);
+    await compare('重新挂载');
+    document.adoptedStyleSheets=[];
+    return result;
+  },styles);
+  await cleanup.evaluate(fn=>fn());
+  assert.deepEqual(checks,[]);
+  assert.equal(await page.locator('[data-codex-theme-next]').count(),0);
+}
 
 /** 核对草墨石砚字体、数字字形和变更记录样式。 */
 export async function checkMeadowFonts(page){

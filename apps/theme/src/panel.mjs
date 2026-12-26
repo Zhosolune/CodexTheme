@@ -1,5 +1,5 @@
 /** 在外观页挂载主题与字体面板，保留官方控件的 DOM 和事件树。 */
-export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,revision) {
+export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,createReplyTracker,revision) {
   const fileLabels=createFileLabels({panel:true});
   let pending=null,current=null;
   const host=document.createElement('div');
@@ -378,11 +378,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     const width=next.conversationWidth??defaultWidth;
     gallery.mark(next.choice);
     for(const [key,button] of personal)button.setAttribute("aria-pressed",String(key===next.choice));
-    if(enabled)stopTracking??=watchStructure();
+    if(enabled)stopTracking??=watchStructure(fileLabels,createReplyTracker());
     else {stopTracking?.();stopTracking=null}
     sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):''));
-    if(enabled)fileLabels.sync(document);
-    else fileLabels.clear(document);
+    if(!enabled)fileLabels.clear(document);
     current=next;
     if(enabled)requestFonts(fonts);
     else releaseFonts();
@@ -399,11 +398,13 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     note.textContent=enabled?'切换后可编辑下方设置，当前主题会保留。':'正在使用，可在下方调整配色与字体。';
     syncOfficial();
   }
+  let mountedOnce=false;
   function refresh(selected){
     const change={...pending,request};
     request=pending=null;
     if(!change.selection&&JSON.stringify(current)!==JSON.stringify(selected))apply(selected);
-    mount();
+    // 首次连接可能已在外观页。后续挂载由设置节点变化驱动，保活不再扫描文档。
+    if(!mountedOnce){mount();mountedOnce=true}
     return {active:true,open:host.isConnected,font:waiting.values().next().value,...change};
   }
 
@@ -446,21 +447,31 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     if(host.parentElement!==parent||anchor&&host.nextElementSibling!==anchor)parent.insertBefore(host,anchor??parent.firstChild);
     syncOfficial();
   }
-  let timer;
-  const observer=new MutationObserver(()=>{
-    if(timer)return;
-    timer=setTimeout(()=>{
-      timer=null;
-      mount();
-      if(current&&current.choice!=='native')fileLabels.sync(document);
-    },100);
+  // 只响应设置页和外观控件的挂载、移除与复用。聊天正文流式变化不触发面板扫描。
+  const settings='[data-settings-panel],[data-settings-page="appearance"],[data-testid="appearance-settings"]';
+  const observer=new MutationObserver(records=>{
+    for(const {type,target,attributeName,oldValue,addedNodes,removedNodes} of records){
+      if(type==='attributes'&&attributeName==='data-testid'&&oldValue!=='appearance-settings'&&
+         !target.matches('[data-testid="appearance-settings"]'))continue;
+      if(type==='attributes'||target.closest(settings)){
+        mount();
+        return;
+      }
+      for(const nodes of [addedNodes,removedNodes])for(const node of nodes){
+        if(node.nodeType===1&&(node===host||node.matches(settings)||node.querySelector(settings))){
+          mount();
+          return;
+        }
+      }
+    }
   });
-  observer.observe(document.body,{childList:true,subtree:true});
+  observer.observe(document.body,{childList:true,subtree:true,attributeOldValue:true,attributeFilter:[
+    'data-settings-panel','data-settings-page','data-settings-search-entry','data-testid'
+  ]});
   sheet.panel={refresh,receiveFont,revision,respond,dispose(){
     disposed=true;
     stopTracking?.();
     releaseFonts();
-    clearTimeout(timer);
     observer.disconnect();
     fileLabels.clear(document);
     host.remove();

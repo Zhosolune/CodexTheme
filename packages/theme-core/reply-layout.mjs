@@ -56,7 +56,7 @@ export function validateLayout(input){
 }
 
 /** 只调整助手回复中的 Markdown 排版，保留任务框、代码内部、输入框和原生菜单。 */
-export function layoutStyles({layout={},partial,appearance={},colors},reply,set){
+export function layoutStyles({layout={},partial,appearance={},colors},reply,set,panel=false){
   const f=partial?layout:{...layoutDefaults,...layout};
   if(partial&&!Object.keys(f).length) return '';
   let css='';
@@ -64,6 +64,16 @@ export function layoutStyles({layout={},partial,appearance={},colors},reply,set)
   const rule=(selector,styles,pseudo='')=>{
     if(styles) css+=reply+' '+selector+skip+pseudo+'{'+styles+'}\n';
   };
+  // 独立预览直接匹配后继节点。常驻版由局部监听维护标记，保持原选择器的标签或属性权重。
+  function before(subject,following,kinds){
+    let condition=':has(+ '+following+')';
+    if(panel){
+      const markers=kinds.map(kind=>'[data-codex-theme-next~="'+kind+'"]').join(',');
+      condition=kinds.includes('code')||kinds.includes('table')?
+        ':is('+markers+')':':where('+markers+'):is(p,ul,ol)';
+    }
+    rule(subject+condition,set('margin-block-end',0));
+  }
   const em=(property,value)=>value===undefined?'':set(property,value+'em');
   const body=appearance.chat?.size;
   const relative=value=>body?'calc('+body+'px * '+value+')':value+'em';
@@ -71,7 +81,7 @@ export function layoutStyles({layout={},partial,appearance={},colors},reply,set)
   if(body&&(f.listIndent!==undefined||f.nestedIndent!==undefined)) rule(':is(ol,ul)',set('font-size',body+'px'));
   if(f.lineHeight!==undefined) rule(':is(p,li,blockquote)',set('line-height',f.lineHeight));
   if(f.paragraphGap!==undefined){
-    rule('p:has(+ p)',set('margin-block-end',0));
+    before('p','p',['p']);
     rule('p + p',em('margin-block-start',f.paragraphGap));
   }
   if(!partial&&!appearance.strong?.weight) rule(':is(strong,b)',set('font-weight',600));
@@ -101,9 +111,9 @@ export function layoutStyles({layout={},partial,appearance={},colors},reply,set)
     rule(':is(li,[data-markdown-list-item-content]) > '+list,em('margin-block-start',f.itemGap)+set('margin-block-end',0));
   }
   if(f.listGap!==undefined){
-    rule('p:has(+ '+list+')',set('margin-block-end',0));
+    before('p',list,['list']);
     rule('p + '+list,em('margin-block-start',f.listGap));
-    rule(list+':has(+ p)',set('margin-block-end',0));
+    before(list,'p',['p']);
     rule(list+' + p',em('margin-block-start',f.listGap));
   }
   const line=colors.line??'var(--border-medium, currentColor)';
@@ -124,13 +134,13 @@ export function layoutStyles({layout={},partial,appearance={},colors},reply,set)
   rule('hr',(f.dividerGap===undefined?'':set('margin-block',relative(f.dividerGap)))+
     (f.dividerWidth===undefined?'':set('border',0)+set('border-top',f.dividerWidth+'px solid '+line)));
   // 不依赖相邻外边距折叠。原生段落带有间距，在列表项等容器内会使零间距仍有留白。
-  const spaced=[];
-  if(f.quoteGap!==undefined) spaced.push('blockquote');
-  if(f.codeGap!==undefined) spaced.push('[data-code-block]','[class*="CodeViewport-"]');
-  if(f.dividerGap!==undefined) spaced.push('hr');
+  const spaced=[],kinds=[];
+  if(f.quoteGap!==undefined){spaced.push('blockquote');kinds.push('quote')}
+  if(f.codeGap!==undefined){spaced.push('[data-code-block]','[class*="CodeViewport-"]');kinds.push('code')}
+  if(f.dividerGap!==undefined){spaced.push('hr');kinds.push('hr')}
   if(spaced.length){
     const block=':is('+spaced.join(',')+')';
-    rule('p:has(+ '+block+')',set('margin-block-end',0));
+    before('p',block,kinds);
     rule(block+' + p',set('margin-block-start',0));
   }
   if(f.codeGap!==undefined){
@@ -139,7 +149,7 @@ export function layoutStyles({layout={},partial,appearance={},colors},reply,set)
     rule(':is('+reply+',li,[data-markdown-list-item-content]) > [data-code-block]:only-child',set('margin-block',0));
   }
   if(f.tableGap!==undefined){
-    rule(':is(p,ul,ol):has(+ [data-markdown-table])',set('margin-block-end',0));
+    before(':is(p,ul,ol)','[data-markdown-table]',['table']);
     rule('[data-markdown-table] + :is(p,ul,ol)',em('margin-block-start',f.tableGap));
     rule(':is(p,ul,ol) + [data-markdown-table]',em('margin-block-start',f.tableGap));
   }

@@ -146,6 +146,8 @@ export async function openClient({folder,browser,startService},{service,hasPacka
   // 外观组覆盖新旧两种挂载位置、原生设置保护和全套主题库默认值。
   async function appearance(){
     await select('草墨石砚','#386b4b');
+    // 确认首次选择已保存，避免快速切回初始基础主题时两次操作被同一轮保活合并。
+    await saved('4');
     assert.equal(await panel.locator('section[aria-label]').count(),2);
     assert.equal(await panel.locator('select').count(),3);
     assert.deepEqual(await borders(),[false,true,true]);

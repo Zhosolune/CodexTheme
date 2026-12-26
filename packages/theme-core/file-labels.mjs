@@ -103,8 +103,9 @@ export function createFileLabels({panel=false}={}){
   function clear(doc){
     for(const node of doc.querySelectorAll(rowSelector+' '+marker))node.remove();
   }
-  function sync(doc,previewRoot){
-    for(const row of doc.querySelectorAll(rowSelector)){
+  // 常驻面板只传入发生变化的行，独立预览仍可同步整个文档。
+  function sync(doc,previewRoot,rows=doc.querySelectorAll(rowSelector)){
+    for(const row of rows){
       const file=row.querySelector('button .text-default');
       if(!file)continue;
       const label=file.parentElement;

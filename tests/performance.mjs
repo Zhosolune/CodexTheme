@@ -1,7 +1,46 @@
 import assert from 'node:assert/strict';
+import {checkResidentCss} from './css-performance.mjs';
 
-export const structureMarkers=['framed','rail','menubar','icon','tools','file-label','file-icon','changes']
+export const structureMarkers=['framed','rail','menubar','icon','tools','file-label','file-icon','changes','next']
   .map(key=>'[data-codex-theme-'+key+']').join(',');
+
+// 统计真实服务在流式输出、菜单变化及文件改名时的文档查询，防止局部更新退回全页扫描。
+async function checkLocalUpdates(fixture){
+  const result=await fixture.evaluate(async({turns,menu})=>{
+    const reply=turns.at(-1).querySelector('[data-markdown-text-style="assistant-message"]');
+    const name=turns.at(-1).querySelector('[data-codex-theme-file-icon] > .text-default');
+    const before=name.parentElement.querySelector('[data-studio-file-icon]').dataset.studioFileIcon;
+    const history=turns[0].querySelector('[data-markdown-text-style="assistant-message"]');
+    let historyWrites=0;
+    const observer=new MutationObserver(changes=>{historyWrites+=changes.length});
+    observer.observe(history,{subtree:true,attributes:true,attributeFilter:['data-codex-theme-next']});
+    const scans=[];
+    const original=Document.prototype.querySelectorAll,one=Document.prototype.querySelector;
+    Document.prototype.querySelectorAll=function(s){scans.push(s);return original.call(this,s)};
+    Document.prototype.querySelector=function(s){scans.push(s);return one.call(this,s)};
+    try{
+      const p=document.createElement('p'),code=document.createElement('div');
+      reply.append(p,code);
+      code.setAttribute('data-code-block','');
+      for(let i=0;i<12;i++){
+        p.textContent='正在输出 '+i;
+        await Promise.resolve();
+      }
+      menu.firstChild.append(document.createElementNS('http://www.w3.org/2000/svg','svg'));
+      name.firstChild.data='local-update.rs';
+      await new Promise(resolve=>setTimeout(resolve,180));
+      const after=name.parentElement.querySelector('[data-studio-file-icon]').dataset.studioFileIcon;
+      return {changed:before!==after,kind:p.getAttribute('data-codex-theme-next'),scans,historyWrites};
+    }finally{
+      Document.prototype.querySelectorAll=original;
+      Document.prototype.querySelector=one;
+      observer.disconnect();
+    }
+  });
+  // CDP 保活可能查询客户端根节点，排除与正文、文件、工具栏及设置无关的查询。
+  assert.deepEqual(result.scans.filter(s=>/markdown|turn-diff|settings|block-actions|svg/.test(s)),[]);
+  assert.deepEqual([result.changed,result.kind,result.historyWrites],[true,'code',0]);
+}
 
 /** 使用真实测试服务检查动态结构、长会话菜单交互和关闭设置时的样式重算。 */
 export async function checkPerformance(page){
@@ -27,6 +66,8 @@ export async function checkPerformance(page){
     assert.ok(await page.locator('[data-codex-theme-changes] [data-codex-theme-file-icon]').count()>0);
     assert.ok(await page.locator('[data-codex-theme-file-label]').count()>0);
     const selectors=await page.evaluate(()=>Array.from(window[Symbol.for('local.codex.theme.studio.sheet')].cssRules,r=>r.cssText).join('\n'));
+    checkResidentCss(selectors);
+    assert.match(selectors,/data-codex-theme-next/);
     assert.doesNotMatch(selectors,/:has\(\[data-(app-shell-surface-backing|thread-user-message-navigation-content)/);
     assert.match(selectors,/data-codex-theme-rail/);
     const states=await fixture.evaluate(async({frame,thread,backing,nav,bar})=>{
@@ -57,6 +98,7 @@ export async function checkPerformance(page){
       return [...menu.children].map(el=>{const r=el.getBoundingClientRect();return [r.x+20,r.y+r.height/2]});
     });
     await page.waitForTimeout(300);
+    await checkLocalUpdates(fixture);
     const cost=[];
     for(let i=0;i<15;i++){
       const index=i%boxes.length;

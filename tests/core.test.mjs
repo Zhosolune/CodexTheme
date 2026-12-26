@@ -4,6 +4,7 @@ import {keys,presets,stylesheet,validate,luminance,checkCss} from '../packages/t
 import {createFileLabels} from '../packages/theme-core/file-labels.mjs';
 import {layoutDefaults,layoutGroups} from '../packages/theme-core/reply-layout.mjs';
 import {updateSheet} from '../apps/theme/src/sheet.mjs';
+import {checkResidentCss} from './css-performance.mjs';
 
 const theme={colors:presets[0].colors,css:'.sidebar-item {color: pink}'};
 
@@ -14,11 +15,21 @@ test('常驻面板单独编译结构选择器，独立预览和用户 CSS 保留
     const preview=stylesheet(value);
     const panel=stylesheet(value,{panel:true});
     assert.ok(panel.endsWith(custom));
+    checkResidentCss(panel.slice(0,-custom.length));
     assert.doesNotMatch(preview,/data-codex-theme-/);
     assert.match(panel,/data-codex-theme-framed/);
     assert.doesNotMatch(panel.slice(0,-custom.length),/:has\(\[data-app-shell-surface-backing|:has\(svg\)|:has\(> \.text-default|:has\(> \[data-studio-file-icon/);
   }
   assert.doesNotMatch(createFileLabels({panel:true}).css,/:has\(/);
+});
+
+test('常驻排版禁止相邻反查及未经评估的位置选择器，覆盖完整和局部主题',()=>{
+  for(const selector of ['body:has(.new)','body:has(.composer-surface-chrome)','p:has(+ p)','li:nth-child(2)','div:nth-last-of-type(3)','p:empty']){
+    assert.throws(()=>checkResidentCss(selector+'{color:red}'),/新增高开销选择器/);
+  }
+  for(const [,,fields] of layoutGroups)for(const [key,[,value]] of Object.entries(fields)){
+    checkResidentCss(stylesheet({partial:true,colors:{},css:'',layout:{[key]:value}},{panel:true}));
+  }
 });
 
 test('回答排版可独立覆盖，完整预设采用推荐排版，空增量和旧包不产生额外字段',()=>{
