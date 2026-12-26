@@ -56,6 +56,12 @@ fn uninstall(dir: &Path, places: &Locations, service: &Path, port: u16) -> Resul
     let startup = links::startup(dir, places, service, false, &mut Changes::default());
     links::restore(dir, places, port)?;
     startup?;
+    // 卸载后再次安装时，需要用户重新选择是否允许冷启动联动。
+    match fs::remove_file(dir.join("start-menu")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("无法清除原版图标联动设置，请重试卸载。".into()),
+    }
     fs::remove_file(dir.join("port")).map_err(|_| "保留了还原记录，请重试。")?;
     Ok(())
 }

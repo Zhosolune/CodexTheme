@@ -1,5 +1,14 @@
 # 操作记录
 
+## 2026-12-27 05:02 新增、修改 · 原版 ChatGPT 图标冷启动联动
+
+- 目标：从开始菜单原版图标启动时尝试自动应用主题，不再额外创建应用图标。
+- 新增：`apps/theme/src/windows/launch.rs`、`apps/theme/src/windows.rs`、`apps/theme/Cargo.toml`。显式开启后，仅在没有主实例时检测新进程，核对包标识、路径、来源、会话、窗口、参数与时限，符合条件时结束刚启动的进程并带回环参数重开一次。
+- 修改：`apps/theme/src/service.rs`、`apps/theme/src/links.rs`、`apps/theme/src/registration.rs`。增加冷却和安装互斥，保留已有快捷方式的维护和还原，取消新增或补建专用入口。卸载清除联动开关。
+- 修改：`apps/theme/src/setup.rs`、`apps/theme/src/maintenance.rs`、`apps/theme/src/diagnostics.rs`、`README.md`、`docs/Agent维护.md`、`docs/CodexTheme.txt`、`docs/testing.md`。增加安装选择、start-menu 命令、诊断及验证说明。
+- 已测试：格式、Clippy、Rust 工作区 32 项、核心测试、8 组静默 UI 和 3 项安装包验证通过。进程重开仅使用本轮测试子进程。
+- 待测试：在独立 Windows 测试用户下验证商店原版入口的实际冷启动、联动关闭与卸载恢复。没有重启日常客户端。
+
 ## 2026-12-27 04:34 · 新增、重构 · GitHub 分发与维护
 
 - 目标是保持离线安装、原生常驻与个人数据隔离，支持发行检查、在线升级、上一版回退、宿主保护、安全模式及 Agent 维护。

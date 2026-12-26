@@ -49,9 +49,9 @@ pub fn report(command: &str, result: Result<Value>, json: bool) -> i32 {
     code
 }
 
-/// 安全模式与自动检查均为显式开关，默认关闭，独立于个人选择。
+/// 维护开关默认关闭，独立于个人主题选择。
 pub fn set(dir: &Path, key: &str, on: bool) -> Result<()> {
-    if !matches!(key, "safe-mode" | "auto-check") || !dir.join("enabled").is_file() {
+    if !matches!(key, "safe-mode" | "auto-check" | "start-menu") || !dir.join("enabled").is_file() {
         return Err("请先安装或修复常驻服务。".into());
     }
     if key == "auto-check" && on && release::REPOSITORY.is_empty() {
@@ -74,6 +74,7 @@ pub fn status(root: &Path) -> Value {
     let folder = root.join(".local");
     let dir = folder.join("resident");
     json!({"installedVersion":deployment::installed_version(root),"safeMode":dir.join("safe-mode").is_file(),
+        "startMenu":dir.join("start-menu").is_file(),
         "autoCheck":dir.join("auto-check").is_file(),"configured":!release::REPOSITORY.is_empty(),
         "backup":folder.join(deployment::BACKUP).is_file(),"lastUpdate":last(&dir)})
 }

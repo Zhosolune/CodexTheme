@@ -222,12 +222,25 @@ fn diagnose(root: &Path, verify: bool) -> Report {
                 "登录启动项指向本安装目录",
                 "登录启动项缺失或指向其他程序，请检查后修复。",
             );
-            report.check(
-                "shortcuts",
-                count > 0,
-                &format!("可用的受管入口共 {count} 个"),
-                "没有可用的受管入口，请运行安装器修复。",
+            let menu = dir.join("start-menu").is_file();
+            report.push(
+                "startMenu",
+                "ok",
+                if menu {
+                    "已启用原版图标冷启动联动"
+                } else {
+                    "原版图标冷启动联动已关闭"
+                },
             );
+            if count == 0 && !menu {
+                report.push(
+                    "shortcuts",
+                    "warn",
+                    "没有受管快捷方式，请开启原版图标冷启动联动或配置已有快捷方式。",
+                );
+            } else {
+                report.push("shortcuts", "ok", format!("已有受管快捷方式共 {count} 个"));
+            }
             if pinned {
                 report.push(
                     "taskbar",
@@ -288,7 +301,7 @@ pub(crate) fn command(root: &Path, args: &[OsString]) -> i32 {
     let json = args.last().is_some_and(|v| v == "--json");
     let args = &args[..args.len() - usize::from(json)];
     let command = args.first().and_then(|v| v.to_str()).unwrap_or("");
-    let usage = "用法  CodexThemeService doctor|verify|status|check-update|safe-mode on/off|auto-check on/off [--json]";
+    let usage = "用法  CodexThemeService doctor|verify|status|check-update|safe-mode on/off|auto-check on/off|start-menu on/off [--json]";
     let result = match (command, args.len()) {
         ("doctor" | "verify", 1) => {
             let report = diagnose(root, command == "verify");
@@ -299,7 +312,7 @@ pub(crate) fn command(root: &Path, args: &[OsString]) -> i32 {
         ("check-update", 1) => {
             release::check(release::CURRENT).map(|info| serde_json::json!({"release":info}))
         }
-        ("auto-check" | "safe-mode", 2) if args[1] == "on" || args[1] == "off" => {
+        ("auto-check" | "safe-mode" | "start-menu", 2) if args[1] == "on" || args[1] == "off" => {
             maintenance::set(&root.join(".local/resident"), command, args[1] == "on")
                 .map(|_| maintenance::status(root))
         }

@@ -22,6 +22,8 @@ use windows_sys::Win32::{
 use wmi::WMIConnection;
 
 use crate::{Result, target::Target};
+mod launch;
+pub use launch::StartMenu;
 
 const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 const MISSING: &str = "未找到 Microsoft Store 安装的 OpenAI.Codex，请确认已安装桌面版。";

@@ -111,7 +111,7 @@ fn run() -> Result<()> {
     let dir = folder.join("resident");
     let installed = dir.join("port").is_file() || folder.join("installed").is_file();
     let prompt=MessageDialog::new().set_title("Codex Theme").set_description(format!(
-        "安装位置  {}\n\n安装将添加当前用户登录启动项，备份并调整桌面和开始菜单的 ChatGPT 或 Codex 官方快捷方式。没有可用入口时将创建 ChatGPT (Codex Theme)。通过这些入口启动会开启本机调试端口，其他本机程序也可能访问。仅在可信电脑上使用。不会重启当前客户端。\n\n卸载将还原入口并保留个人主题。",root.display()));
+        "安装位置  {}\n\n安装将添加当前用户登录启动项，备份并调整已有的 ChatGPT 或 Codex 官方快捷方式，不新增应用图标。启用联动会开启本机调试端口，其他本机程序也可能访问。仅在可信电脑上使用。不会重启当前客户端。\n\n卸载将还原入口并保留个人主题。",root.display()));
     let action = prompt
         .set_buttons(MessageButtons::YesNoCancelCustom(
             if installed {
@@ -156,8 +156,16 @@ fn run() -> Result<()> {
         message("已还原登录启动项和快捷方式。保留的用户主题可在重新安装后使用。");
         return Ok(());
     }
+    let choice = MessageDialog::new().set_title("Codex Theme · 原版图标")
+        .set_description("要从开始菜单的原版 ChatGPT 图标启动主题吗？开启后，服务会在识别到系统外壳刚启动的无参数客户端时，结束尚未显示窗口的新进程，带本机调试参数重新启动一次。已有会话保持原样。")
+        .set_buttons(MessageButtons::YesNoCancelCustom("开启".into(), "关闭".into(), "保持原设置".into())).show();
+    if let MessageDialogResult::Custom(v) = choice
+        && matches!(v.as_str(), "开启" | "关闭")
+    {
+        maintenance::set(&dir, "start-menu", v == "开启")?;
+    }
     message(
-        "Codex Theme 已启用。若当前窗口未连接，请在方便时完全退出 ChatGPT，再从已配置的桌面或开始菜单入口打开（新建入口名为 ChatGPT (Codex Theme)）。前往设置 → 外观 → Codex Theme 导入主题。",
+        "Codex Theme 已启用。若当前窗口未连接，请在方便时完全退出 ChatGPT（含托盘），再从已启用联动的入口打开。前往设置 → 外观 → Codex Theme 导入主题。",
     );
     Ok(())
 }
@@ -263,6 +271,10 @@ fn verify_delivery() {
     assert_eq!(call(&cli, &["safe-mode", "on"], 0)["safeMode"], true);
     assert_eq!(call(&cli, &["safe-mode", "off"], 0)["safeMode"], false);
     call(&cli, &["safe-mode", "maybe"], 2);
+    assert_eq!(call(&cli, &["status"], 0)["startMenu"], false);
+    assert_eq!(call(&cli, &["start-menu", "on"], 0)["startMenu"], true);
+    call(&cli, &["start-menu", "maybe"], 2);
+    assert_eq!(call(&cli, &["start-menu", "off"], 0)["startMenu"], false);
     call(&installer, &["invalid"], 2);
     assert!(
         call(&installer, &["rollback"], 1)["error"]

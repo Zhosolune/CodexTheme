@@ -368,7 +368,7 @@ fn lock(dir: &Path, name: &str) -> Result<fs::File> {
     Ok(file)
 }
 
-/// 登录后等待；用户退出 ChatGPT 时只释放目标。绝不主动结束或重启应用。
+/// 登录后等待主窗口。冷启动联动只在显式开启且主实例缺席时运行。
 pub fn run(folder: &Path) -> Result<()> {
     let dir = folder.join("resident");
     let enabled = dir.join("enabled");
@@ -394,6 +394,9 @@ pub fn run(folder: &Path) -> Result<()> {
     storage::atomic_write(&dir.join("owner"), owner.as_bytes())
         .map_err(|_| "无法写入本轮服务标记。")?;
     let mut target: Option<Instance> = None;
+    let mut waiting = None;
+    let mut menu = windows::StartMenu::default();
+    let mut cooldown = Instant::now();
     let mut last = String::new();
     let mut check = Instant::now() + Duration::from_secs(10);
     let mut warning = false;
@@ -428,6 +431,11 @@ pub fn run(folder: &Path) -> Result<()> {
             }
             check = Instant::now() + Duration::from_secs(60);
         }
+        // 退出后尽快建立新基线，避免等待上一轮样式同步的三秒间隔。
+        if target.as_ref().is_some_and(|client| !client.running()) {
+            next = Instant::now();
+        }
+        let mut busy = false;
         if next <= Instant::now() {
             let mut delay = 3;
             let mut healthy = false;
@@ -442,7 +450,7 @@ pub fn run(folder: &Path) -> Result<()> {
                         Some(Instance::attach(edge.pid, port)?)
                     } else {
                         let host = windows::locate()?;
-                        controls.host = host.version;
+                        controls.host.clone_from(&host.version);
                         release::compatible(&controls.host)?;
                         let app = windows::existing(&host.exe, Target::Main)?;
                         if app.as_ref().is_some_and(|v| v.port != port) {
@@ -450,6 +458,7 @@ pub fn run(folder: &Path) -> Result<()> {
                                 "客户端使用了其他安装的端口，请从本次配置的入口重新打开。".into()
                             );
                         }
+                        waiting = app.is_none().then_some(host);
                         app
                     };
                 }
@@ -484,7 +493,12 @@ pub fn run(folder: &Path) -> Result<()> {
                 health = false;
             }
             let mut message = status.map(str::to_owned).unwrap_or_else(|e| {
-                if e == windows::MAIN_BUSY {
+                // 冷启动恰好落在两次采样之间时，保留已有基线完成最后一次核验。
+                busy = e == windows::MAIN_BUSY;
+                if !busy {
+                    waiting = None;
+                }
+                if busy {
                     "等待普通启动的 ChatGPT 完全退出后重开".into()
                 } else {
                     e
@@ -499,7 +513,34 @@ pub fn run(folder: &Path) -> Result<()> {
             }
             next = Instant::now() + Duration::from_secs(delay);
         }
-        thread::sleep(Duration::from_millis(350));
+        // 仅空闲时短轮询。真实客户端已连接、测试窗口、普通窗口和维护阶段均不接管。
+        if let Some(host) = &waiting
+            && fixture.is_none()
+            && !health
+            && cooldown <= Instant::now()
+            && dir.join("start-menu").is_file()
+        {
+            match menu.poll(&dir, port, host) {
+                Ok(false) => {}
+                result => {
+                    cooldown = Instant::now() + Duration::from_secs(10);
+                    next = Instant::now() + Duration::from_millis(700);
+                    waiting = None;
+                    if let Err(message) = result {
+                        let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
+                        last = message;
+                        next = cooldown;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        } else {
+            menu = windows::StartMenu::default();
+            thread::sleep(Duration::from_millis(350));
+        }
+        if busy {
+            waiting = None;
+        }
     }
     if let Some(client) = target.as_ref() {
         clear(client, &owner)

@@ -173,7 +173,7 @@ impl Locations {
         items
     }
 
-    // 优先在桌面创建独立入口，重名或不可写时尝试开始菜单。
+    // 仅用于识别和还原旧版创建的专用入口。
     fn dedicated(&self) -> [(&'static str, PathBuf); 2] {
         [
             (
@@ -313,8 +313,8 @@ fn plain_file(path: &Path) -> Result<bool> {
     }
 }
 
-// 生成与主窗口识别逻辑一致的参数。
-fn arguments(port: u16) -> String {
+/// 快捷方式与直接启动共享参数，始终使用默认配置和本机回环地址。
+pub(crate) fn arguments(port: u16) -> String {
     format!(
         "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port} {}",
         windows::MAIN_MARKER
@@ -390,7 +390,7 @@ pub fn maintain(dir: &Path, locations: &Locations, exe: &Path, port: u16) -> Res
     Ok(())
 }
 
-/// 安装和手动修复可接管已验证的官方入口，必要时独占创建独立入口。
+/// 只维护现有快捷方式。商店入口由系统管理，安装和修复都不再添加图标。
 pub(crate) fn configure(
     dir: &Path,
     locations: &Locations,
@@ -449,7 +449,7 @@ pub(crate) fn configure(
         if !(link.args.is_empty() || known && link.args == args) {
             continue;
         }
-        // 只读入口沿用用户设置，继续寻找其他入口或创建独立快捷方式。
+        // 只读入口沿用用户设置。
         if !fs::symlink_metadata(&path).is_ok_and(|m| !m.permissions().readonly()) {
             continue;
         }
@@ -481,25 +481,6 @@ pub(crate) fn configure(
             notify(&path);
         }
         count += 1;
-    }
-    if count == 0 && !maintenance {
-        let bytes = render(dir, None, exe, &args, Some(icon))?;
-        for (key, path) in locations.dedicated() {
-            if !matches!(plain_file(&path), Ok(false))
-                || changes.checked(&path, None, &bytes).is_err()
-            {
-                continue;
-            }
-            changes.write(&dir.join(format!("{key}.created")), &bytes)?;
-            notify(&path);
-            return Ok(1);
-        }
-    }
-    if count == 0 {
-        return Err(
-            "没有可用的启动入口，请检查桌面和开始菜单中的同名文件或权限后重新运行安装器修复。"
-                .into(),
-        );
     }
     Ok(count)
 }
@@ -740,7 +721,7 @@ mod safeguards {
     }
 
     #[test]
-    fn fallback_for_read_only_official_link() -> Result<()> {
+    fn no_extra_icon_for_read_only_official_link() -> Result<()> {
         let _com = Apartment::start()?;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -754,11 +735,9 @@ mod safeguards {
         let mut changes = Changes::default();
         let result = configure(dir, &places, &exe, 45123, false, &mut changes);
         fs::set_permissions(&places.desktop, permissions).unwrap();
-        assert_eq!(result?, 1);
-        let dedicated = &places.dedicated()[0].1;
-        assert_eq!(inspect(dedicated)?.args, arguments(45123));
+        assert_eq!(result?, 0);
+        assert!(places.dedicated().iter().all(|(_, path)| !path.exists()));
         changes.rollback()?;
-        assert!(!dedicated.exists());
         assert!(!dir.join("desktop-theme.created").exists());
         assert_eq!(fs::read(&places.desktop).unwrap(), original);
         Ok(())
@@ -770,25 +749,36 @@ mod safeguards {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let (places, exe) = locations(dir);
-        let [(_, desktop), (_, menu)] = places.dedicated();
+        let [(_, desktop), (key, menu)] = places.dedicated();
+        let install = || configure(dir, &places, &exe, 45123, false, &mut Changes::default());
+        assert_eq!(install()?, 0);
+        maintain(dir, &places, &exe, 45123)?;
+        assert!(!menu.exists() && !desktop.exists());
         fs::write(&desktop, b"other").unwrap();
         fs::write(&menu, b"also other").unwrap();
-        let install = || configure(dir, &places, &exe, 45123, false, &mut Changes::default());
-        assert!(install().is_err());
+        assert_eq!(install()?, 0);
         assert_eq!(fs::read(&menu).unwrap(), b"also other");
-        fs::remove_file(&menu).unwrap();
+        // 模拟旧安装留下的专用入口，继续支持还原，不补建已删除的文件。
+        let legacy = || -> Result<()> {
+            let bytes = render(dir, None, &exe, &arguments(45123), Some(&exe))?;
+            fs::write(&menu, &bytes).unwrap();
+            fs::write(dir.join(format!("{key}.created")), bytes).unwrap();
+            Ok(())
+        };
+        legacy()?;
         assert_eq!(install()?, 1);
         assert_eq!(
             check(dir, &places, &exe, &dir.join(SERVICE), 45123),
             (1, false)
         );
         fs::remove_file(&menu).unwrap();
-        assert!(maintain(dir, &places, &exe, 45123).is_err());
+        maintain(dir, &places, &exe, 45123)?;
+        assert_eq!(install()?, 0);
         assert!(!menu.exists());
-        assert_eq!(install()?, 1);
+        legacy()?;
         restore(dir, &places, 45123)?;
         assert!(!menu.exists());
-        assert_eq!(install()?, 1);
+        legacy()?;
         fs::write(&menu, b"user replacement").unwrap();
         restore(dir, &places, 45123)?;
         assert_eq!(fs::read(&menu).unwrap(), b"user replacement");
@@ -812,7 +802,7 @@ mod safeguards {
         fs::write(&places.startup, &file).unwrap();
         assert_eq!(
             configure(dir, &places, &exe, 45678, false, &mut Changes::default()).unwrap(),
-            1
+            0
         );
         assert!(startup(dir, &places, &exe, true, &mut Changes::default()).is_err());
         assert!(startup(dir, &places, &exe, false, &mut Changes::default()).is_err());
