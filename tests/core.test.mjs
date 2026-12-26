@@ -18,13 +18,19 @@ test('常驻面板单独编译结构选择器，独立预览和用户 CSS 保留
     checkResidentCss(panel.slice(0,-custom.length));
     assert.doesNotMatch(preview,/data-codex-theme-/);
     assert.match(panel,/data-codex-theme-framed/);
+    assert.match(panel,/data-codex-theme-roomy/);
+    assert.match(panel,/data-codex-theme-chrome/);
+    assert.match(preview,/@container \(min-width:560px\)/);
     assert.doesNotMatch(panel.slice(0,-custom.length),/:has\(\[data-app-shell-surface-backing|:has\(svg\)|:has\(> \.text-default|:has\(> \[data-studio-file-icon/);
   }
   assert.doesNotMatch(createFileLabels({panel:true}).css,/:has\(/);
 });
 
 test('常驻排版禁止相邻反查及未经评估的位置选择器，覆盖完整和局部主题',()=>{
-  for(const selector of ['body:has(.new)','body:has(.composer-surface-chrome)','p:has(+ p)','li:nth-child(2)','div:nth-last-of-type(3)','p:empty']){
+  for(const selector of ['body:has(.new)','body:has(.composer-surface-chrome)','p:has(+ p)','li:nth-child(2)','div:nth-last-of-type(3)','p:empty',
+    '[data-composer-surface-variant]:not([data-home-feed-composer] *):not(:has(.composer-surface-chrome))',
+    '[data-markdown-table]:has(> [data-block-actions]):not(:has(th:nth-child(5)))','@container (min-width:560px)','table{container-type:inline-size}',
+    'td:is(thead + tbody > tr:first-child > *)']){
     assert.throws(()=>checkResidentCss(selector+'{color:red}'),/新增高开销选择器/);
   }
   for(const [,,fields] of layoutGroups)for(const [key,[,value]] of Object.entries(fields)){

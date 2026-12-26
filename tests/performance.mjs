@@ -27,6 +27,8 @@ async function checkLocalUpdates(fixture){
         await Promise.resolve();
       }
       menu.firstChild.append(document.createElementNS('http://www.w3.org/2000/svg','svg'));
+      menu.firstChild.setAttribute('role','menuitem');
+      menu.firstChild.removeAttribute('role');
       name.firstChild.data='local-update.rs';
       await new Promise(resolve=>setTimeout(resolve,180));
       const after=name.parentElement.querySelector('[data-studio-file-icon]').dataset.studioFileIcon;
@@ -38,8 +40,109 @@ async function checkLocalUpdates(fixture){
     }
   });
   // CDP 保活可能查询客户端根节点，排除与正文、文件、工具栏及设置无关的查询。
-  assert.deepEqual(result.scans.filter(s=>/markdown|turn-diff|settings|block-actions|svg/.test(s)),[]);
+  assert.deepEqual(result.scans.filter(s=>/markdown|turn-diff|settings|block-actions|svg|menubar|composer-surface/.test(s)),[]);
   assert.deepEqual([result.changed,result.kind,result.historyWrites],[true,'code',0]);
+}
+
+// 同一轮布局同时改变多张表格的宽度，重算次数应与单表接近。
+async function checkTableRecalcs(page){
+  const session=await page.context().newCDPSession(page);
+  const group=await page.evaluateHandle(()=>{
+    const root=document.createElement('div');
+    root.style.cssText='position:fixed;left:0;top:0;width:630px;visibility:hidden';
+    document.body.append(root);
+    return root;
+  });
+  try{
+    await session.send('Performance.enable');
+    const count=async()=>(await session.send('Performance.getMetrics')).metrics.find(x=>x.name==='RecalcStyleCount').value;
+    async function sample(n){
+      await group.evaluate(async(root,n)=>{
+        root.innerHTML='<section data-markdown-table><div data-block-actions></div><table><thead><tr><th>列</th></tr></thead></table></section>'.repeat(n);
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      },n);
+      const before=await count();
+      await group.evaluate(root=>{
+        for(const width of [600,640,620]){
+          root.style.width=width+'px';
+          root.getBoundingClientRect();
+        }
+      });
+      return await count()-before;
+    }
+    const single=await sample(1),many=await sample(20);
+    console.log('同步变宽样式重算 · 单表 '+single+' 次 · 20 张表 '+many+' 次');
+    assert.ok(single>=3&&many<=single+5,'表格数量增加导致额外样式重算');
+  }finally{
+    await group.evaluate(root=>root.remove());
+    await group.dispose();
+    await session.detach();
+  }
+}
+
+// 以独立预览选择器为参照，检查容器内容宽度、列数和输入框复用，不依赖屏幕可见性。
+async function checkSurfaces(page){
+  const result=await page.evaluate(async()=>{
+    const box=document.createElement('div');
+    box.style.cssText='position:fixed;left:0;top:0;visibility:hidden';
+    box.innerHTML=`<section data-markdown-table style="position:relative;box-sizing:content-box;padding:0 10px;width:559px">
+      <div data-block-actions><div><button>复制</button></div></div>
+      <table><thead><tr><th>一</th><th>二</th><th>三</th><th>四</th></tr></thead></table>
+      </section><div data-composer-surface-variant><div><span></span></div></div>`;
+    const table=box.firstElementChild,actions=table.firstElementChild,row=table.querySelector('tr');
+    const surface=box.lastElementChild,child=surface.querySelector('span');
+    const roomy='data-codex-theme-roomy',chrome='data-codex-theme-chrome';
+    const errors=[];
+    const check=async label=>{
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const wide=table.matches('[data-markdown-table]:has(> [data-block-actions]):not(:has(th:nth-child(5)))')&&
+        parseFloat(getComputedStyle(table).width)>=560;
+      if(table.hasAttribute(roomy)!==wide)errors.push(label+'表格标记');
+      if(actions.hasAttribute('data-block-actions')&&table.hasAttribute('data-markdown-table')&&
+        (getComputedStyle(actions).position==='absolute')!==wide)errors.push(label+'工具栏');
+      if(surface.hasAttribute(chrome)!==surface.matches('[data-composer-surface-variant]:has(.composer-surface-chrome)'))
+        errors.push(label+'输入框');
+    };
+    document.body.append(box);
+    const writes=[];
+    const changes=new MutationObserver(records=>writes.push(...records));
+    try{
+      await check('窄表');
+      table.style.width='560px';
+      child.className='composer-surface-chrome';
+      await check('临界宽度');
+      changes.observe(box,{subtree:true,attributeFilter:[roomy,chrome]});
+      table.style.width='690px';
+      row.lastChild.textContent='流式内容';
+      child.classList.add('focus');
+      await check('宽度同侧');
+      if(writes.length)errors.push('无关变化重复写入');
+      changes.disconnect();
+      row.append(document.createElement('th'));
+      child.remove();
+      await check('第五列');
+      row.lastChild.remove();
+      surface.append(child);
+      await check('移除第五列');
+      actions.removeAttribute('data-block-actions');
+      child.className='';
+      await check('复用');
+      actions.setAttribute('data-block-actions','');
+      child.className='composer-surface-chrome';
+      await check('恢复');
+      table.removeAttribute('data-markdown-table');
+      surface.removeAttribute('data-composer-surface-variant');
+      await check('取消标识');
+      table.setAttribute('data-markdown-table','');
+      surface.setAttribute('data-composer-surface-variant','');
+      await check('重新挂载');
+      box.remove();
+      await Promise.resolve();
+      if(table.hasAttribute(roomy)||surface.hasAttribute(chrome))errors.push('卸载残留');
+      return errors;
+    }finally{changes.disconnect();box.remove()}
+  });
+  assert.deepEqual(result,[]);
 }
 
 /** 使用真实测试服务检查动态结构、长会话菜单交互和关闭设置时的样式重算。 */
@@ -67,6 +170,8 @@ export async function checkPerformance(page){
     assert.ok(await page.locator('[data-codex-theme-file-label]').count()>0);
     const selectors=await page.evaluate(()=>Array.from(window[Symbol.for('local.codex.theme.studio.sheet')].cssRules,r=>r.cssText).join('\n'));
     checkResidentCss(selectors);
+    await checkSurfaces(page);
+    await checkTableRecalcs(page);
     assert.match(selectors,/data-codex-theme-next/);
     assert.doesNotMatch(selectors,/:has\(\[data-(app-shell-surface-backing|thread-user-message-navigation-content)/);
     assert.match(selectors,/data-codex-theme-rail/);

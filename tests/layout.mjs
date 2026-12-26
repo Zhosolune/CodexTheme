@@ -74,6 +74,33 @@ export async function checkAdjacentBlocks(page){
   await cleanup.evaluate(fn=>fn());
   assert.deepEqual(checks,[]);
   assert.equal(await page.locator('[data-codex-theme-next]').count(),0);
+  await checkTableGrid(page);
+}
+
+// 表头后的首行和同一表体的后续行才有上边框。相同权重的自定义规则仍可覆盖。
+async function checkTableGrid(page){
+  await page.setContent(`<div data-markdown-table><table>
+    <thead><tr><th>表头</th></tr></thead>
+    <tbody><tr><td>甲</td></tr><tr><th>乙</th></tr></tbody>
+    <tbody><tr><td>丙</td></tr><tr><td>丁</td></tr></tbody>
+    </table></div>`);
+  const theme={partial:true,colors:{},appearance:{table:{borderWidth:2}},css:''};
+  const custom='[data-markdown-table] table > tbody > tr > td:is(tbody tr:first-child > td){border-top:3px solid red !important}';
+  const result=await page.evaluate(([base,override])=>{
+    const sheet=new CSSStyleSheet();
+    document.adoptedStyleSheets=[sheet];
+    const borders=()=>[...document.querySelectorAll('tbody tr > *')].map(el=>getComputedStyle(el).borderTopWidth);
+    sheet.replaceSync(base);
+    const original=borders();
+    sheet.replaceSync(override);
+    const replaced=borders();
+    sheet.replaceSync(base);
+    document.querySelector('thead').remove();
+    const noHead=borders();
+    document.adoptedStyleSheets=[];
+    return [original,replaced,noHead];
+  },[stylesheet(theme,{panel:true}),stylesheet({...theme,css:custom},{panel:true})]);
+  assert.deepEqual(result,[['2px','2px','0px','2px'],['3px','2px','3px','2px'],['0px','2px','0px','2px']]);
 }
 
 /** 核对草墨石砚字体、数字字形和变更记录样式。 */

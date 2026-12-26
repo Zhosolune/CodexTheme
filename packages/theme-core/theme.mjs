@@ -294,7 +294,11 @@ export function validate(theme,{stored=false}={}) {
 const side=':is([data-app-shell-leading-sidebar], [data-sidebar-navigation-root], .sidebar-navigation, .sidebar-foreground)';
 const row=':is(.sidebar-item, [data-app-action-sidebar-project-row], [data-app-action-sidebar-thread-row], [data-sidebar-cycle-item])';
 // 首页的圆角在输入框内层，会话页则在外层。只给实际绘制圆角的节点加边框。
-const input=':is(.composer-surface-chrome, [data-home-feed-composer] [data-composer-body], [data-composer-surface-variant]:not([data-home-feed-composer] *):not(:has(.composer-surface-chrome)))';
+// 输入框和发送按钮共享同一层外壳，嵌套新版输入框时只绘制内层。
+function composerSelectors(chrome){
+  const input=':is(.composer-surface-chrome, [data-home-feed-composer] [data-composer-body], [data-composer-surface-variant]:not([data-home-feed-composer] *):not('+chrome+'))';
+  return {input,send:':is([data-composer-trailing-controls],'+input+') .bg-composer-primary:not([data-composer-voice-start])'};
+}
 const popup=':is([role="menu"],[role="listbox"],[role="dialog"],[role="alertdialog"],dialog[open])';
 const flatSide='html[data-codex-window-type="electron"] [data-app-shell-frame][data-app-shell-page-surface="true"] [data-sidebar-navigation-root]';
 const shell='[data-app-shell-frame][data-app-shell-application-menu-bar="true"]';
@@ -303,11 +307,14 @@ const backing='[data-app-shell-surface-backing="true"]';
 const changeHeader='[class~="group/turn-diff-header"]';
 // 独立预览没有常驻脚本。面板版用等价的结构标记，避免每次焦点变化重新匹配整棵窗口树。
 const standalone={
+  ...composerSelectors(':has(.composer-surface-chrome)'),
   framed:docked+':has('+backing+')',menubar:':has(> [role="menubar"])',icon:':has(svg)',
   fileLabel:':has(> .text-default):has(> .text-codex-description)',tools:':has(> button)',
   withIcon:':has(> [data-studio-file-icon])',changes:'[class]:has(> '+changeHeader+')'
 };
 const tracked={
+  ...composerSelectors('[data-codex-theme-chrome]'),
+  roomy:'[data-codex-theme-roomy][data-codex-theme-roomy]:is(*,th)',
   framed:docked+'[data-codex-theme-framed]',menubar:'[data-codex-theme-menubar]',
   // 保持与 :has() 相同的选择器权重，用户自定义 CSS 的覆盖顺序不变。
   icon:':where([data-codex-theme-icon]):is(button)',
@@ -315,7 +322,6 @@ const tracked={
   tools:':where([data-codex-theme-tools]):is(*,button)',withIcon:'[data-codex-theme-file-icon]',
   changes:'[class][data-codex-theme-changes]'
 };
-const send=':is([data-composer-trailing-controls],'+input+') .bg-composer-primary:not([data-composer-voice-start])';
 const project='[data-app-action-sidebar-project-row]';
 const thread='[data-app-action-sidebar-thread-row]';
 const toolbar=':is([data-composer-leading-controls],[data-composer-trailing-controls]) :is(button:not(.bg-composer-primary),[data-studio-tool])';
@@ -330,7 +336,7 @@ const changeRow='[class~="group/turn-diff-file-row"]';
 const surfaces={
   side:flatSide+',[data-sidebar-navigation-root],aside[data-app-shell-leading-sidebar]',
   project,thread,chat:'[data-app-shell-main-surface="default"],main[data-thread-navigation-content]',
-  bubble,code,input,toolbar,send,menu:popup
+  bubble,code,toolbar,menu:popup
 };
 // 文字规则只覆盖实际承载内容的节点，不改整个文档或图标字体。
 const typography={
@@ -472,22 +478,27 @@ function tableStyles(rule,c,f={},structure){
     set('font-size',size?size+'px':'inherit')+set('line-height','1.45')+(font?set('font-family','"'+font+'", sans-serif'):''));
   // 网格只画单侧，避免两个相邻单元格拼出双倍线宽。
   rule(cell+':not(:first-child)',set('border-inline-start',line));
-  rule(cell+':is(tbody tr:not(:first-child) > *,thead + tbody > tr:first-child > *)',set('border-top',line));
+  // 在行上判断表头与表体是否相邻，避免把兄弟关系传播到通配子节点。保留原选择器权重。
+  rule(table+' > tbody > tr:is(:not(:first-child),thead + tbody > tr:first-child) > :is(th,td)',set('border-top',line));
   rule(cell+':is(thead *)',bg(head)+set('color',ink)+set('font-weight',weight)+set('height','36px'));
   rule(cell+':is(tbody *)',bg(f.tableBg??c.chat??'var(--studio-chat, '+nativeColors.chat+')')+
     set('color',f.tableText??c.text??'var(--studio-text, inherit)'));
   // 工具栏与滚动层相邻。窄窗口和多列表格将操作放在表格上方，避免滚动时遮住列名。
   // 表格工具栏有独立的高层级，滚动时只能覆盖本表，不能越过输入框。
-  rule(tableRoot,set('container-type','inline-size')+set('isolation','isolate'));
+  // 常驻版由共享的 ResizeObserver 判宽，保留尺寸和样式隔离，避免每张表单独进入容器查询。
+  rule(tableRoot,(structure.roomy?set('contain','inline-size style'):set('container-type','inline-size'))+set('isolation','isolate'));
   rule(tableActions,set('position','static')+set('display','flex')+set('justify-content','flex-end')+
     set('color',f.tableText??c.text??'inherit'));
   rule(tableActions+' > '+structure.tools,set('background','transparent')+set('box-shadow','none')+
     set('border-color','transparent')+set('opacity','1')+set('pointer-events','auto'));
-  const roomy=tableRoot+':has(> [data-block-actions]):not(:has(th:nth-child(5)))';
-  rule('@container (min-width:560px)',
-    roomy+' > [data-block-actions]{'+set('position','absolute')+set('color',ink)+
-    set('top',borderWidth+2+'px')+set('right','6px')+set('bottom','auto')+'}'+
-    roomy+' table > thead > tr:first-child > th:last-child{'+set('padding-right',paddingX+68+'px')+'}');
+  const roomy=tableRoot+(structure.roomy??':has(> [data-block-actions]):not(:has(th:nth-child(5)))');
+  const tools=roomy+' > [data-block-actions]',last=roomy+' table > thead > tr:first-child > th:last-child';
+  const overlay=set('position','absolute')+set('color',ink)+set('top',borderWidth+2+'px')+set('right','6px')+set('bottom','auto');
+  const reserve=set('padding-right',paddingX+68+'px');
+  if(structure.roomy){
+    rule(tools,overlay);
+    rule(last,reserve);
+  }else rule('@container (min-width:560px)',tools+'{'+overlay+'}'+last+'{'+reserve+'}');
 }
 
 // 只让一个背景层参与混色，保留前景文字、图标及原有的点击区域。
@@ -499,7 +510,7 @@ function regionStyles(appearance,palette,partial,finish,structure){
     if(key==='table') continue;
     const {opacity=100,radius,font,size,color,background,weight,decoration,hoverColor}=fields;
     const format=Object.hasOwn(tags,key);
-    const surface=format?prose+' '+tags[key]+exclude:key==='changes'?structure.changes:surfaces[key];
+    const surface=format?prose+' '+tags[key]+exclude:structure[key]??surfaces[key];
     const shade=k=>tint(colors[k],opacity);
     const bg=k=>set('background-color',shade(k));
     const clear=set('background-color','transparent');
@@ -582,7 +593,7 @@ function regionStyles(appearance,palette,partial,finish,structure){
 }
 
 // 只为明确指定的颜色输出声明，选择器没有声明时也不生成空规则。
-function paletteStyles(c,appearance,partial,{framed,menubar,icon}){
+function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
   let css='';
   const rule=(selector,styles)=>{
     if(styles) css+=selector+'{'+styles+'}\n';
@@ -700,7 +711,7 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon}){
 }
 
 // 同一套宿主选择器适配各来源的外观。用户显式调整的区域效果和自定义 CSS 优先。
-function presetStyles(c,appearance,p,{framed,changes}){
+function presetStyles(c,appearance,p,{framed,changes,input}){
   let css='';
   const rule=(sel,body)=>{if(body)css+=sel+'{'+body+'}\n'};
   const line=c.line&&c.line!==p.line?c.line:p.border;
