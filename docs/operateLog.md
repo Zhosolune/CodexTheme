@@ -1,5 +1,12 @@
 # 操作记录
 
+## 2026-12-27 19:31 新增、修改｜使用 Symbols 图标并更新主题服务至 v0.2.0
+
+- `packages/theme-core/file-labels.mjs`、`scripts/import-symbols.mjs` 内置 Symbols 0.0.21 的 204 个文件图标和 72 个目录图标定义，替换自绘图案和字体测量。按文件名、复合后缀及扩展名匹配，在正文和变更列表中以 16px 复用原始 SVG，改善小尺寸笔画和对齐。目录保留现有文字布局。
+- `docs/主题许可.txt` 和共享核心保留完整 MIT 许可。更新 `README.md`、`docs/testing.md`、`Cargo.toml`、`Cargo.lock` 和 `docs/版本更新记录.md`。
+- `tests/core.test.mjs`、`tests/layout.mjs`、`tests/performance.mjs` 已测试。23 项核心、8 组静默 UI、40 项常规 Rust、Clippy 和 3 项交付检查通过。核对全部图标源码、解码及映射，150% 缩放下两处 Markdown 和一处 YAML 与参考截图逐像素一致。
+- `dist/CodexTheme-Setup-x64.exe` 完成 0.1.1 至 0.2.0 原地更新。服务摘要、原端口、启动联动、回退备份及单实例已核验，独立只读验证确认 1 个窗口主题已生效。
+
 ## 2026-12-27 19:00 修改｜缩小文件图标并更新本机主题服务
 
 - `packages/theme-core/file-labels.mjs` 保留 16px 占位和原中心，将 SVG 图案等比缩至 80%，降低正文和文件列表的图标视觉重量。Markdown 改用 18 × 8 的矢量轮廓，统一字母与箭头的高度。

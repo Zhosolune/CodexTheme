@@ -41,7 +41,7 @@ export async function checkFileIcons(page){
   await page.setContent(`<style>
     body{margin:0;color:#386b4b;background:white}
     button{padding:0;border:0;background:white;color:inherit}
-    svg{display:block;width:16px;height:16px}
+    svg,img{display:block;width:16px;height:16px}
     main{display:flex;align-items:flex-start}
     section{zoom:2;width:180px;font:14px/24px Georgia}
     section button{display:flex;font:14px/24px Consolas}
@@ -49,12 +49,13 @@ export async function checkFileIcons(page){
     section [data-file-reference] svg{margin-right:7px}
   </style><main></main><section></section>`);
   await page.evaluate(`(()=>{
-    const labels=(${createFileLabels})({panel:true}),preview=(${createFileLabels})();
+    const create=${createFileLabels};
+    const labels=create({panel:true}),preview=create();
     const sheet=new CSSStyleSheet();
     sheet.replaceSync(labels.css);
     document.adoptedStyleSheets=[sheet];
     const main=document.querySelector('main');
-    for(const name of ['example.mjs','README.md','code.rs','a.png','demo.bin']){
+    for(const name of ['example.mjs','README.md','code.rs','a.png','demo.bin','openai.yaml','a.go','a.vue']){
       const column=document.createElement('div');
       for(const source of [preview,labels]){
         const row=document.createElement('div');
@@ -71,6 +72,10 @@ export async function checkFileIcons(page){
         labels.reference(link.firstChild,true);
         column.append(link.firstChild);
       }
+      // 对照原生 img 的矢量栅格化结果，避免嵌套坐标系重复缩小、裁切或受宿主描边影响。
+      const original=new Image();
+      original.src=column.querySelector('image').getAttribute('href');
+      column.append(original);
       main.append(column);
     }
     const list=document.querySelector('section');
@@ -88,10 +93,10 @@ export async function checkFileIcons(page){
     labels.reference(link.querySelector('svg'),true);
     list.append(link);
   })()`);
-  const slice=y=>page.screenshot({clip:{x:0,y,width:80,height:16}});
-  const original=await slice(0);
-  assert.ok(!original.equals(await slice(64)),'文件图标为空');
-  for(const y of [16,32,48])assert.ok(original.equals(await slice(y)),'文件图标不一致，位置 '+y);
+  await page.evaluate(()=>Promise.all([...document.images].map(image=>image.decode())));
+  const slice=y=>page.screenshot({clip:{x:0,y,width:128,height:16}});
+  const original=await slice(64);
+  for(const y of [0,16,32,48])assert.ok(original.equals(await slice(y)),'文件图标不一致，位置 '+y);
   // 外框对齐时字形仍可能偏移。用两倍缩放下的可见像素核对图标列和文字中线。
   const list=page.locator('section');
   const pixels=await list.screenshot();
@@ -127,10 +132,8 @@ export async function checkFileIcons(page){
   },'data:image/png;base64,'+pixels.toString('base64'));
   for(const {name,dx,dy,text,width,w,h} of offsets){
     assert.equal(width,32,name+' 应保留 16px 占位');
-    // 32 像素的视口对应 25 个 SVG 单位，允许抗锯齿边缘有一像素的取整差异。
-    if(name==='README.md')assert.ok(Math.abs(w-23)<=1&&Math.abs(h-10)<=1,'Markdown 比例 '+[w,h]);
-    if(name==='CodexTheme.txt')assert.ok(Math.abs(h-20)<=1,'文档图标高度 '+h);
-    if(name==='tests.rs')assert.ok(Math.abs(h-15)<=1,'字符图标高度 '+h);
+    // 原版 Markdown 轮廓占 24 单位视窗中的 18 × 7.71，允许一像素取整差异。
+    if(name==='README.md')assert.ok(Math.abs(w-24)<=1&&Math.abs(h-10)<=1,'Markdown 比例 '+[w,h]);
     assert.ok(Math.abs(dx)<=1&&Math.abs(dy)<=1.5,name+' 图标偏移 '+[dx,dy]);
     assert.ok(Math.abs(text)<=3,name+' 图标与文字中线偏差 '+text);
   }

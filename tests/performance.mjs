@@ -53,7 +53,7 @@ async function checkReferences(page){
       <span data-underline-on-hover><span><svg width="16" height="16" viewBox="0 0 16 16" data-user-message-file-icon="workspace"><path d="M0 0h16v16H0z"/></svg></span><span>foo.MJS</span></span>
       </span><a href="https://example.org/foo.mjs"><svg data-user-message-file-icon="workspace"></svg></a>`;
     const link=reply.firstElementChild,svg=link.querySelector('svg'),path=svg.firstChild;
-    const row=document.querySelector('[data-studio-file-icon="JS"] use');
+    const row=document.querySelector('[data-studio-file-icon="js"] use');
     const original=link.textContent;
     const id=()=>svg.querySelector('use')?.getAttribute('href');
     let clicks=0;
@@ -63,12 +63,13 @@ async function checkReferences(page){
       await Promise.resolve();
       const glyph=svg.querySelector('use');
       const js=id(),symbol=js&&document.getElementById(js.slice(1));
-      const shared=!!symbol&&symbol.textContent==='JS'&&js===row?.getAttribute('href');
+      const imageFor=id=>document.getElementById(id.slice(1))?.querySelector('image')?.getAttribute('href');
+      const shared=!!symbol&&imageFor(js)?.startsWith('data:image/svg+xml;base64,')&&js===row?.getAttribute('href');
       const native=getComputedStyle(path).display==='none'&&svg.getBoundingClientRect().width===16;
       link.click();
       link.dataset.promptLinkHref='C:/src/example.rs:4:12';
       await Promise.resolve();
-      const renamed=id()!==js&&svg.querySelector('use')===glyph&&document.getElementById(id().slice(1)).textContent==='R';
+      const renamed=id()!==js&&svg.querySelector('use')===glyph&&!!imageFor(id())&&imageFor(id())!==imageFor(js);
       const text=link.textContent===original&&link.tabIndex===0&&clicks===1;
       link.removeAttribute('data-file-reference');
       await Promise.resolve();

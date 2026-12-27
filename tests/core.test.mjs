@@ -269,12 +269,20 @@ test('表格样式限定在 Markdown 表格，校验独立配色、字重、网�
   }
 });
 
-test('文件图标区分类型和特殊文件名，绝对目录只使用文件自身或所属项目的信息',()=>{
-  const {iconFor,resolvePath}=createFileLabels();
-  assert.equal(iconFor('README.MD')[0],'M↓');
-  assert.equal(iconFor('index.d.ts')[0],'TS');
-  assert.equal(iconFor('.gitignore')[0],'git');
-  assert.equal(iconFor('unknown.ext')[0],'file');
+test('Symbols 文件名、复合后缀、语言和目录映射均可离线解析',()=>{
+  const {iconFor}=createFileLabels();
+  for(const [name,id] of Object.entries({
+    'README.MD':'markdown','openai.yaml':'yaml','package.json':'node','foo.MJS':'js',
+    'index.d.ts':'ts-types','lib.actions.ts':'redux-actions','.gitignore':'git',
+    'main.rs':'rust','index.vue':'vue','base.less':'brackets-sky','test.jsonc':'brackets-yellow',
+    'view.tsx':'react-ts','Dockerfile':'docker','unknown.ext':'document','constructor':'document'
+  }))assert.equal(iconFor(name),id,name);
+  assert.equal(iconFor('src',true),'folder-orange-code');
+  assert.equal(iconFor('unknown',true),'folder');
+});
+
+test('绝对目录只使用文件自身或所属项目的信息',()=>{
+  const {resolvePath}=createFileLabels();
   assert.equal(resolvePath('a.rs','src/','C:\\work\\demo').path,'C:\\work\\demo\\src\\a.rs');
   assert.equal(resolvePath('a.rs','src/','C:\\work','D:\\other\\src\\a.rs').directory,'D:\\other\\src');
   assert.equal(resolvePath('a.rs','src/','C:\\work','D:\\other\\b.rs').directory,'C:\\work\\src');

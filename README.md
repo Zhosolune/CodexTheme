@@ -69,6 +69,12 @@ Set-Location "$env:LOCALAPPDATA\Programs\CodexTheme"
 
 草墨石砚默认用 Google Sans Flex 排西文和数字，中文回退至更纱黑体 UI。界面字宽轴为 92，正文为 100，普通段落字重为 400。输入框单独使用等距更纱 Slab。选择其他正文字体时，输入框仍保持等距。已有自选字体会保留，点击「恢复默认字体」只重置当前主题的三项选择。
 
+## 文件图标
+
+回答中的本地文件引用与变更列表共用 [Symbols](https://github.com/miguelsolorio/vscode-symbols) 0.0.21。完整文件名优先于复合后缀和普通扩展名。图标固定占位 16px，按原图比例显示，保留客户端的点击和复制行为。资源内置，离线可用，见[主题来源及许可](docs/主题许可.txt)。
+
+开发者更新快照时运行 `node scripts/import-symbols.mjs <Symbols扩展目录>`，核对版本、映射和 MIT 许可后运行排版及服务测试。共享核心保留上游的文件和目录图标定义，当前界面仅装饰文件。常规构建无需上游目录。
+
 ## 内置主题
 
 | 系列 | 主题 |
