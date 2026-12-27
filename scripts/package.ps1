@@ -35,6 +35,10 @@ function New-ThemeArchive($path,$exe,$prefix,$instructions,$notices) {
     try {
         $level = [IO.Compression.CompressionLevel]::Optimal
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$exe,$prefix+[IO.Path]::GetFileName($exe),$level)
+        foreach($item in @('CodexTheme.exe','codex-theme.exe')) {
+            $name=if ($item -eq 'codex-theme.exe') {'bin/codex-theme.exe'} else {$item}
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path (Split-Path -Parent $exe) $item),$prefix+$name,$level)
+        }
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path $root $instructions),$prefix+'使用说明.txt',$level)
         foreach($font in @('GoogleSansCode.ttf','GoogleSansFlex.ttf','Inter.ttf','SarasaMonoSlabSC-Regular.ttf','SarasaUiSC-Regular.ttf','OFL.txt')){
             $source = "assets/fonts/$font"
@@ -90,7 +94,7 @@ try {
     $dist=Join-Path $root 'dist'
     [void][IO.Directory]::CreateDirectory($dist)
     $notices = (Get-DependencyNotices $metadata.packages) + [Environment]::NewLine + [IO.File]::ReadAllText((Join-Path $root 'docs/主题许可.txt'))
-    & cargo build --locked --release --target $hostTarget -p codex-theme --bin CodexThemeService
+    & cargo build --locked --release --target $hostTarget -p codex-theme --bin CodexThemeService --bin CodexTheme --bin codex-theme
     if($LASTEXITCODE -ne 0){throw '主题服务编译失败'}
     $payload=Join-Path $dist ([IO.Path]::GetRandomFileName())
     New-ThemeArchive $payload (Join-Path $bin 'CodexThemeService.exe') '' 'docs/CodexTheme.txt' $notices

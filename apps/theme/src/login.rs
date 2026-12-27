@@ -44,8 +44,16 @@ impl Login {
             return Err("登录命令超过 260 个字符，请使用更短的安装路径。".into());
         }
         command.push(0);
+        #[cfg(test)]
+        let test_key = service
+            .parent()
+            .and_then(crate::integration::test_host::path);
+        #[cfg(test)]
+        let name = test_key.as_deref().unwrap_or(RUN);
+        #[cfg(not(test))]
+        let name = RUN;
         Ok(Self {
-            key: RUN.encode_utf16().chain([0]).collect(),
+            key: name.encode_utf16().chain([0]).collect(),
             command,
         })
     }

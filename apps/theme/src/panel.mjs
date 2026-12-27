@@ -218,6 +218,8 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   official.append(intro,native,restore);
   // 更新说明始终以纯文本展示。只传递枚举操作，安装目标由本地进程重新校验。
   const maintenance=el('div','','maintenance'),tools=el('div','','row');
+  maintenance.setAttribute('role','group');
+  maintenance.setAttribute('aria-label','版本与更新');
   const versions=el('strong'),compat=el('p'),notice=el('p'),notes=el('p','','notes');
   notice.setAttribute('role','status');
   let state;
@@ -249,9 +251,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     check.disabled=busy||!configured;
     update.hidden=!release?.available;
     update.disabled=busy;
-    compat.textContent=[paused?'安全模式 · 已暂停个人主题和样式，原配置保留。':'',
+    const mode=info.installMode==='full'?'完整安装':info.installMode==='service-only'?'仅服务':'';
+    compat.textContent=[mode,paused?'安全模式 · 已暂停个人主题和样式，原配置保留。':'',
       host?'客户端 '+host+(info.compatibility==='unknown'?' · 尚未验证兼容性':' · 有适配样本'):''].filter(Boolean).join(' ');
-    notice.textContent=info.message||(!configured?'此构建未配置发布仓库，可使用离线安装包更新。':'');
+    notice.textContent=info.message||(!configured?'此版本未配置在线更新源。请用新版安装包修复安装，保留原安装模式和个人设置。':'');
     notes.textContent=release?.notes?'更新说明\n'+release.notes:'';
   }
   shadow.append(style,surface);

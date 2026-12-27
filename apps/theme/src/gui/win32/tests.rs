@@ -1,0 +1,177 @@
+//! 不显示窗口、不读取实际配置，在内存位图中验证各页面与真实按钮的布局。
+use super::*;
+use crate::{deployment::Mode, gui::Action, release};
+
+fn sample(installed: bool) -> Model {
+    Model {
+        root: r"C:\Users\Demo\AppData\Local\Programs\CodexTheme".into(),
+        payload: Some(b"sample"),
+        snapshot: if installed {
+            Snapshot {
+                present: true,
+                mode: Some(Mode::Full),
+                version: Some(release::CURRENT.into()),
+                running: true,
+                status: "已连接 · 在 ChatGPT 设置的外观页切换主题".into(),
+                login: true,
+                linked: true,
+                backup: true,
+                ..Default::default()
+            }
+        } else {
+            Snapshot::default()
+        },
+        report: Report {
+            title: "已找到 Microsoft Store 版 ChatGPT  26.1218.6710.0".into(),
+            ..Report::default()
+        },
+        ..Model::default()
+    }
+}
+
+fn render(model: &Model, dpi: i32) -> Vec<u8> {
+    let scene = Scene::build(model);
+    let width = px(view::WIDTH, dpi);
+    let height = px(view::HEIGHT, dpi);
+    // SAFETY: 32 位 DIB 由本测试独占，复制后再释放画布。
+    unsafe {
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        assert!(!bits.is_null());
+        let old = SelectObject(dc, bmp);
+        let p = Painter { dc, dpi };
+        p.scene(&scene);
+        for (idx, b) in scene.buttons.iter().enumerate() {
+            let r = rect(b.rect, dpi);
+            assert!(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height);
+            for previous in &scene.buttons[..idx] {
+                let q = rect(previous.rect, dpi);
+                assert!(
+                    r.left >= q.right
+                        || r.right <= q.left
+                        || r.top >= q.bottom
+                        || r.bottom <= q.top,
+                    "按钮重叠 {}",
+                    b.caption
+                );
+            }
+            assert!(r.right - r.left > px(b.caption.chars().count() as i32 * 14, dpi));
+            SetViewportOrgEx(dc, r.left, r.top, ptr::null_mut());
+            p.button(b, false, false, false);
+        }
+        GdiFlush();
+        let data =
+            std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_owned();
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        data
+    }
+}
+
+#[test]
+fn headless_pages_and_dpi() {
+    for installed in [false, true] {
+        let mut m = sample(installed);
+        for page in [
+            Page::Home,
+            Page::Diagnostics,
+            Page::Settings,
+            Page::Welcome,
+            Page::Help,
+            Page::About,
+            Page::Confirm(Action::Uninstall),
+            Page::Removed,
+        ] {
+            m.page = page;
+            for dpi in [96, 120, 144, 192] {
+                let pixels = render(&m, dpi);
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[..3] == [251, 245, 243]),
+                    "{page:?} {dpi}"
+                );
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[0] < 110 && p[1] < 110 && p[2] < 110)
+                        .take(100)
+                        .count()
+                        >= 100,
+                    "{page:?} {dpi}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_controls_route_commands_without_showing_window() {
+    let mut win = Window::create("Codex Theme 隔离窗口测试").unwrap();
+    let mut m = sample(false);
+    win.draw(&m).unwrap();
+    let index = win.controls.len() - 1;
+    let button = win.controls[index];
+    // SAFETY: 消息只发送给本测试的不可见按钮，不启动任何后台任务。
+    unsafe {
+        assert_eq!(IsWindowVisible(win.hwnd), 0);
+        SendMessageW(button, BM_CLICK, 0, 0);
+        let mut msg = MSG::default();
+        assert_ne!(PeekMessageW(&mut msg, win.hwnd, CLICK, CLICK, PM_REMOVE), 0);
+        assert_eq!(
+            win.event(msg.wParam, msg.lParam),
+            Some(Event::Run(Action::Install(Some(Mode::Full))))
+        );
+        m.page = Page::Help;
+        win.draw(&m).unwrap();
+        assert!(GetWindowTextLengthW(GetDlgItem(win.hwnd, DOC as i32)) > 300);
+        assert_eq!(IsWindowVisible(win.hwnd), 0);
+    }
+}
+
+#[test]
+#[ignore = "生成不含真实个人数据的两张界面预览，仅写入指定的本轮预览目录"]
+fn render_previews() {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(std::env::var_os("THEME_PREVIEW_DIR").unwrap());
+    for (name, installed) in [("install", false), ("manage", true)] {
+        let pixels = render(&sample(installed), 96);
+        let mut f = std::fs::File::create_new(dir.join(format!("{name}.bmp"))).unwrap();
+        f.write_all(b"BM").unwrap();
+        for value in [
+            54 + pixels.len() as u32,
+            0,
+            54,
+            40,
+            view::WIDTH as u32,
+            view::HEIGHT as u32,
+            0x00200001,
+            0,
+            pixels.len() as u32,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            f.write_all(&value.to_le_bytes()).unwrap();
+        }
+        f.write_all(&pixels).unwrap();
+    }
+}

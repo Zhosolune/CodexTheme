@@ -445,18 +445,22 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     const prior=await readFile(choiceFile,'utf8');
     assert.match(await panel.locator('.maintenance strong').innerText(),/当前 v\d+\.\d+\.\d+/);
     assert.ok(await panel.getByRole('button',{name:'检查更新'}).isDisabled());
+    assert.match(await panel.getByRole('group',{name:'版本与更新'}).innerText(),/未配置在线更新源/);
     // 只在当前同步帧展示模拟发行数据，不接入下载进程。说明中的标签必须保持纯文本。
     const updateView=await daily.evaluate(selected=>{
       const {panel}=window[Symbol.for('local.codex.theme.studio.sheet')];
       const root=document.querySelector('[data-codex-theme-studio]').shadowRoot;
-      panel.refresh(selected,{current:'1.0.0',host:'99.0.0.0',compatibility:'unknown',configured:true,auto:true,
-        release:{latest:'1.1.0',notes:'<b>纯文本说明</b>',available:true}});
+      const data={current:'1.0.0',host:'99.0.0.0',compatibility:'unknown',configured:true,auto:true,
+        release:{latest:'1.1.0',notes:'<b>纯文本说明</b>',available:true}};
       const row=root.querySelector('.maintenance');
-      return [row.innerText.includes('最新 v1.1.0'),row.innerText.includes('尚未验证兼容性'),
+      panel.refresh(selected,{...data,installMode:'service-only'});
+      const lite=row.innerText.includes('仅服务')&&row.innerText.includes('立即更新');
+      panel.refresh(selected,{...data,installMode:'full'});
+      return [lite,row.innerText.includes('完整安装'),row.innerText.includes('最新 v1.1.0'),row.innerText.includes('尚未验证兼容性'),
         row.innerText.includes('立即更新'),row.querySelector('input').checked,
         row.querySelector('.notes').textContent,row.querySelectorAll('b').length];
     },JSON.parse(prior));
-    assert.deepEqual(updateView,[true,true,true,true,'更新说明\n<b>纯文本说明</b>',0]);
+    assert.deepEqual(updateView,[true,true,true,true,true,true,'更新说明\n<b>纯文本说明</b>',0]);
     await panel.getByRole('button',{name:'进入安全模式'}).click();
     await color('');
     await verify('native');

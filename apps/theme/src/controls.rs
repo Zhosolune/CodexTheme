@@ -14,6 +14,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Controls {
+    mode: Option<codex_theme::deployment::Mode>,
     pub safe: bool,
     pub host: String,
     source: Option<fn() -> Result<Release>>,
@@ -28,6 +29,10 @@ impl Controls {
     // 测试服务始终使用隔离页面，不向发行仓库发送 HTTP 请求。
     pub fn new(dir: &Path) -> Self {
         Self {
+            mode: dir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|root| codex_theme::deployment::Mode::read(root).ok().flatten()),
             safe: dir.join("safe-mode").is_file(),
             source: if cfg!(test) || release::REPOSITORY.is_empty() {
                 None
@@ -83,7 +88,7 @@ impl Controls {
     }
 
     pub fn view(&self, dir: &Path) -> Value {
-        json!({"current":release::CURRENT,"release":self.latest,"safe":self.safe,"host":self.host,
+        json!({"current":release::CURRENT,"installMode":self.mode,"release":self.latest,"safe":self.safe,"host":self.host,
             "compatibility":release::compatibility(&self.host),"auto":dir.join("auto-check").is_file(),
             "configured":self.source.is_some(),"busy":self.pending.is_some()||self.worker.is_some(),
             "message":if self.message.is_empty(){maintenance::last(dir).unwrap_or_default()}else{self.message.clone()}})

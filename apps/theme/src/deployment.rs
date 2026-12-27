@@ -3,19 +3,19 @@ use crate::{
     Result,
     changes::{self, Changes},
     links::SERVICE,
-    registration, release, windows,
+    registration, release,
 };
 use std::{
     collections::BTreeMap,
     fs,
     io::{Cursor, Read, Write},
     path::Path,
-    thread,
-    time::Duration,
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-pub const FILES: [&str; 9] = [
+pub const MANAGER: &str = "CodexTheme.exe";
+pub const CLI: &str = "bin/codex-theme.exe";
+pub const FILES: [&str; 11] = [
     SERVICE,
     "assets/fonts/GoogleSansCode.ttf",
     "assets/fonts/GoogleSansFlex.ttf",
@@ -25,11 +25,58 @@ pub const FILES: [&str; 9] = [
     "assets/fonts/OFL.txt",
     "第三方许可.txt",
     "使用说明.txt",
+    CLI,
+    MANAGER,
 ];
+// 前九项保持 v0.4 及更早版本的顺序，兼容已有快照。
+const ORIGINAL: usize = 9;
+
+/// 安装类型只由已提交的安装记录决定。旧记录没有图形管理程序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    Full,
+    ServiceOnly,
+}
+
+impl Mode {
+    /// 标识和文件在同一个安装事务中更新。无法识别的标识禁止写入。
+    pub fn read(root: &Path) -> Result<Option<Self>> {
+        let files = owned(root)?;
+        Ok(if files.is_empty() {
+            None
+        } else if files.contains(&MANAGER) {
+            Some(Self::Full)
+        } else {
+            Some(Self::ServiceOnly)
+        })
+    }
+
+    fn marker(self) -> &'static [u8] {
+        match self {
+            Self::Full => b"full",
+            Self::ServiceOnly => b"service-only",
+        }
+    }
+}
+
+/// 返回安装记录实际拥有的文件，防止清理旧版目录中的同名第三方文件。
+pub fn owned(root: &Path) -> Result<&'static [&'static str]> {
+    Ok(
+        match changes::read(&root.join(".local/installed"))?.as_deref() {
+            Some(b"full") => &FILES,
+            Some(b"1") => &FILES[..ORIGINAL],
+            Some(b"service-only") => &FILES[..FILES.len() - 1],
+            None => &[],
+            _ => return Err("安装模式记录异常，已停止操作。".into()),
+        },
+    )
+}
 pub const BACKUP: &str = "previous.zip.sha256";
+pub const REPAIR: &str = "desktop-repair.zip.sha256";
 const INVALID: &str = "安装包文件缺失、重复或超出限制。";
 const DAMAGED: &str = "没有可用的上一版备份，或备份已损坏。";
-pub(crate) const LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 96 * 1024 * 1024;
 pub(crate) type Files = BTreeMap<String, Vec<u8>>;
 
 // ZIP 名称只做精确匹配，绝不拼接归档中的路径。限制实际解压总量和各项大小。
@@ -80,6 +127,34 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// 安装前按目标模式裁剪，服务模式永远不写入或启动桌面程序。
+    pub fn select(mut self, mode: Mode) -> Result<Self> {
+        if mode == Mode::ServiceOnly {
+            self.files.remove(MANAGER);
+        } else if !self.files.contains_key(MANAGER) {
+            return Err("此版本没有图形管理程序。".into());
+        }
+        Ok(self)
+    }
+
+    /// 回退包的文件白名单同时表示其原始安装模式。
+    pub fn mode(&self) -> Mode {
+        if self.files.contains_key(MANAGER) {
+            Mode::Full
+        } else {
+            Mode::ServiceOnly
+        }
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        if self.files.contains_key(MANAGER) {
+            &FILES
+        } else if self.files.contains_key(CLI) {
+            &FILES[..FILES.len() - 1]
+        } else {
+            &FILES[..ORIGINAL]
+        }
+    }
     /// 读取由打包脚本内嵌的完整离线安装包。
     pub fn embedded(bytes: &[u8]) -> Result<Self> {
         Ok(Self {
@@ -98,15 +173,71 @@ impl Bundle {
         self.files.get(name).map(Vec::as_slice)
     }
 
+    // 仅完整版保留与已安装版本严格匹配的离线修复材料，不含用户数据。
+    fn cache(&self, root: &Path, changes: &mut Changes) -> Result<()> {
+        let path = root.join(".local").join(REPAIR);
+        if self.mode() != Mode::Full {
+            return changes.remove(&path);
+        }
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        for name in FILES {
+            zip.start_file(name, options).map_err(|_| INVALID)?;
+            zip.write_all(self.files.get(name).ok_or(INVALID)?)
+                .map_err(|_| INVALID)?;
+        }
+        let mut data = zip.finish().map_err(|_| INVALID)?.into_inner();
+        data.extend_from_slice(release::digest(&data).as_bytes());
+        changes.write(&path, &data)
+    }
+
+    /// 仅用于已安装的管理器，旧程序和损坏缓存均回到原始安装包修复。
+    pub fn local_repair(root: &Path) -> Result<Self> {
+        let err = "离线修复材料缺失、损坏或版本不一致，请用同版或新版完整安装包修复。";
+        if Mode::read(root)? != Some(Mode::Full)
+            || installed_version(root).as_deref() != Some(release::CURRENT)
+        {
+            return Err(err.into());
+        }
+        let bytes = changes::read(&root.join(".local").join(REPAIR))?.ok_or(err)?;
+        let (data, hash) = bytes.split_at(bytes.len().checked_sub(64).ok_or(err)?);
+        if release::digest(data).as_bytes() != hash {
+            return Err(err.into());
+        }
+        Self::embedded(data).map_err(|_| err.into())
+    }
+
     // 旧开发目录仅管理服务程序，绝不接管其余文件。
     fn write(&self, root: &Path, legacy: bool, changes: &mut Changes) -> Result<()> {
-        if !legacy {
+        if legacy {
+            changes.write(&root.join(SERVICE), self.files.get(SERVICE).ok_or(INVALID)?)?;
+        } else {
+            let before = owned(root)?;
+            let after = self.names();
             fs::create_dir_all(root.join("assets/fonts")).map_err(|_| INVALID)?;
-        }
-        for &name in FILES.iter().rev() {
-            if !legacy || name == SERVICE {
+            if after.contains(&CLI) {
+                fs::create_dir_all(root.join("bin")).map_err(|_| INVALID)?;
+            }
+            for name in before.iter().filter(|n| !after.contains(n)) {
+                changes.remove(&root.join(name))?;
+            }
+            for &name in after.iter().rev() {
+                if matches!(name, CLI | MANAGER)
+                    && !before.contains(&name)
+                    && root.join(name).exists()
+                {
+                    return Err(format!("安装目录已有不属于本安装的 {name}，请先核对。"));
+                }
                 changes.write(&root.join(name), self.files.get(name).ok_or(INVALID)?)?;
             }
+            let marker = if after.len() == ORIGINAL {
+                b"1"
+            } else {
+                self.mode().marker()
+            };
+            changes.write(&root.join(".local/installed"), marker)?;
         }
         let version = root.join(".local/version");
         if let Some(value) = &self.version {
@@ -139,10 +270,8 @@ fn save_previous(root: &Path, legacy: bool, next: &Bundle, changes: &mut Changes
     let version = installed_version(root).unwrap_or_else(|| "unknown".into());
     zip.start_file("version", options).map_err(|_| err)?;
     zip.write_all(version.as_bytes()).map_err(|_| err)?;
-    for name in FILES {
-        if legacy && name != SERVICE {
-            continue;
-        }
+    let names = if legacy { &[SERVICE][..] } else { owned(root)? };
+    for &name in names {
         let data;
         let bytes = if name == SERVICE {
             &previous
@@ -175,13 +304,18 @@ pub fn previous(root: &Path, legacy: bool) -> Result<Bundle> {
     if release::digest(archive).as_bytes() != hash {
         return Err(DAMAGED.into());
     }
-    let mut names = if legacy {
-        vec![SERVICE]
+    // 仅接受完整、仅服务、旧版受管或旧开发目录四种精确白名单。
+    let mut files = if legacy {
+        unpack(archive, &[SERVICE, "version"]).map_err(|_| DAMAGED)?
     } else {
-        FILES.to_vec()
+        (ORIGINAL..=FILES.len())
+            .find_map(|n| {
+                let mut names = FILES[..n].to_vec();
+                names.push("version");
+                unpack(archive, &names).ok()
+            })
+            .ok_or(DAMAGED)?
     };
-    names.push("version");
-    let mut files = unpack(archive, &names).map_err(|_| DAMAGED)?;
     let version =
         String::from_utf8(files.remove("version").ok_or(DAMAGED)?).map_err(|_| DAMAGED)?;
     let version = match version.as_str() {
@@ -194,6 +328,15 @@ pub fn previous(root: &Path, legacy: bool) -> Result<Bundle> {
 
 /// 安装器与面板工作进程互斥。调用方持锁后重新读取版本与安装状态。
 pub fn lock(root: &Path) -> Result<fs::File> {
+    // 不沿受管子目录中的联接点写入外部路径，尤其要保护卸载时的 bin 和字体目录。
+    use std::os::windows::fs::MetadataExt;
+    for name in [".local", ".local/resident", "assets", "assets/fonts", "bin"] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(m) if m.is_dir() && m.file_attributes() & 0x400 == 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(format!("安装子目录 {name} 不是普通目录，已停止操作。")),
+        }
+    }
     let dir = root.join(".local/resident");
     fs::create_dir_all(&dir).map_err(|_| "无法写入安装目录。")?;
     let guard = fs::File::options()
@@ -208,13 +351,29 @@ pub fn lock(root: &Path) -> Result<fs::File> {
 
 /// 安装、更新或主动回退。调用者已经持有安装锁。
 pub fn activate(root: &Path, next: &Bundle, legacy: bool, rollback: bool) -> Result<()> {
-    release::compatible(&windows::locate()?.version)?;
+    registration::check_client(root)?;
     if next.version.is_none() && root.join(".local/resident/safe-mode").exists() {
         return Err("早期版本不支持安全模式，请先明确退出安全模式。".into());
     }
-    install(root, next, legacy, rollback, |folder, changes| {
-        registration::configure(folder, Some(changes), next.version())
-    })
+    let before = Mode::read(root)?;
+    let had_cli = owned(root)?.contains(&CLI);
+    let integrated = !legacy && next.files.contains_key(CLI);
+    let result = install(root, next, legacy, rollback, |folder, changes| {
+        if !legacy {
+            crate::integration::sync(
+                root,
+                before == Some(Mode::Full),
+                integrated.then(|| next.mode()),
+                next.version(),
+                changes,
+            )?;
+        }
+        registration::configure(folder, changes, false, next.version())
+    });
+    if !legacy && result.is_ok() && had_cli != integrated {
+        crate::integration::notify_environment();
+    }
+    result
 }
 
 // 在停服前完成快照。验活是事务的最后一步，失败后先还原文件，再恢复原运行状态。
@@ -233,20 +392,12 @@ fn install(
         if !rollback && (legacy || folder.join("installed").is_file()) {
             save_previous(root, legacy, next, &mut changes)?
         }
-        changes.remove(&dir.join("enabled"))?;
-        for _ in 0..150 {
-            if !registration::service_running(&dir) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        if registration::service_running(&dir) {
-            return Err("服务仍在退出，请稍后重试。".into());
-        }
-        next.write(root, legacy, &mut changes)?;
+        // 离线压缩可能耗时，在停服之前完成。
         if !legacy {
-            changes.write(&folder.join("installed"), b"1")?
+            next.cache(root, &mut changes)?;
         }
+        registration::suspend(&dir, &mut changes)?;
+        next.write(root, legacy, &mut changes)?;
         register(&folder, &mut changes)
     })();
     if let Err(error) = result {
@@ -284,6 +435,83 @@ mod tests {
     }
 
     #[test]
+    fn mode_switch_repair_and_rollback_keep_personal_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _lock = lock(root).unwrap();
+        let dir = root.join(".local/resident");
+        let marker = root.join(".local/installed");
+        let cache = root.join(".local").join(REPAIR);
+        fs::write(dir.join("choice"), b"custom").unwrap();
+        let package = |mode| {
+            Bundle::embedded(&test_package())
+                .unwrap()
+                .select(mode)
+                .unwrap()
+        };
+        let run = |next: &Bundle, fail: bool| {
+            install(root, next, false, false, |_, _| {
+                if fail {
+                    Err("模拟验活失败".into())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let lite = package(Mode::ServiceOnly);
+        let full = package(Mode::Full);
+        run(&lite, false).unwrap();
+        assert_eq!(owned(root).unwrap().len(), 10);
+        assert!(!root.join(MANAGER).exists() && !cache.exists());
+        assert!(root.join(CLI).is_file());
+        assert!(run(&full, true).is_err());
+        assert_eq!(Mode::read(root).unwrap(), Some(Mode::ServiceOnly));
+        assert!(!root.join(MANAGER).exists() && !cache.exists());
+        run(&full, false).unwrap();
+        assert!(root.join(MANAGER).is_file() && cache.is_file());
+        fs::remove_file(root.join(FILES[1])).unwrap();
+        let local = Bundle::local_repair(root).unwrap();
+        run(&local, false).unwrap();
+        assert_eq!(fs::read(root.join(FILES[1])).unwrap(), b"new");
+        assert!(run(&lite, true).is_err());
+        assert_eq!(Mode::read(root).unwrap(), Some(Mode::Full));
+        assert!(root.join(MANAGER).is_file() && cache.is_file());
+        fs::write(&cache, b"broken").unwrap();
+        assert!(Bundle::local_repair(root).is_err());
+        run(&lite, false).unwrap();
+        assert!(!root.join(MANAGER).exists() && !cache.exists());
+        fs::write(marker, b"future-mode").unwrap();
+        assert!(run(&full, false).is_err());
+        assert_eq!(fs::read(dir.join("choice")).unwrap(), b"custom");
+    }
+
+    #[test]
+    fn migrate_and_rollback_original_nine_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _lock = lock(root).unwrap();
+        fs::create_dir_all(root.join("assets/fonts")).unwrap();
+        for name in &FILES[..ORIGINAL] {
+            fs::write(root.join(name), b"old").unwrap();
+        }
+        fs::write(root.join(".local/installed"), b"1").unwrap();
+        fs::write(root.join(".local/version"), b"0.4.0").unwrap();
+        let full = Bundle::embedded(&test_package()).unwrap();
+        let run = |next: &Bundle, rollback| install(root, next, false, rollback, |_, _| Ok(()));
+        fs::write(root.join(MANAGER), b"other").unwrap();
+        assert!(run(&full, false).is_err());
+        assert_eq!(fs::read(root.join(MANAGER)).unwrap(), b"other");
+        fs::remove_file(root.join(MANAGER)).unwrap();
+        run(&full, false).unwrap();
+        let snapshot = previous(root, false).unwrap();
+        assert_eq!(snapshot.version(), Some("0.4.0"));
+        run(&snapshot, true).unwrap();
+        assert_eq!(owned(root).unwrap().len(), ORIGINAL);
+        assert!(!root.join(MANAGER).exists() && !root.join(CLI).exists());
+        assert_eq!(fs::read(root.join(SERVICE)).unwrap(), b"old");
+    }
+
+    #[test]
     fn restore_fresh_update_and_legacy_after_registration_failure() {
         for (installed, legacy) in [(false, false), (true, false), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
@@ -294,12 +522,13 @@ mod tests {
             fs::write(dir.join("choice"), b"personal").unwrap();
             if installed {
                 fs::create_dir_all(root.join("assets/fonts")).unwrap();
+                fs::create_dir_all(root.join("bin")).unwrap();
                 for name in FILES {
                     fs::write(root.join(name), b"old").unwrap();
                 }
                 fs::write(dir.join("enabled"), b"45678").unwrap();
                 if !legacy {
-                    fs::write(&marker, b"1").unwrap();
+                    fs::write(&marker, b"full").unwrap();
                 }
             }
             let err = install(

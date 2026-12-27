@@ -1,13 +1,17 @@
 Codex Theme · Windows 当前用户安装版
 
-运行安装程序，选择安装。更新或卸载时重新运行安装程序。
+双击安装包，点击「立即安装」。完整版在开始菜单添加 Codex Theme，并随服务提供系统托盘入口。
+关闭管理窗口不会停止服务。使用「运行诊断」可复制脱敏报告。使用「服务设置」管理登录启动、原版联动和安全模式。
+只需要服务时在 PowerShell 运行 .\CodexTheme-Setup-x64.exe install --service-only | Out-Host，无管理窗口与托盘。
+两种模式都向当前用户 PATH 添加专用 bin 目录。新开终端即可使用 codex-theme 命令。
+新安装或切换模式时可显式指定 install --full 或 install --service-only，已有个人主题与配置保留。
 服务通过当前用户注册表 Run 的 CodexThemeService 项登录启动，不接管 ChatGPT 图标、快捷方式或任务栏固定项。
 升级时按备份一次性还原旧版入口，移除本安装的旧登录链接和未被改动的专用快捷方式。已删除的入口不会补建，用户修改过的入口会保留。若任务栏仍有旧参数，请从原版图标重新固定。
 新安装和首次迁移默认启用原版联动。可在服务目录执行 CodexThemeService.exe start-menu off --json 关闭，改为 on 恢复。修复会保留新版的选择。
 服务须在 500 毫秒内发现由资源管理器、开始菜单或受支持的搜索宿主启动的无参数 ChatGPT，随后在 400 毫秒内完成核验。符合条件时在窗口出现前结束刚启动的进程，通过官方 chatgpt-desktop.exe 别名带联动参数重开一次。已有会话保持原样。
 联动会让客户端自动分配本机调试端口，其他本机程序也可能访问。请仅在可信电脑使用。
 10 秒内最多自动重开 3 次，重开出错后暂停 10 秒。客户端比服务更早启动时，请在方便时完全退出 ChatGPT（含托盘），等服务就绪后再点原版图标。doctor 可查看最近一次判定和耗时。
-在「设置 → 外观 → Codex Theme」选择内置主题或导入可信的 .cdtheme 文件。
+第一次会保留官方配色。看到「设置 → 外观 → Codex Theme」说明已连接，点击「全部主题」选择内置主题，或导入可信的 .cdtheme 文件。
 界面会在写入前显示作者和版本。同标识可更新。移除正在使用的个人主题时自动回到官方主题。
 变更列表显示文件类型图标和可解析的绝对目录。悬停目录可看完整路径，分享截图前请注意隐藏个人目录信息。
 使用 Codex Theme 时，下方官方主题、配色和字体选项会锁定。点「切至 ChatGPT 基础主题」后即可调整，点「启用 Codex Theme」可恢复上次选择。
@@ -20,13 +24,14 @@ Codex Theme · Windows 当前用户安装版
 .\CodexThemeService.exe verify | Out-Host
 doctor 检查安装环境和启动入口，verify 还会检查主窗口中的面板和实际生效的样式。主动切到官方外观时显示官方模式。
 退出码 0 表示通过或仅有提示，1 表示异常，2 表示参数错误。请确认原版联动已开启。
-外观面板显示版本、更新说明和客户端兼容提示。默认关闭自动检查，未配置 GitHub 仓库时请使用离线安装包。
+检查更新位于 ChatGPT → 设置 → 外观 → Codex Theme。官方更新源为 GitHub 的 Zhosolune/CodexTheme，默认关闭自动检查。尚无公开正式版时可以继续使用当前安装。
 自动检查只读取版本信息。点击「立即更新」后校验程序，按需下载字体，重启主题服务并验活。客户端保持运行。
 诊断个人主题问题时选择「进入安全模式」。设置保留到手动退出，退出后恢复主题与字体。面板打不开时运行以下命令。
 .\CodexThemeService.exe safe-mode on --json | Out-Host
 .\CodexThemeService.exe safe-mode off --json | Out-Host
-安装器检测到失败会尝试还原文件、入口及原运行状态。完整安装更新后可在安装器选择「更新或修复」再选「回退上一版」。
+安装器检测到失败会尝试还原文件、入口及原运行状态。更新后可在服务概览点击「回退上一版」，恢复备份对应的组件。
 保留一份程序备份，不覆盖个人选择。强制结束或断电后请重新运行完整安装器修复。
-安装器命令为 install、repair、update、rollback、uninstall。服务另支持 status、check-update、auto-check on/off。命令末尾追加 --json 可供 Agent 读取。
+安装后可用 codex-theme status、doctor、verify、start、stop、restart、repair、rollback 等命令。命令末尾追加 --json 可供 Agent 读取。
+完整安装可从管理窗口、Windows「已安装的应用」卸载。两种模式都可运行 codex-theme uninstall，或使用安装包的 uninstall 命令。
 卸载时删除指向本安装的注册表登录项，若旧入口仍待恢复会再尝试一次。保留 .local/resident/themes 下的个人主题和字体选择。
 请再次完全退出客户端以关闭本次会话已经打开的调试端口。

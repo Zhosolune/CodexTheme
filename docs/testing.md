@@ -21,6 +21,11 @@
 
 ### 安装与诊断
 
+- `cargo test --locked -p codex-theme --lib gui::` 用内存画布检查 100%、125%、150%、200% 缩放的布局，在隐藏窗口验证按钮路由。测试使用模拟状态，不读取实际主题库。
+- 打包后可运行 `cargo test --locked -p codex-theme --bin CodexTheme-Setup isolated_manager_windows -- --ignored`。在独立不可见桌面启动发布版安装器与管理器，只导航到帮助、设置和取消卸载，不触发安装或停服。
+- `cargo test --locked -p codex-theme --lib volatile_login -- --ignored` 还会将命令行 PATH、卸载记录和登录项绑定到随机易失键，并把管理入口限定在临时目录。使用模拟程序文件测试完整版安装、修复、切换模式、冲突撤销、卸载与个人数据保留。
+- `verify_delivery` 还会在临时目录调用打包的 CLI 卸载仅服务副本，验证命令程序自行删除及个人配置保留。需能只读核对当前用户登录项，随机路径不匹配真实服务。
+
 - `cargo test --locked -p codex-theme --lib verify_suspended_alias -- --ignored --nocapture` 走正式联动的候选进程创建和核验流程，仅回收本轮挂起进程。另用 `cargo test --locked -p codex-theme --lib real_alias_shortcuts -- --ignored` 在临时目录验证指向真实商店版本的六个旧入口、过期路径、AppsFolder 原件、回滚与还原，不触及现有快捷方式。
 - `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_updater -- --ignored --nocapture` 通过官方别名启动独立、未登录的联网实例，等待宿主的后台更新检查，最长 360 秒。只汇总本轮更新器事件和官方清单响应，临时网络日志随目录清理。该项不触发手动安装或重启。清单 HTTP 成功表示更新器已发出请求并收到响应，是否有可用更新以明确的检查结果为准。
 - `cargo test --locked -p codex-theme launch` 同时验证独立检测线程、含空格的无参数完整路径、快速退出重开、短时重开保护及安装锁竞争。
@@ -34,7 +39,7 @@
 - `cargo test --locked -p codex-theme --lib` 在临时目录验证旧固定端口和动态端口入口、专用链接、损坏备份、只读文件、用户改动、锁竞争、延后迁移和事务撤销。登录项命令长度及路径测试不写注册表。
 - `cargo test --locked -p codex-theme --lib volatile_login -- --ignored` 需要创建临时注册表键的权限。每个测试只使用 HKCU 软件分支下随机命名的易失测试键，验证实际注册表读写、冲突保护、修复、回滚、关闭设置和卸载，退出时删除测试键。不要使用真实 Run 项测试。
 - `cargo test --locked -p codex-theme --lib deployment::` 用微型安装包覆盖新装、旧版就地维护、注册失败、连续更新、修复、失败恢复、主动回退和个人文件保护。`cargo test --locked -p codex-theme --lib release::` 用内存中的 GitHub 响应和资产检查正式版筛选、宿主策略、下载失败、来源与摘要、路径白名单和字体复用。HTTP 跳转策略另见 `https::`。
-- 打包后执行 `cargo test --locked -p codex-theme verify_delivery -- --ignored`。检查实际 EXE 内嵌文件、备份与还原、在线分包的首次加载和字体复用，还在隔离目录调用发布版 JSON 命令，验证开关、参数错误、缺失备份和未配置源。测试不注册入口，不启动真实常驻服务，不访问 GitHub。
+- 打包后执行 `cargo test --locked -p codex-theme verify_delivery -- --ignored`。检查实际 EXE 内嵌文件、备份与还原、在线分包的首次加载和字体复用，还在隔离目录调用发布版 JSON 命令，验证开关、参数错误、缺失备份和更新源配置。测试不注册入口，不启动真实常驻服务，不访问 GitHub。
 - `node tests/ui.mjs --suite service` 在独立 Edge 中启动测试服务，由另一个测试进程运行正式的只读窗口探针。分别核对主题已应用、样式被禁用、移除主题后回到官方外观，另检查不匹配端口被拒绝。只在测试编译时允许显式指定该测试页与进程。
 - 该分组还核对启动验活的会话和版本、离线面板、模拟更新说明纯文本、未知宿主提示、个人样式进入安全模式和重载后的恢复。测试编译的面板禁用真实网络。实际发布前另在全新 Windows 用户下手工测试安装、升级、回退和卸载，使用已配置的测试仓库验证真实 GitHub 下载。
 

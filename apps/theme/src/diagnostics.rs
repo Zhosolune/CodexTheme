@@ -245,12 +245,16 @@ fn diagnose(root: &Path, verify: bool) -> Report {
     let Some(installation) = installation else {
         return report;
     };
-    report.check(
-        "startup",
-        registration::login_matches(&root.join(links::SERVICE)).unwrap_or(false),
-        "当前用户 Run 登录项指向本安装目录",
-        "无法确认当前用户 Run 登录项，请检查同名项和权限后修复。",
-    );
+    if dir.join("no-login").is_file() {
+        report.push("startup", "warn", "已按设置关闭登录启动。");
+    } else {
+        report.check(
+            "startup",
+            registration::login_matches(&root.join(links::SERVICE)).unwrap_or(false),
+            "当前用户 Run 登录项指向本安装目录",
+            "无法确认当前用户 Run 登录项，请检查同名项和权限后修复。",
+        );
+    }
     if !registration::migrated(&dir, installation) {
         report.push(
             "migration",

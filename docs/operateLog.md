@@ -1,5 +1,13 @@
 # 操作记录
 
+## 2026-12-28 03:19 · 新增、修改 · 双模式部署与管理窗口
+
+- **目标**　普通用户通过图形管理器完成安装与维护，自动化可单独部署和卸载服务。检查更新统一使用 ChatGPT 外观面板。
+- **新增**　`apps/theme/src/gui/`、`manager.rs`、`tray.rs`、`cli.rs`、`installer.rs`、`integration.rs`、`apps/theme/resources.rs`。实现安装引导、服务控制、图形诊断、托盘、当前用户命令入口、开始菜单和卸载记录，支持模式转换与自卸载。
+- **修改**　`apps/theme/src/` 的部署、注册、状态、更新及面板逻辑，`Cargo.toml`、`Cargo.lock`、`apps/theme/` 构建配置和 `scripts/package.ps1`。按模式写入组件，支持旧快照、离线修复和失败恢复，发布源固定到 Zhosolune/CodexTheme。同步 `README.md`、`docs/` 和 v0.5.0 记录。
+- **已测试**　`apps/theme/src/tests/desktop.rs`、`tests/service-ui.mjs` 等。常规 Rust 测试 55 项、Clippy、核心 24 项、无头 UI 8 组、隔离注册表 4 项、实际交付物 3 项、独立桌面安装与管理窗口导航通过。实测正式版查询返回尚无公开发行版。
+- **待测试**　独立 Windows 用户的实际登录、托盘菜单与商店客户端冷启动联测，以及首个正式发行包的在线升级。模式转换测试在临时目录及易失注册表中执行，使用模拟服务验活。
+
 ## 2026-12-27 23:27 · 重构 · v0.4.0 原版启动与登录迁移
 
 - **重构** `apps/theme/src/service.rs`、`apps/theme/src/windows/launch.rs`、`apps/theme/src/windows/processes.rs`。为减少原版入口漏检，在主题库加载前建立基线，前 30 秒按约 15 毫秒采样，随后约 30 毫秒。保留完整快照并有限重试读取，统一带空格路径识别，核验搜索宿主。保留已有实例、窗口、启动来源和工作进程保护。

@@ -441,6 +441,9 @@ pub fn run(folder: &Path) -> Result<()> {
     } else {
         None
     };
+    // 先建立启动监听再初始化托盘；测试实例和仅服务安装不创建窗口。
+    let _tray = (fixture.is_none() && !cfg!(test))
+        .then(|| folder.parent().and_then(crate::tray::Tray::start));
     let owner = Uuid::new_v4().to_string();
     storage::atomic_write(&dir.join("owner"), owner.as_bytes())
         .map_err(|_| "无法写入本轮服务标记。")?;

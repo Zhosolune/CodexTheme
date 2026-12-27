@@ -74,6 +74,9 @@ pub fn status(root: &Path) -> Value {
     let folder = root.join(".local");
     let dir = folder.join("resident");
     json!({"installedVersion":deployment::installed_version(root),"safeMode":dir.join("safe-mode").is_file(),
+        "installMode":deployment::Mode::read(root).ok().flatten(),
+        "running":crate::registration::service_running(&dir),
+        "login":crate::registration::login_matches(&root.join(SERVICE)).unwrap_or(false),
         "startMenu":fs::read(dir.join("start-menu")).is_ok_and(|v|v == b"1"),
         "legacyPending":crate::registration::pending(&dir),
         "lastLaunch":crate::windows::last_launch(&dir),

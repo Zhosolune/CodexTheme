@@ -138,6 +138,9 @@ pub(crate) fn get(address: &str, limit: usize, binary: bool) -> Result<Vec<u8>> 
                 url = Url::parse(&value).map_err(|_| SOURCE)?;
                 continue;
             }
+            if status == 404 && !binary && url.path().ends_with("/releases/latest") {
+                return Err("尚未找到公开的正式发行版。当前安装可以继续使用。".into());
+            }
             if status != 200 {
                 return Err(format!("GitHub Releases 返回 HTTP {status}，请稍后重试。"));
             }

@@ -1,7 +1,7 @@
 //! 发布策略集中在这里。仓库由发行方构建时固定，运行时不接受下载地址或脚本。
 use crate::{
     Result, changes,
-    deployment::{Bundle, FILES, LIMIT, unpack},
+    deployment::{Bundle, CLI, FILES, LIMIT, MANAGER, Mode, unpack},
     https,
 };
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,8 @@ pub const ARCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "x64"
 };
-pub const REPOSITORY: &str = "";
+// 发行方固定更新源，运行环境、客户端与主题包均不可改写。
+pub const REPOSITORY: &str = "Zhosolune/CodexTheme";
 const REQUIRE_IMMUTABLE: bool = true;
 const OBSERVED: &[&str] = &["26.1218.6710.0"];
 const BLOCKED: &[&str] = &[];
@@ -221,7 +222,10 @@ impl Release {
     fn fetch(&self, root: &Path, endpoint: &str, get: Fetch<'_>) -> Result<Bundle> {
         self.identity()?;
         let bytes = download(endpoint, asset(&self.assets, "Update")?, get)?;
-        let mut files = unpack(&bytes, &[FILES[0], FILES[7], FILES[8], "manifest.json"])?;
+        let mut files = unpack(
+            &bytes,
+            &[FILES[0], FILES[7], FILES[8], CLI, MANAGER, "manifest.json"],
+        )?;
         let manifest: Manifest =
             serde_json::from_slice(&files.remove("manifest.json").ok_or(DAMAGED)?)
                 .map_err(|_| DAMAGED)?;
@@ -254,10 +258,11 @@ impl Release {
         if files.values().map(Vec::len).sum::<usize>() > LIMIT {
             return Err(DAMAGED.into());
         }
-        Ok(Bundle {
+        Bundle {
             version: Some(self.latest.clone()),
             files,
-        })
+        }
+        .select(Mode::read(root)?.unwrap_or(Mode::ServiceOnly))
     }
 }
 
@@ -384,10 +389,15 @@ mod tests {
         let root = temp.path();
         let files: BTreeMap<_, _> = FILES.iter().map(|&n| (n, digest(n.as_bytes()))).collect();
         let mut manifest = json!({"arch":ARCH,"version":"1.0.0","files":files});
-        let core = [FILES[0], FILES[7], FILES[8]];
+        let core = [FILES[0], FILES[7], FILES[8], CLI, MANAGER];
         let update = archive(&core, Some(manifest.clone()));
         let fonts = archive(&FILES[1..7], None);
+        let lite = load(root, "1.0.0", &update, &fonts, 2).unwrap();
+        assert!(lite.file(MANAGER).is_none() && lite.file(CLI).is_some());
+        fs::create_dir_all(root.join(".local")).unwrap();
+        fs::write(root.join(".local/installed"), b"full").unwrap();
         let bundle = load(root, "1.0.0", &update, &fonts, 2).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("assets/fonts")).unwrap();
         for name in FILES {
             fs::write(root.join(name), bundle.file(name).unwrap()).unwrap()

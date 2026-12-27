@@ -61,7 +61,11 @@ fn configure_login(
     changes: &mut Changes,
     restore: impl FnOnce(&mut Changes) -> Result<bool>,
 ) -> Result<()> {
-    changes.register(login)?;
+    if dir.join("no-login").is_file() {
+        changes.unregister(login)?;
+    } else {
+        changes.register(login)?;
+    }
     let first = fresh || !migrated(dir, installation);
     if !fresh && (first || pending(dir)) {
         if restore(changes)? {
@@ -148,12 +152,9 @@ fn finish_upgrade(
     Ok(true)
 }
 
-// 停服后只清理本安装的登录项。新装且无旧记录时无需访问 Shell。
-fn uninstall(dir: &Path, service: &Path, installation: u16, login: Login) -> Result<()> {
-    let enabled = dir.join("enabled");
-    if enabled.exists() {
-        fs::remove_file(enabled).map_err(|_| "无法关闭常驻服务。")?
-    }
+/// 在同一事务内暂停服务。停止等待超时则交给调用方逆序还原启用标记。
+pub(crate) fn suspend(dir: &Path, changes: &mut Changes) -> Result<()> {
+    changes.remove(&dir.join("enabled"))?;
     for _ in 0..140 {
         if !service_running(dir) {
             break;
@@ -163,27 +164,43 @@ fn uninstall(dir: &Path, service: &Path, installation: u16, login: Login) -> Res
     if service_running(dir) {
         return Err("服务正在清理样式，请稍后重试。".into());
     }
-    let mut changes = Changes::default();
-    let result = (|| {
-        if !migrated(dir, installation) || pending(dir) {
-            if links::migrate(dir, service, installation, &mut changes)? {
-                changes.write(&dir.join(PENDING), b"1")?;
-            } else {
-                changes.remove(&dir.join(PENDING))?;
-            }
+    Ok(())
+}
+
+// 停服后只清理本安装的登录项。新装且无旧记录时无需访问 Shell。
+fn uninstall(
+    dir: &Path,
+    service: &Path,
+    installation: u16,
+    login: Login,
+    changes: &mut Changes,
+) -> Result<()> {
+    suspend(dir, changes)?;
+    if !migrated(dir, installation) || pending(dir) {
+        if links::migrate(dir, service, installation, changes)? {
+            changes.write(&dir.join(PENDING), b"1")?;
+        } else {
+            changes.remove(&dir.join(PENDING))?;
         }
-        changes.remove(&dir.join("start-menu"))?;
-        changes.remove(&dir.join(MIGRATED))?;
-        changes.remove(&dir.join("port"))?;
-        if login.matches()? {
-            login.remove()?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        changes.rollback()?;
     }
-    result
+    changes.remove(&dir.join("start-menu"))?;
+    changes.remove(&dir.join(MIGRATED))?;
+    changes.remove(&dir.join("port"))?;
+    changes.remove(&dir.join("no-login"))?;
+    changes.unregister(login)
+}
+
+/// 单独设置登录启动，不改变当前服务运行状态和图标联动。
+pub(crate) fn set_login(root: &Path, on: bool, changes: &mut Changes) -> Result<()> {
+    let login = Login::new(&root.join(SERVICE))?;
+    let marker = root.join(".local/resident/no-login");
+    if on {
+        changes.register(login)?;
+        changes.remove(&marker)
+    } else {
+        changes.unregister(login)?;
+        changes.write(&marker, b"1")
+    }
 }
 
 /// 只读核对当前用户 Run 项。
@@ -194,7 +211,8 @@ pub fn login_matches(service: &Path) -> Result<bool> {
 /// 在安装器持有安装目录锁期间配置当前用户入口，失败由外层一起撤销文件和入口。
 pub fn configure(
     folder: &Path,
-    changes: Option<&mut Changes>,
+    changes: &mut Changes,
+    removing: bool,
     version: Option<&str>,
 ) -> Result<()> {
     let service = folder.parent().ok_or("找不到安装目录")?.join(SERVICE);
@@ -210,8 +228,9 @@ pub fn configure(
     let record = dir.join("port");
     let fresh = !record.exists();
     let installation = if fresh {
-        if changes.is_none() {
-            return Ok(());
+        if removing {
+            suspend(&dir, changes)?;
+            return changes.unregister(Login::new(&service)?);
         }
         // 沿用旧记录格式便于回退。安装标识只用于匹配入口，不占用任何监听端口。
         49152 + (uuid::Uuid::new_v4().as_u128() as u16 % 16384)
@@ -222,15 +241,13 @@ pub fn configure(
             .filter(|v| *v != 0)
             .ok_or("服务配置损坏，已保留备份。")?
     };
-    let Some(changes) = changes else {
-        return uninstall(&dir, &service, installation, Login::new(&service)?);
-    };
+    if removing {
+        return uninstall(&dir, &service, installation, Login::new(&service)?, changes);
+    }
     if !service.is_file() {
         return Err("缺少 CodexThemeService.exe，请重新安装 Codex Theme。".into());
     }
-    let app = windows::locate()?;
-    crate::release::compatible(&app.version)?;
-    windows::checked_alias(&app.exe)?;
+    check_client(folder.parent().ok_or("安装目录无效。")?)?;
     let bytes = installation.to_string();
     changes.write(&record, bytes.as_bytes())?;
     configure_native(&dir, &service, installation, fresh, changes)?;
@@ -242,7 +259,23 @@ pub fn configure(
         changes.remove(&dir.join(MIGRATED))?;
     }
     changes.write(&dir.join("enabled"), bytes.as_bytes())?;
+    #[cfg(test)]
+    if crate::integration::test_host::path(folder.parent().unwrap()).is_some() {
+        return Ok(());
+    }
     launch(folder, true, version)
+}
+
+/// 在写入前和激活时复查宿主兼容性、商店来源与别名。
+pub(crate) fn check_client(_root: &Path) -> Result<()> {
+    #[cfg(test)]
+    if crate::integration::test_host::path(_root).is_some() {
+        return Ok(());
+    }
+    let app = windows::locate()?;
+    crate::release::compatible(&app.version)?;
+    windows::checked_alias(&app.exe)?;
+    Ok(())
 }
 
 /// 恢复的旧版本可能没有窗口归属标记，仅要求持锁，不重复修改入口。
@@ -375,7 +408,7 @@ mod tests {
         assert!(!pending(dir) && !active.exists());
         configure_login(dir, 18, login(), false, &mut Changes::default(), unexpected)?;
         assert!(!active.exists());
-        uninstall(dir, &service, 18, login())?;
+        uninstall(dir, &service, 18, login(), &mut Changes::default())?;
         assert!(!login().matches()? && !migrated(dir, 18));
         assert!(!dir.join("enabled").exists() && !dir.join("port").exists());
         assert_eq!(fs::read(profile).unwrap(), b"user");

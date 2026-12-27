@@ -1,0 +1,744 @@
+//! 原生消息循环和双缓冲绘制。窗口过程只读取不可变场景，所有状态变更回到外层消息循环。
+use super::{
+    Event, Model, Page, Report, Result, Snapshot,
+    view::{self, Area, Button, Scene, Style},
+};
+use std::{
+    cell::RefCell,
+    ptr,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::{DRAWITEMSTRUCT, EM_SETMARGINS, EM_SETSEL, ODS_FOCUS, ODS_SELECTED},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::w,
+};
+
+const CLASS: *const u16 = w!("CodexTheme.Desktop");
+const WINDOW_STYLE: u32 =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+const CLICK: u32 = WM_APP + 11;
+const SCALE: u32 = WM_APP + 12;
+const FIRST: usize = 101;
+const DOC: usize = 80;
+const FAILED: &str = "无法创建管理界面，请检查 Windows 桌面环境。";
+thread_local! {
+    static FRAME:RefCell<(Scene,i32)>=RefCell::new((Scene::default(),96));
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// 窗口初始化失败时，仍可用基础系统对话框显示错误。
+pub(super) fn error(text: &str) {
+    // SAFETY: 调用期间字符串保持有效。
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide(text).as_ptr(),
+            w!("Codex Theme"),
+            MB_ICONERROR,
+        );
+    }
+}
+fn color(rgb: u32) -> u32 {
+    rgb.swap_bytes() >> 8
+}
+fn px(v: i32, dpi: i32) -> i32 {
+    (v * dpi + 48) / 96
+}
+fn rect(Area(x, y, w, h): Area, dpi: i32) -> RECT {
+    RECT {
+        left: px(x, dpi),
+        top: px(y, dpi),
+        right: px(x + w, dpi),
+        bottom: px(y + h, dpi),
+    }
+}
+
+fn font(size: i32, bold: bool, glyph: bool, dpi: i32) -> HFONT {
+    // SAFETY: 负数为字符像素高度，系统字体回退由 Windows 负责。
+    unsafe {
+        CreateFontW(
+            -px(size, dpi),
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as _,
+            0,
+            0,
+            CLEARTYPE_QUALITY as _,
+            0,
+            if glyph {
+                w!("Segoe MDL2 Assets")
+            } else {
+                w!("Microsoft YaHei UI")
+            },
+        )
+    }
+}
+
+struct Painter {
+    dc: HDC,
+    dpi: i32,
+}
+impl Painter {
+    fn fill(&self, area: Area, rgb: u32, radius: i32) {
+        let r = rect(area, self.dpi);
+        let diameter = px(2 * radius, self.dpi);
+        // SAFETY: 使用系统提供的画笔与画刷，绘制后恢复原对象。
+        unsafe {
+            let old = SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(self.dc, color(rgb));
+            if radius == 0 {
+                Rectangle(self.dc, r.left, r.top, r.right + 1, r.bottom + 1);
+            } else {
+                RoundRect(
+                    self.dc,
+                    r.left,
+                    r.top,
+                    r.right + 1,
+                    r.bottom + 1,
+                    diameter,
+                    diameter,
+                );
+            }
+            SelectObject(self.dc, pen);
+            SelectObject(self.dc, old);
+        }
+    }
+    fn label(&self, area: Area, text: &str, size: i32, rgb: u32, bold: bool, layout: Layout) {
+        let glyph = matches!(layout, Layout::Icon);
+        let flags = DT_NOPREFIX
+            | DT_END_ELLIPSIS
+            | match layout {
+                Layout::Center | Layout::Icon => DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                Layout::Left => DT_SINGLELINE | DT_VCENTER,
+                Layout::Block => DT_WORDBREAK,
+            };
+        let text = wide(text);
+        let mut r = rect(area, self.dpi);
+        // SAFETY: 字体在绘制结束、解除选中后立即释放。
+        unsafe {
+            let face = font(size, bold, glyph, self.dpi);
+            let previous = SelectObject(self.dc, face);
+            SetTextColor(self.dc, color(rgb));
+            SetBkMode(self.dc, TRANSPARENT as i32);
+            DrawTextW(self.dc, text.as_ptr(), -1, &mut r, flags);
+            SelectObject(self.dc, previous);
+            DeleteObject(face);
+        }
+    }
+    fn scene(&self, scene: &Scene) {
+        use view::*;
+        self.fill(Area(0, 0, WIDTH, HEIGHT), PAPER, 0);
+        for part in &scene.parts {
+            match part {
+                Part::Fill(area, bg, r) => self.fill(*area, *bg, *r),
+                Part::Text(area, text, size, fg, bold) => self.label(
+                    *area,
+                    text,
+                    *size,
+                    *fg,
+                    *bold,
+                    if area.3 >= *size * 2 + 4 {
+                        Layout::Block
+                    } else {
+                        Layout::Left
+                    },
+                ),
+                Part::Symbol(area, symbol, fg) => {
+                    self.label(*area, &symbol.to_string(), 18, *fg, false, Layout::Icon)
+                }
+                Part::Logo(area) => {
+                    let r = rect(*area, self.dpi);
+                    // SAFETY: 图标由模块共享，窗口不会销毁其句柄。
+                    unsafe {
+                        DrawIconEx(
+                            self.dc,
+                            r.left,
+                            r.top,
+                            app_icon(),
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            0,
+                            ptr::null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    fn button(&self, b: &Button, pressed: bool, focus: bool, hover: bool) {
+        use view::*;
+        let Area(x, _, width, height) = b.rect;
+        let whole = Area(0, 0, width, height);
+        let nav = x < 192;
+        self.fill(whole, if nav { RAIL } else { PAPER }, 0);
+        let (bg, fg) = match b.style {
+            Style::Selected => (PALE, ACCENT),
+            Style::Nav if hover => (0xe8ebf6, INK),
+            Style::Nav => (RAIL, MUTED),
+            Style::Primary => (if hover { 0x4233b8 } else { ACCENT }, PAPER),
+            Style::Destructive => (if hover { 0x992535 } else { DANGER }, PAPER),
+            Style::Switch(true) => (0xe1f5ef, 0x006d59),
+            Style::Switch(false) => (RAIL, MUTED),
+            Style::Secondary => (if hover { RAIL } else { PAPER }, INK),
+        };
+        self.fill(
+            whole,
+            if focus {
+                ACCENT
+            } else if b.style == Style::Secondary {
+                LINE
+            } else {
+                bg
+            },
+            9,
+        );
+        let pad = if focus { 2 } else { 1 };
+        self.fill(
+            Area(pad, pad, width - 2 * pad, height - 2 * pad),
+            if pressed {
+                if fg == PAPER { 0x332789 } else { 0xd9dbf7 }
+            } else {
+                bg
+            },
+            8,
+        );
+        let strong = matches!(
+            b.style,
+            Style::Selected | Style::Primary | Style::Destructive
+        );
+        if let Style::Switch(on) = b.style {
+            self.fill(Area(9, 12, 30, 16), if on { 0x03876f } else { 0x8390a5 }, 8);
+            self.fill(Area(if on { 25 } else { 11 }, 14, 12, 12), PAPER, 6);
+            self.label(
+                Area(42, 0, 56, height),
+                &b.caption,
+                13,
+                fg,
+                true,
+                Layout::Center,
+            );
+        } else if nav {
+            self.label(
+                Area(13, 0, 25, height),
+                &b.glyph.to_string(),
+                17,
+                fg,
+                false,
+                Layout::Icon,
+            );
+            self.label(
+                Area(50, 0, width - 52, height),
+                &b.caption,
+                15,
+                fg,
+                strong,
+                Layout::Left,
+            );
+        } else if b.glyph != '\0' {
+            let left = (width - b.caption.chars().count() as i32 * 15 - 25) / 2;
+            self.label(
+                Area(left, 0, 20, height),
+                &b.glyph.to_string(),
+                15,
+                fg,
+                false,
+                Layout::Icon,
+            );
+            self.label(
+                Area(left + 25, 0, width - left - 26, height),
+                &b.caption,
+                14,
+                fg,
+                strong,
+                Layout::Left,
+            );
+        } else {
+            self.label(whole, &b.caption, 14, fg, strong, Layout::Center);
+        }
+        if focus {
+            let r = rect(Area(4, 4, width - 8, height - 8), self.dpi);
+            // SAFETY: 焦点矩形在当前按钮绘图区域内。
+            unsafe {
+                DrawFocusRect(self.dc, &r);
+            }
+        }
+    }
+}
+
+enum Layout {
+    Left,
+    Center,
+    Icon,
+    Block,
+}
+
+// 整页先在内存位图上绘制。背景刷新不覆盖原生按钮或滚动文本框。
+fn paint(hwnd: HWND) {
+    // SAFETY: 每次 BeginPaint 都对应 EndPaint，位图释放前恢复原对象。
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let target = BeginPaint(hwnd, &mut ps);
+        let mut r = RECT::default();
+        GetClientRect(hwnd, &mut r);
+        let dc = CreateCompatibleDC(target);
+        let bitmap = CreateCompatibleBitmap(target, r.right, r.bottom);
+        let old = SelectObject(dc, bitmap);
+        FRAME.with_borrow(|(scene, dpi)| Painter { dc, dpi: *dpi }.scene(scene));
+        BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+fn app_icon() -> HICON {
+    // SAFETY: 资源编号与构建脚本一致。
+    unsafe { LoadIconW(GetModuleHandleW(ptr::null()), 1usize as _) }
+}
+
+#[cfg(test)]
+mod tests;
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: 仅按对应窗口消息的约定读取系统在回调期间提供的结构指针。
+    unsafe {
+        match msg {
+            WM_PAINT => paint(hwnd),
+            WM_ERASEBKGND => return 1,
+            WM_DRAWITEM if lp != 0 => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                FRAME.with_borrow(|(v, dpi)| {
+                    if let Some(b) = v.buttons.get((item.CtlID as usize).wrapping_sub(FIRST)) {
+                        let hover = under_pointer() == item.hwndItem;
+                        Painter {
+                            dc: item.hDC,
+                            dpi: *dpi,
+                        }
+                        .button(
+                            b,
+                            item.itemState & ODS_SELECTED != 0,
+                            item.itemState & ODS_FOCUS != 0,
+                            hover,
+                        );
+                    }
+                });
+                return 1;
+            }
+            WM_COMMAND if wp >> 16 == BN_CLICKED as usize && lp != 0 => {
+                PostMessageW(hwnd, CLICK, wp & 0xffff, lp);
+            }
+            WM_CTLCOLORSTATIC => {
+                let dc = wp as HDC;
+                SetTextColor(dc, color(view::INK));
+                SetBkColor(dc, color(view::RAIL));
+                SetDCBrushColor(dc, color(view::RAIL));
+                return GetStockObject(DC_BRUSH) as _;
+            }
+            WM_DPICHANGED if lp != 0 => {
+                let area = *(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    area.left,
+                    area.top,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                PostMessageW(hwnd, SCALE, 0, 0);
+            }
+            WM_CLOSE => {
+                PostMessageW(hwnd, CLICK, 0, 0);
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+    0
+}
+
+fn under_pointer() -> HWND {
+    let mut point = POINT::default();
+    // SAFETY: 仅读取系统指针下的窗口用于按钮悬停样式。
+    unsafe {
+        GetCursorPos(&mut point);
+        WindowFromPoint(point)
+    }
+}
+
+// 按当前显示器工作区限制窗口，低分辨率屏幕不会遮住底部主按钮。
+fn resize(hwnd: HWND, center: bool) -> i32 {
+    // SAFETY: 查询当前进程的窗口及其最近显示器，以物理像素设置窗口尺寸。
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        let work = info.rcWork;
+        let mut frame = RECT::default();
+        AdjustWindowRectExForDpi(&mut frame, WINDOW_STYLE, 0, 0, dpi);
+        let dw = frame.right - frame.left;
+        let dh = frame.bottom - frame.top;
+        let scale = (dpi as i32)
+            .min((work.right - work.left - dw - 12) * 96 / view::WIDTH)
+            .min((work.bottom - work.top - dh - 12) * 96 / view::HEIGHT)
+            .max(64);
+        let width = px(view::WIDTH, scale) + dw;
+        let height = px(view::HEIGHT, scale) + dh;
+        let mut old = RECT::default();
+        GetWindowRect(hwnd, &mut old);
+        let place = |from: i32, to: i32, size: i32, now: i32| {
+            if center {
+                (from + to - size) / 2
+            } else {
+                now.clamp(from, (to - size).max(from))
+            }
+        };
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            place(work.left, work.right, width, old.left),
+            place(work.top, work.bottom, height, old.top),
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        scale
+    }
+}
+
+struct Window {
+    hwnd: HWND,
+    dpi: i32,
+    controls: Vec<HWND>,
+    face: HFONT,
+    hover: HWND,
+}
+impl Window {
+    fn create(title: &str) -> Result<Self> {
+        // SAFETY: 线程创建唯一窗口，并在同一线程销毁全部子控件。
+        unsafe {
+            let instance = GetModuleHandleW(ptr::null());
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                hIcon: app_icon(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                0,
+                CLASS,
+                wide(title).as_ptr(),
+                WINDOW_STYLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                view::WIDTH,
+                view::HEIGHT,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                return Err(FAILED.into());
+            }
+            let dpi = resize(hwnd, true);
+            Ok(Self {
+                hwnd,
+                dpi,
+                controls: vec![],
+                face: ptr::null_mut(),
+                hover: ptr::null_mut(),
+            })
+        }
+    }
+
+    fn clear(&mut self) {
+        // SAFETY: 所有句柄均只保存在当前窗口实例中，字体最后释放。
+        unsafe {
+            for child in self.controls.drain(..) {
+                DestroyWindow(child);
+            }
+            if !self.face.is_null() {
+                DeleteObject(self.face);
+                self.face = ptr::null_mut();
+            }
+        }
+    }
+
+    fn control(&mut self, area: Area, id: usize, text: &str, edit: bool) -> Result<HWND> {
+        let rect = rect(area, self.dpi);
+        let style = if edit {
+            WS_VSCROLL | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32
+        } else {
+            BS_OWNERDRAW as u32
+        };
+        // SAFETY: 传入原生控件的初始标题由系统复制，父窗口负责其生命周期。
+        let child = unsafe {
+            CreateWindowExW(
+                0,
+                if edit { w!("EDIT") } else { w!("BUTTON") },
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                self.hwnd,
+                id as HMENU,
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        };
+        if child.is_null() {
+            return Err(FAILED.into());
+        }
+        self.controls.push(child);
+        Ok(child)
+    }
+
+    fn draw(&mut self, m: &Model) -> Result<()> {
+        let scene = Scene::build(m);
+        let locked = m.busy.is_some();
+        // SAFETY: 重建控件时暂停重绘，避免页面切换过程中出现半绘制帧。
+        unsafe {
+            let active = GetFocus();
+            let prior = if self.controls.contains(&active) {
+                GetDlgCtrlID(active) as usize
+            } else {
+                0
+            };
+            let visible = IsWindowVisible(self.hwnd) != 0;
+            if visible {
+                SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
+            }
+            self.clear();
+            for (idx, b) in scene.buttons.iter().enumerate() {
+                let caption = if matches!(b.style, Style::Switch(_)) {
+                    let name = match b.event {
+                        Event::Run(super::Action::Login(_)) => "登录自动启动",
+                        Event::Run(super::Action::Safe(_)) => "安全模式",
+                        _ => "原版图标联动",
+                    };
+                    format!("{name}，{}", b.caption)
+                } else {
+                    b.caption.clone()
+                };
+                let child = self.control(b.rect, FIRST + idx, &caption, false)?;
+                if locked {
+                    EnableWindow(child, 0);
+                }
+            }
+            if let Some((area, text)) = &scene.document {
+                self.face = font(15, false, false, self.dpi);
+                let doc = self.control(*area, DOC, text, true)?;
+                SendMessageW(doc, WM_SETFONT, self.face as usize, 0);
+                SendMessageW(doc, EM_SETMARGINS, 3, (px(12, self.dpi) * 65537) as isize);
+            }
+            FRAME.with_borrow_mut(|frame| *frame = (scene, self.dpi));
+            if visible {
+                SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+            }
+            RedrawWindow(
+                self.hwnd,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+            if !locked && visible && GetActiveWindow() == self.hwnd {
+                let target = if matches!(m.page, Page::Confirm(_)) {
+                    GetDlgItem(
+                        self.hwnd,
+                        (FIRST + self.controls.len().saturating_sub(2)) as i32,
+                    )
+                } else {
+                    GetDlgItem(self.hwnd, prior as i32)
+                };
+                if !target.is_null() {
+                    SetFocus(target);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hover(&mut self) {
+        let next = under_pointer();
+        if next != self.hover {
+            for child in [next, self.hover] {
+                if self.controls.contains(&child) {
+                    // SAFETY: 只刷新本窗口的按钮。
+                    unsafe {
+                        InvalidateRect(child, ptr::null(), 0);
+                    }
+                }
+            }
+            self.hover = next;
+        }
+    }
+
+    fn event(&self, id: usize, source: LPARAM) -> Option<Event> {
+        if id == 0 {
+            return Some(Event::Close);
+        }
+        let idx = id.checked_sub(FIRST)?;
+        if self.controls.get(idx).copied() != Some(source as HWND) {
+            return None;
+        }
+        FRAME.with_borrow(|(scene, _)| scene.buttons.get(idx).map(|b| b.event))
+    }
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.clear();
+        // SAFETY: 定时器和窗口只由当前线程创建、销毁。
+        unsafe {
+            KillTimer(self.hwnd, 1);
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn dispatch(
+    win: &Window,
+    m: &mut Model,
+    event: Event,
+    worker: &mut Option<JoinHandle<Result<Report>>>,
+) {
+    m.message.clear();
+    m.error = false;
+    match event {
+        Event::Go(page) => {
+            m.page = page;
+            m.snapshot = Snapshot::read(&m.root);
+            if page == Page::Diagnostics {
+                *worker = Some(m.run(Event::Check));
+            }
+        }
+        Event::Copy => {
+            // SAFETY: 只复制当前页的只读诊断报告，使用系统文本框的 Unicode 剪贴板支持。
+            unsafe {
+                let doc = GetDlgItem(win.hwnd, DOC as i32);
+                SendMessageW(doc, EM_SETSEL, 0, -1);
+                SendMessageW(doc, WM_COPY, 0, 0);
+                SendMessageW(doc, EM_SETSEL, 0, 0);
+            }
+            m.message = "报告已复制".into();
+        }
+        Event::Check | Event::Run(_) => *worker = Some(m.run(event)),
+        Event::Close => {}
+    }
+}
+
+/// 主消息循环只轮询后台任务是否结束，永不在 UI 线程等待安装或诊断。
+pub(super) fn run(mut m: Model) -> Result<()> {
+    let mut win = Window::create(if m.payload.is_some() {
+        "Codex Theme 安装与维护"
+    } else {
+        "Codex Theme"
+    })?;
+    let mut worker = if !m.snapshot.present || m.page == Page::Diagnostics {
+        Some(m.run(Event::Check))
+    } else {
+        None
+    };
+    win.draw(&m)?;
+    let hwnd = win.hwnd;
+    let mut refreshed = Instant::now();
+    // SAFETY: 主循环及窗口均属于当前 GUI 线程。任务进行时禁止关闭或重复提交。
+    unsafe {
+        if SetTimer(hwnd, 1, 100, None) == 0 {
+            return Err(FAILED.into());
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            match msg.message {
+                WM_TIMER if msg.hwnd == hwnd => {
+                    win.hover();
+                    if worker.as_ref().is_some_and(JoinHandle::is_finished)
+                        && let Some(job) = worker.take()
+                    {
+                        let result = job.join().map_err(|_| "后台任务中断。")?;
+                        m.finish(result);
+                        win.draw(&m)?;
+                    } else if worker.is_none()
+                        && m.page == Page::Home
+                        && m.snapshot.present
+                        && refreshed.elapsed() >= Duration::from_secs(2)
+                    {
+                        refreshed = Instant::now();
+                        let next = Snapshot::read(&m.root);
+                        if next != m.snapshot {
+                            m.snapshot = next;
+                            win.draw(&m)?;
+                        }
+                    }
+                }
+                SCALE if msg.hwnd == hwnd => {
+                    win.dpi = resize(hwnd, false);
+                    win.draw(&m)?;
+                }
+                CLICK if msg.hwnd == hwnd => {
+                    if let Some(event) = win.event(msg.wParam, msg.lParam) {
+                        if event == Event::Close && !matches!(m.busy, Some(Event::Run(_))) {
+                            break;
+                        }
+                        if worker.is_none() {
+                            dispatch(&win, &mut m, event, &mut worker);
+                            win.draw(&m)?;
+                        }
+                    }
+                }
+                WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize && worker.is_none() => {
+                    if matches!(m.page, Page::Home | Page::Removed | Page::Welcome) {
+                        break;
+                    }
+                    m.page = Page::Home;
+                    m.message.clear();
+                    win.draw(&m)?;
+                }
+                WM_KEYDOWN
+                    if msg.wParam == VK_RETURN as usize
+                        && GetDlgCtrlID(msg.hwnd) >= FIRST as i32 =>
+                {
+                    SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+                }
+                _ => {
+                    if IsDialogMessageW(hwnd, &msg) == 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

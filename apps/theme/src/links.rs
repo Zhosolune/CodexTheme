@@ -420,37 +420,96 @@ pub fn pinned_warning() -> bool {
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // 仅用于构造旧版本留下的测试样本。
-    fn render(dir: &Path, exe: &Path, args: &str, icon: Option<&Path>) -> Result<Vec<u8>> {
-        let temp = dir.join(format!("{}.lnk", uuid::Uuid::new_v4()));
-        let save = || -> windows_api::core::Result<()> {
-            // SAFETY: 在测试 COM 单元生成临时快捷方式。
-            unsafe {
-                let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-                shell.SetPath(&HSTRING::from(exe))?;
-                shell.SetArguments(&HSTRING::from(args))?;
-                if let Some(icon) = icon {
-                    shell.SetIconLocation(&HSTRING::from(icon), 0)?;
-                }
-                if let Some(parent) = exe.parent() {
-                    shell.SetWorkingDirectory(&HSTRING::from(parent))?;
-                }
-                let file: IPersistFile = shell.cast()?;
-                file.Save(&HSTRING::from(temp.as_path()), false)
+/// 仅管理独立的 Codex Theme 入口，不替换用户已有的同名快捷方式。
+pub(crate) fn manager_link(root: &Path, enable: bool, changes: &mut Changes) -> Result<()> {
+    let _com = Apartment::start()?;
+    #[cfg(not(test))]
+    let path = known_folder(&FOLDERID_Programs)?.join("Codex Theme.lnk");
+    #[cfg(test)]
+    let path = root.join("Codex Theme.lnk");
+    manage_menu(root, &path, enable, changes)
+}
+
+fn manage_menu(root: &Path, path: &Path, enable: bool, changes: &mut Changes) -> Result<()> {
+    let exe = root.join(crate::deployment::MANAGER);
+    if plain_file(path)? {
+        let bytes = crate::changes::read(path)?.ok_or(CHANGED)?;
+        let own = inspect(path)
+            .is_ok_and(|lnk| same_target(&lnk.path, &exe) && lnk.args.is_empty() && !lnk.packaged);
+        if !own && enable {
+            return Err("开始菜单已存在其他 Codex Theme 入口，已保留原件。".into());
+        }
+        if own && !enable {
+            changes.checked(path, bytes, None)?;
+        }
+    } else if enable {
+        changes.create(path, &render(&root.join(".local"), &exe, "", None)?)?;
+    }
+    notify(path);
+    Ok(())
+}
+
+// Windows Shell 会按磁盘上的真实大小写返回已存在的目标。
+fn same_target(a: &Path, b: &Path) -> bool {
+    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+// 在安装目录生成可回滚的快捷方式内容，生成后核对目标及参数。
+fn render(dir: &Path, exe: &Path, args: &str, icon: Option<&Path>) -> Result<Vec<u8>> {
+    let temp = dir.join(format!("{}.lnk", uuid::Uuid::new_v4()));
+    let save = || -> windows_api::core::Result<()> {
+        // SAFETY: 在已初始化的 COM 单元生成临时快捷方式。
+        unsafe {
+            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            shell.SetPath(&HSTRING::from(exe))?;
+            shell.SetArguments(&HSTRING::from(args))?;
+            if let Some(icon) = icon {
+                shell.SetIconLocation(&HSTRING::from(icon), 0)?;
             }
-        };
-        let result = save().map_err(|_| ERROR.to_owned()).and_then(|_| {
+            if let Some(parent) = exe.parent() {
+                shell.SetWorkingDirectory(&HSTRING::from(parent))?;
+            }
+            let file: IPersistFile = shell.cast()?;
+            file.Save(&HSTRING::from(temp.as_path()), false)
+        }
+    };
+    let result = save()
+        .map_err(|e| format!("保存入口失败（{}）。", e.code().0))
+        .and_then(|_| {
             let saved = inspect(&temp)?;
-            if saved.path != exe || saved.args != args {
-                return Err(ERROR.into());
+            if !same_target(&saved.path, exe) || saved.args != args {
+                return Err("快捷方式目标不一致。".into());
             }
             fs::read(&temp).map_err(|_| ERROR.into())
         });
-        let _ = fs::remove_file(&temp);
-        result
+    let _ = fs::remove_file(&temp);
+    result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn own_start_menu_and_rollback() -> Result<()> {
+        let _com = Apartment::start()?;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".local")).unwrap();
+        fs::write(root.join(crate::deployment::MANAGER), b"fixture").unwrap();
+        let path = root.join("Codex Theme.lnk");
+        let mut changes = Changes::default();
+        manage_menu(root, &path, true, &mut changes).expect("创建菜单");
+        assert!(same_target(
+            &inspect(&path).expect("复查菜单").path,
+            &root.join(crate::deployment::MANAGER)
+        ));
+        manage_menu(root, &path, true, &mut changes).expect("复用菜单");
+        changes.rollback()?;
+        assert!(!path.exists());
+        fs::write(&path, b"user shortcut").unwrap();
+        assert!(manage_menu(root, &path, true, &mut Changes::default()).is_err());
+        manage_menu(root, &path, false, &mut Changes::default())?;
+        assert_eq!(fs::read(&path).unwrap(), b"user shortcut");
+        Ok(())
     }
     fn locations(dir: &Path) -> (Locations, PathBuf) {
         let desktop = dir.join("Desktop");
