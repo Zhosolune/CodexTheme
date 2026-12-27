@@ -350,6 +350,7 @@ fn repair(dir: &Path, port: u16) -> Result<()> {
                 let places = links::Locations::current()?;
                 let app = windows::locate()?;
                 release::compatible(&app.version)?;
+                windows::checked_alias(&app.exe)?;
                 links::maintain(dir, &places, &app.exe, port)
             })
             .join()
@@ -540,12 +541,15 @@ pub fn run(folder: &Path) -> Result<()> {
                 }
                 Ok("已连接 · 在 ChatGPT 设置的外观页切换主题")
             })();
-            // 由客户端内的 Agent 启动时，父进程链需等安装器退出才断开，避免互相等待。
+            // 旧版无身份窗口和普通窗口均留待用户重开。安装器尚在父进程链上时也只验服务。
             if health
                 && (healthy
-                    || status
-                        .as_ref()
-                        .is_err_and(|e| e == windows::MAIN_BUSY || e == windows::PARENT_BUSY))
+                    || status.as_ref().is_err_and(|e| {
+                        matches!(
+                            e.as_str(),
+                            windows::MAIN_BUSY | windows::PARENT_BUSY | windows::IDENTITY_ERROR
+                        )
+                    }))
             {
                 storage::atomic_write(&dir.join("ready"), ready.as_bytes())
                     .map_err(|_| "无法写入验活记录。")?;

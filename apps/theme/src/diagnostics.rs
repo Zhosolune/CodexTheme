@@ -135,6 +135,44 @@ fn configured_port(dir: &Path) -> Option<u16> {
     (port != 0 && fs::read_to_string(dir.join("enabled")).ok()? == port.to_string()).then_some(port)
 }
 
+// 普通主窗口也先核验身份，再判断是否有联动参数。端口未就绪时不推断更新器状态。
+fn report_identity(report: &mut Report, connection: &Result<Option<windows::Instance>>) {
+    match connection {
+        Err(e) if e == windows::IDENTITY_ERROR => report.push("packageIdentity", "error", e),
+        Ok(None) => report.push(
+            "packageIdentity",
+            "warn",
+            "等待 ChatGPT 主窗口启动后核验包身份。",
+        ),
+        Ok(Some(_)) => report.push(
+            "packageIdentity",
+            "ok",
+            "已核对商店包全名、主应用标识及程序路径",
+        ),
+        Err(e) if e == windows::MAIN_BUSY => {
+            report.push("packageIdentity", "ok", "普通主窗口的商店包身份正常")
+        }
+        Err(_) => report.push(
+            "packageIdentity",
+            "warn",
+            "本轮未完成客户端连接检查，请稍后重试。",
+        ),
+    }
+}
+
+#[test]
+fn identity_errors_fail_both_diagnostics() {
+    for verify in [false, true] {
+        let mut report = Report::new(verify);
+        report_identity(&mut report, &Ok(None));
+        assert!(report.ok);
+        report_identity(&mut report, &Err(windows::IDENTITY_ERROR.into()));
+        assert!(!report.ok);
+        let item = report.checks.last().unwrap();
+        assert_eq!((item.id, item.status), ("packageIdentity", "error"));
+    }
+}
+
 fn diagnose(root: &Path, verify: bool) -> Report {
     let mut report = Report::new(verify);
     let dir = root.join(".local/resident");
@@ -199,6 +237,10 @@ fn diagnose(root: &Path, verify: bool) -> Report {
             format!("商店客户端 {} 有适配样本。", app.version),
         );
     }
+    match windows::checked_alias(&app.exe) {
+        Ok(_) => report.push("executionAlias", "ok", "官方应用执行别名与商店主程序一致"),
+        Err(reason) => report.push("executionAlias", "error", reason),
+    }
     let Some(port) = port else {
         return report;
     };
@@ -208,14 +250,21 @@ fn diagnose(root: &Path, verify: bool) -> Report {
             .spawn(|| -> Result<_> {
                 let _com = links::Apartment::start()?;
                 let places = links::Locations::current()?;
-                let (count, login) =
-                    links::check(&dir, &places, &app.exe, &root.join(links::SERVICE), port);
-                Ok((count, login, links::pinned_warning(&app.exe, port)))
+                let (count, login, legacy) =
+                    links::check(&dir, &places, &root.join(links::SERVICE), port);
+                Ok((count, login, legacy, links::pinned_warning(port)))
             })
             .join()
     });
     match entries {
-        Ok(Ok((count, login, pinned))) => {
+        Ok(Ok((count, login, legacy, pinned))) => {
+            if legacy {
+                report.push(
+                    "legacyShortcut",
+                    "error",
+                    "发现旧版直接启动 EXE 的联动入口，请运行安装器修复并重新固定入口。",
+                );
+            }
             report.check(
                 "startup",
                 login,
@@ -256,6 +305,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
     }
     let started = std::time::Instant::now();
     let connection = windows::existing(&app.exe, Target::Main);
+    report_identity(&mut report, &connection);
     report.push(
         "processCheck",
         "ok",
@@ -300,6 +350,9 @@ fn diagnose(root: &Path, verify: bool) -> Report {
             if verify { "error" } else { "warn" },
             "客户端尚未运行，请从已配置的入口启动后执行 verify。",
         ),
+        Err(reason) if reason == windows::IDENTITY_ERROR => {
+            report.push("connection", "error", "身份检查未通过，已跳过窗口连接。")
+        }
         Err(reason) => report.push("connection", "error", reason),
     }
     report

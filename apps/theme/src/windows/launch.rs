@@ -1,6 +1,6 @@
 //! 仅在用户主动开启后识别商店图标冷启动。没有窗口操作、全局输入钩子或注册表改写。
 use super::{
-    Installation, arguments, locate,
+    Installation, arguments, identity, locate,
     processes::{Client, capture, command_line, image, open},
 };
 use crate::{Result, links, release};
@@ -9,18 +9,18 @@ use std::{
     collections::{HashSet, VecDeque},
     fs,
     net::{Ipv4Addr, TcpListener},
-    os::windows::io::{AsRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
-    process::{Command, Stdio},
+    ptr::null,
     time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
-    Storage::Packaging::Appx::GetApplicationUserModelId,
+    Foundation::{FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
     System::{
         ProcessStatus::K32EnumProcesses,
         Threading::{
-            GetProcessTimes, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+            CREATE_SUSPENDED, CreateProcessW, GetProcessTimes, PROCESS_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW, TerminateProcess,
             WaitForSingleObject,
         },
     },
@@ -29,7 +29,6 @@ use windows_sys::Win32::{
     },
 };
 
-const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
 const DISCOVERY: Duration = Duration::from_millis(500);
 const VALIDATION: Duration = Duration::from_millis(400);
 const LAST_LAUNCH: &str = "last-launch";
@@ -53,16 +52,6 @@ fn snapshot() -> Option<HashSet<u32>> {
         return None;
     }
     Some(ids[..written as usize / 4].iter().copied().collect())
-}
-
-// 只接受主应用标识，排除同一个 EXE 提供的其他应用和未打包程序。
-fn main_app(handle: HANDLE) -> bool {
-    let mut buf = [0u16; 128];
-    let mut size = buf.len() as u32;
-    // SAFETY: API 成功时返回的长度包含末尾的零。
-    (unsafe { GetApplicationUserModelId(handle, &mut size, buf.as_mut_ptr()) == ERROR_SUCCESS })
-        && size as usize == APP.len() + 1
-        && buf[..APP.len()].iter().copied().eq(APP.encode_utf16())
 }
 
 fn age(handle: HANDLE) -> Option<Duration> {
@@ -203,6 +192,97 @@ fn maintenance_guard(dir: &Path, started: Instant) -> std::result::Result<fs::Fi
     }
 }
 
+// 替换前只创建挂起进程。任一核验失败时回收候选，原版进程保持运行。
+struct Pending {
+    process: OwnedHandle,
+    thread: OwnedHandle,
+    pid: u32,
+    started: bool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.started {
+            // SAFETY: 只有本轮创建且未恢复执行的子进程才进入此分支。
+            unsafe {
+                TerminateProcess(self.process.as_raw_handle(), 1);
+                WaitForSingleObject(self.process.as_raw_handle(), 1000);
+            }
+        }
+    }
+}
+
+impl Pending {
+    // 仅使用包族专属的执行别名；即使路径在检查后被换掉，也不会执行未通过身份校验的进程。
+    fn create(exe: &Path, port: u16) -> std::result::Result<Self, &'static str> {
+        let alias = identity::checked_alias(exe).map_err(|_| "官方应用执行别名不可用")?;
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let alias = alias.to_str().ok_or("无法读取别名路径")?;
+        let cwd = wide(
+            exe.parent()
+                .and_then(Path::to_str)
+                .ok_or("无法定位安装目录")?,
+        );
+        let mut line = wide(&format!(r#""{alias}" {}"#, links::arguments(port)));
+        let app = wide(alias);
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: 所有 UTF-16 缓冲区在调用期间有效，不继承句柄，成功时立即接管两个句柄。
+        let pending = unsafe {
+            if CreateProcessW(
+                app.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_SUSPENDED,
+                null(),
+                cwd.as_ptr(),
+                &startup,
+                &mut info,
+            ) == 0
+            {
+                return Err("无法通过官方应用执行别名创建进程");
+            }
+            Self {
+                process: OwnedHandle::from_raw_handle(info.hProcess),
+                thread: OwnedHandle::from_raw_handle(info.hThread),
+                pid: info.dwProcessId,
+                started: false,
+            }
+        };
+        let raw = pending.process.as_raw_handle();
+        if !identity::matches(raw, exe) {
+            return Err("候选进程的商店包身份不匹配");
+        }
+        if !command_line(raw)
+            .as_deref()
+            .and_then(arguments)
+            .is_some_and(|args| {
+                args.iter()
+                    .map(String::as_str)
+                    .eq(links::arguments(port).split_ascii_whitespace())
+            })
+        {
+            return Err("官方别名未保留联动参数");
+        }
+        Ok(pending)
+    }
+
+    // 原进程确认退出后，才让通过核验的同一个候选进程执行。
+    fn resume(mut self) -> Result<()> {
+        // SAFETY: 主线程属于本轮创建的挂起进程，未在其他地方恢复。
+        if unsafe { ResumeThread(self.thread.as_raw_handle()) } != 1 {
+            return Err("无法继续启动 ChatGPT，请关闭原版图标联动后重试。".into());
+        }
+        self.started = true;
+        Ok(())
+    }
+}
+
 // 在所有慢操作之后再次读取进程树，按同一进程句柄检查窗口和年龄。
 fn validate(
     dir: &Path,
@@ -211,7 +291,7 @@ fn validate(
     pid: u32,
     detected: Duration,
     started: Instant,
-) -> std::result::Result<(OwnedHandle, fs::File), &'static str> {
+) -> std::result::Result<(OwnedHandle, fs::File, Pending), &'static str> {
     if detected >= DISCOVERY {
         return Err("发现进程过晚");
     }
@@ -231,10 +311,13 @@ fn validate(
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|_| "联动端口被占用")?;
     let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).ok_or("无法取得新进程句柄")?;
     let raw = handle.as_raw_handle();
-    if image(raw).as_ref() != Some(&host.exe) || !main_app(raw) {
+    if !identity::matches(raw, &host.exe) {
         return Err("应用标识或路径不匹配");
     }
-    let snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
+    let pending = Pending::create(&host.exe, port)?;
+    let mut snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
+    // 唯一豁免的是本轮保有句柄、尚未运行的候选进程。
+    snapshot.clients.retain(|p| p.process_id != pending.pid);
     eligible(&snapshot.clients, pid, shell, &host.exe)?;
     // 快照只查询已知映像的命令行，其他直接子进程同样可能是已启动的工作进程。
     if snapshot.parents.iter().any(|(child, parent)| {
@@ -251,7 +334,7 @@ fn validate(
     }
     let current = age(raw).ok_or("无法核对创建时间")?;
     timing(detected, started.elapsed(), current)?;
-    Ok((handle, lock))
+    Ok((handle, lock, pending))
 }
 
 // 仅保存最近一次结果，参数、目录、端口和会话信息不写入文件。
@@ -280,16 +363,6 @@ pub fn last_launch(dir: &Path) -> Option<String> {
 fn replace(dir: &Path, port: u16, host: &Installation, pid: u32, raw: HANDLE) -> Result<bool> {
     let started = Instant::now();
     let detected = age(raw);
-    let Some(parent) = host.exe.parent() else {
-        return Ok(false);
-    };
-    let mut command = Command::new(&host.exe);
-    command
-        .current_dir(parent)
-        .args(links::arguments(port).split_ascii_whitespace())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     let result = detected
         .ok_or("无法核对创建时间")
         .and_then(|age| validate(dir, port, host, pid, age, started));
@@ -299,10 +372,10 @@ fn replace(dir: &Path, port: u16, host: &Installation, pid: u32, raw: HANDLE) ->
             record(dir, detected, elapsed, &format!("跳过 · {reason}"));
             Ok(false)
         }
-        Ok((handle, _lock)) => {
-            let result = restart(&handle, &mut command);
+        Ok((handle, _lock, pending)) => {
+            let result = restart(&handle, || pending.resume());
             let reason = match &result {
-                Ok(true) => "已带主题参数重开，等待连接",
+                Ok(true) => "已核验商店身份并通过官方别名重开，等待连接",
                 Ok(false) => "跳过 · 进程已退出或无法结束",
                 Err(e) => e.as_str(),
             };
@@ -313,7 +386,7 @@ fn replace(dir: &Path, port: u16, host: &Installation, pid: u32, raw: HANDLE) ->
 }
 
 // 等待原进程确实退出再传入参数，避免单实例锁将启动请求转回旧进程。
-fn restart(handle: &OwnedHandle, command: &mut Command) -> Result<bool> {
+fn restart(handle: &OwnedHandle, start: impl FnOnce() -> Result<()>) -> Result<bool> {
     let raw = handle.as_raw_handle();
     // SAFETY: 仅处理用户开启联动后刚创建且尚未显示的无参数启动进程，不重试终止。
     if unsafe { TerminateProcess(raw, 0) } == 0 {
@@ -322,9 +395,7 @@ fn restart(handle: &OwnedHandle, command: &mut Command) -> Result<bool> {
     if unsafe { WaitForSingleObject(raw, 2000) } != WAIT_OBJECT_0 {
         return Err("原版启动进程退出超时，请重新打开 ChatGPT。".into());
     }
-    command
-        .spawn()
-        .map_err(|_| "无法重新启动 ChatGPT，请关闭原版图标联动后再试。")?;
+    start()?;
     Ok(true)
 }
 
@@ -396,7 +467,10 @@ impl StartMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{process, time::Instant};
+    use std::{
+        process::{self, Command, Stdio},
+        time::Instant,
+    };
     const EXE: &str = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
 
     fn client(id: u32, parent: u32, args: &str) -> Client {
@@ -407,6 +481,16 @@ mod tests {
             command_line: Some(format!(r#""{EXE}" {args}"#)),
             executable_path: Some(EXE.into()),
         }
+    }
+
+    #[test]
+    #[ignore = "仅挂起创建并回收本轮别名进程，不执行客户端代码"]
+    fn verify_suspended_alias() {
+        let host = locate().unwrap();
+        let start = Instant::now();
+        let pending = Pending::create(&host.exe, 43123).unwrap();
+        eprintln!("别名包身份、映像及参数核验耗时 {:?}", start.elapsed());
+        assert!(!pending.started);
     }
 
     #[test]
@@ -575,7 +659,7 @@ mod tests {
                 })
                 .expect("需要已从原版图标普通启动的窗口");
             let h = open(app.process_id, 0).unwrap();
-            assert!(main_app(h.as_raw_handle()));
+            assert!(identity::matches(h.as_raw_handle(), &host.exe));
             reason = eligible(&tree.clients, app.process_id, shell, &host.exe);
             times.push(start.elapsed().as_micros());
         }
@@ -594,7 +678,7 @@ mod tests {
         }
         eprintln!("100 次进程编号采样耗时 {:?}", start.elapsed());
         let handle = open(process::id(), 0).unwrap();
-        assert!(!main_app(handle.as_raw_handle()));
+        assert!(!identity::matches(handle.as_raw_handle(), Path::new(EXE)));
     }
 
     #[test]
@@ -623,7 +707,14 @@ mod tests {
         let mut original = fixture().env(KEY, "idle").spawn().unwrap();
         let handle = open(original.id(), PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).unwrap();
         assert!(age(handle.as_raw_handle()).is_some());
-        let started = restart(&handle, fixture().env(KEY, tmp.path())).unwrap();
+        let started = restart(&handle, || {
+            fixture()
+                .env(KEY, tmp.path())
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
         assert!(started && original.wait().unwrap().success());
         let until = Instant::now() + Duration::from_secs(3);
         while !tmp.path().join("started").exists() && Instant::now() < until {

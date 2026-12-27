@@ -69,18 +69,24 @@ fn environment(root: &Path, profile: &Path) -> Vec<u16> {
 }
 
 // 子进程加入独立作业前保持挂起，测试异常时关闭作业句柄也会回收本轮的进程树。
-fn probe(host: &windows::Installation, root: &Path) {
+fn probe(host: &windows::Installation, root: &Path, online: bool) {
     let profile = root.join("profile");
     fs::create_dir(&profile).unwrap();
     fs::create_dir(root.join("home")).unwrap();
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
     let mut name = wide(&format!("ThemeProbe-{}", uuid::Uuid::new_v4()));
-    let exe = wide(host.exe.to_str().unwrap());
+    let alias = windows::checked_alias(&host.exe).unwrap();
+    let exe = wide(alias.to_str().unwrap());
     let cwd = wide(host.exe.parent().unwrap().to_str().unwrap());
     let env = environment(root, &profile);
+    let network = if online {
+        format!(r#""--log-net-log={}""#, root.join("netlog.json").display())
+    } else {
+        r#"--disable-background-networking --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost""#.to_string()
+    };
     let mut args = wide(&format!(
-        r#""{}" "--user-data-dir={}" --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --disable-background-networking --no-first-run --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost""#,
-        host.exe.display(),
+        r#""{}" "--user-data-dir={}" --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --codex-theme-studio-main --no-first-run {network}"#,
+        alias.display(),
         profile.display()
     ));
     let mut info = PROCESS_INFORMATION::default();
@@ -135,6 +141,11 @@ fn probe(host: &windows::Installation, root: &Path) {
             TerminateProcess(info.hProcess, 1);
             panic!("无法隔离本轮子进程");
         }
+        assert!(
+            windows::Instance::attach(info.dwProcessId, 0)
+                .unwrap()
+                .packaged(&host.exe)
+        );
         assert_ne!(ResumeThread(info.hThread), u32::MAX);
         (desktop, job, process)
     };
@@ -172,6 +183,7 @@ fn probe(host: &windows::Installation, root: &Path) {
         }
         published.get_or_insert(start.elapsed());
         let client = windows::Instance::attach(info.dwProcessId, port).unwrap();
+        assert!(client.packaged(&host.exe));
         if !client.verified().unwrap() {
             continue;
         }
@@ -192,6 +204,37 @@ fn probe(host: &windows::Installation, root: &Path) {
             break;
         }
     }
+    if online && pages > 0 {
+        let mut previous = Vec::new();
+        loop {
+            let mut events = Vec::new();
+            inspect_updates(root, &mut events);
+            events.sort_unstable();
+            events.dedup();
+            let response = manifest_response(root);
+            if events != previous {
+                eprintln!("隔离更新事件 {events:?}");
+                previous = events.clone();
+            }
+            assert!(!events.contains(&"初始化失败"));
+            if events.contains(&"发现更新")
+                || events.contains(&"没有适用更新")
+                || response && !events.contains(&"清单无效") && !events.contains(&"检查失败")
+            {
+                eprintln!(
+                    "官方更新清单 HTTP 成功 {response}，耗时 {:?}",
+                    start.elapsed()
+                );
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(360)
+                    && unsafe { WaitForSingleObject(process.as_raw_handle(), 1000) }
+                        == WAIT_TIMEOUT,
+                "未取得有效更新检查结果"
+            );
+        }
+    }
     drop(job);
     // SAFETY: 等待本轮进程释放临时目录，禁止按进程名清理。
     unsafe {
@@ -207,6 +250,101 @@ fn probe(host: &windows::Installation, root: &Path) {
 #[test]
 #[ignore = "显式验证 Store 版的独立测试实例，不使用日常配置"]
 fn isolated_store_port() {
+    isolated(false);
+}
+
+// 只检查本轮隔离目录中的官方更新器事件，不读取个人数据或输出日志原文。
+fn inspect_updates(dir: &Path, events: &mut Vec<&'static str>) {
+    // Chromium 会在枚举期间移除短命目录，下一轮继续读取仍存在的日志。
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            inspect_updates(&path, events)
+        } else if kind.is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("codex-desktop-")
+            && path.extension().is_some_and(|e| e == "log")
+        {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            for line in content.lines() {
+                for (marker, label) in [
+                    ("in_app_updates_policy_wait_started", "策略等待"),
+                    ("in_app_updates_policy_timeout", "策略等待结束"),
+                    ("in_app_updates_policy_latch", "策略已返回"),
+                    ("Updater unavailable after init.", "初始化失败"),
+                    ("Failed to set up updater", "初始化失败"),
+                    ("Windows release marker unavailable", "清单无效"),
+                    ("Windows Store discovery unavailable", "商店未响应"),
+                    ("Windows update check failed", "检查失败"),
+                ] {
+                    if line.contains(marker) {
+                        events.push(label);
+                    }
+                }
+                if line.contains("Windows update eligibility") {
+                    if line.contains("hasUpdate=false") {
+                        events.push("没有适用更新")
+                    }
+                    if line.contains("hasUpdate=true") {
+                        events.push("发现更新")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 仅关联官方清单的 URL_REQUEST 和本轮 HTTP 响应，不输出网络日志或其他请求。
+fn manifest_response(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join("netlog.json")) else {
+        return false;
+    };
+    let mut ids = std::collections::HashSet::new();
+    for line in text
+        .lines()
+        .filter(|l| l.contains("windows-store-update.json") || l.contains("HTTP/"))
+    {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim_end_matches(','))
+        else {
+            continue;
+        };
+        let Some(id) = event["source"]["id"].as_u64() else {
+            continue;
+        };
+        if event["params"]["url"]
+            == "https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json"
+        {
+            ids.insert(id);
+        }
+        if ids.contains(&id)
+            && event["params"]["headers"].as_array().is_some_and(|h| {
+                h.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|s| s.starts_with("HTTP/") && s.contains(" 200"))
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+#[test]
+#[ignore = "显式联网核对独立实例的官方更新器，不调用安装或重启"]
+fn isolated_store_updater() {
+    isolated(true);
+}
+
+// 每轮都使用新配置，异常时同样清理。
+fn isolated(online: bool) {
     let host = windows::locate().unwrap();
     let root = tempfile::Builder::new()
         .prefix("theme-port-")
@@ -214,10 +352,10 @@ fn isolated_store_port() {
         .unwrap();
     eprintln!("独立测试目录 {}", root.path().display());
     let result = std::panic::catch_unwind(|| {
-        for round in 1..=3 {
+        for round in 1..=if online { 1 } else { 3 } {
             let dir = root.path().join(round.to_string());
             fs::create_dir(&dir).unwrap();
-            probe(&host, &dir);
+            probe(&host, &dir, online);
         }
     });
     root.close().unwrap();

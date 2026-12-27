@@ -54,6 +54,8 @@ $result.checks | Where-Object status -ne 'ok' | Select-Object id, status, detail
 
 ## 排障顺序
 
+遇到 ChatGPT 自身提示 `missing packaged Windows update configuration` 时，查看 `doctor` 或 `verify` 的 `executionAlias`（别名指向）、`packageIdentity`（当前进程身份）和可选的 `legacyShortcut`（遗留的直连入口）。若只有旧进程身份异常，等任务结束后由用户完全退出并重开。旧入口由新版安装器修复，任务栏按提示重新固定。不要直接运行安装目录的 EXE。身份通过后，仍需用 ChatGPT 自己的更新检查核实服务端结果，主题服务的 `check-update` 只查询 Codex Theme。
+
 1. 读取 status 和 doctor。缺少客户端时先解决商店版安装。blocked 时暂停主题操作，等待支持该宿主的新安装包。未知宿主先执行窗口验证。
 2. 如果只有 connection 提示客户端未启动，报告「服务已就绪，等待窗口验证」。若 startMenu 为 true，完全退出后再点原版图标。status 的 lastLaunch 和 doctor 同名检查显示上次冷启动的 Unix 时间戳（秒）、发现时进程年龄、核验耗时和结果。没有记录时此字段为 null，doctor 省略该项。processCheck 仅为本次诊断的进程检查耗时。重开成功后仍需 verify 核对样式。不要扫描或连接其他端口。
 3. 入口、启用标记或字体损坏时，执行已获授权的 repair。再次运行 doctor。若存在同名非受管文件、端口记录损坏或占用冲突，保留现场，不强制删除。

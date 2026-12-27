@@ -119,6 +119,7 @@ pub fn configure(
     }
     let app = windows::locate()?;
     crate::release::compatible(&app.version)?;
+    windows::checked_alias(&app.exe)?;
     let bytes = port.to_string();
     changes.write(&record, bytes.as_bytes())?;
     links::configure(&dir, &places, &app.exe, port, false, changes)?;

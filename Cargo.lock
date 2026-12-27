@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "codex-theme"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "rfd",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "theme-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "png",

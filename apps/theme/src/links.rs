@@ -268,7 +268,7 @@ fn render(
 ) -> Result<Vec<u8>> {
     let temp = dir.join(format!("{}.lnk", uuid::Uuid::new_v4()));
     let save = || -> windows_api::core::Result<()> {
-        // SAFETY: 普通链接沿用现有属性，商店项目改为真实的应用程序入口以传递启动参数。
+        // SAFETY: 普通链接沿用现有属性，商店项目使用包族专属执行别名传递参数。
         unsafe {
             let shell: IShellLinkW = match original.filter(|v| !v.packaged) {
                 Some(old) => old.shell.clone(),
@@ -313,7 +313,7 @@ fn plain_file(path: &Path) -> Result<bool> {
     }
 }
 
-/// 快捷方式与直接启动共享参数，始终使用默认配置和本机回环地址。
+/// 快捷方式与原版联动共享参数，始终使用默认配置和本机回环地址。
 pub(crate) fn arguments(port: u16) -> String {
     format!(
         "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port} {}",
@@ -321,18 +321,23 @@ pub(crate) fn arguments(port: u16) -> String {
     )
 }
 
-/// 仅汇总本安装目录的受管入口数量和自启状态，不返回用户路径。
-pub fn check(
-    dir: &Path,
-    places: &Locations,
-    exe: &Path,
-    service: &Path,
-    port: u16,
-) -> (usize, bool) {
+/// 汇总可用入口、自启状态及是否残留旧版直连入口，不返回用户路径。
+pub fn check(dir: &Path, places: &Locations, service: &Path, port: u16) -> (usize, bool, bool) {
     let args = arguments(port);
-    let matches = |p: &Path| {
-        plain_file(p).unwrap_or(false)
-            && inspect(p).is_ok_and(|item| item.path == exe && item.args == args)
+    let alias = windows::alias_path().ok();
+    let mut legacy = false;
+    let mut matches = |p: &Path| {
+        if !plain_file(p).unwrap_or(false) {
+            return false;
+        }
+        let Ok(item) = inspect(p) else {
+            return false;
+        };
+        if item.args != args {
+            return false;
+        }
+        legacy |= windows::official_path(&item.path);
+        Some(&item.path) == alias.as_ref()
     };
     let mut count = 0;
     for (key, path) in places.candidates() {
@@ -340,7 +345,10 @@ pub fn check(
         if matches(&path)
             && plain_file(&backup).unwrap_or(false)
             && inspect(&backup).is_ok_and(|old| {
-                old.args.is_empty() && (old.packaged || windows::official_path(&old.path))
+                old.args.is_empty()
+                    && (old.packaged
+                        || windows::official_path(&old.path)
+                        || Some(&old.path) == alias.as_ref())
             })
         {
             count += 1;
@@ -357,16 +365,17 @@ pub fn check(
     }
     let login = plain_file(&places.startup).unwrap_or(false)
         && inspect(&places.startup).is_ok_and(|item| item.path == service && item.args.is_empty());
-    (count, login)
+    (count, login, legacy)
 }
 
 /// 仅提示任务栏中仍使用旧参数的官方入口，保留系统固定项原样。
-pub fn pinned_warning(exe: &Path, port: u16) -> bool {
+pub fn pinned_warning(port: u16) -> bool {
     use windows_api::Win32::UI::Shell::FOLDERID_RoamingAppData;
     let Ok(base) = known_folder(&FOLDERID_RoamingAppData) else {
         return false;
     };
     let pinned = base.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let alias = windows::alias_path().ok();
     ["ChatGPT.lnk", "Codex.lnk", "ChatGPT (Codex Theme).lnk"]
         .iter()
         .any(|name| {
@@ -375,7 +384,7 @@ pub fn pinned_warning(exe: &Path, port: u16) -> bool {
                 && inspect(&path).is_ok_and(|item| {
                     item.packaged
                         || windows::official_path(&item.path)
-                            && (item.path != exe || item.args != arguments(port))
+                        || Some(&item.path) == alias.as_ref() && item.args != arguments(port)
                 })
         })
 }
@@ -400,6 +409,7 @@ pub(crate) fn configure(
     changes: &mut Changes,
 ) -> Result<usize> {
     let args = arguments(port);
+    let alias = windows::alias_path()?;
     // 使用不同文件名使已缓存旧白图标的链接也能立即刷新。
     let light = light_taskbar();
     let cached = dir.join(if light {
@@ -439,10 +449,10 @@ pub(crate) fn configure(
             continue;
         };
         let Ok(link) = inspect(&path) else { continue };
-        if !(link.packaged || windows::official_path(&link.path)) {
+        if !(link.packaged || windows::official_path(&link.path) || link.path == alias) {
             continue;
         }
-        if known && link.path == exe && link.args == args && link.icon == icon {
+        if known && link.path == alias && link.args == args && link.icon == icon {
             count += 1;
             continue;
         }
@@ -453,7 +463,7 @@ pub(crate) fn configure(
         if !fs::symlink_metadata(&path).is_ok_and(|m| !m.permissions().readonly()) {
             continue;
         }
-        let after = render(dir, Some(&link), exe, &args, Some(icon))?;
+        let after = render(dir, Some(&link), &alias, &args, Some(icon))?;
         if !known {
             changes.checked(&backup, None, &before)?;
         }
@@ -471,11 +481,11 @@ pub(crate) fn configure(
             continue;
         }
         let item = inspect(&path)?;
-        if item.args != args || !windows::official_path(&item.path) {
+        if item.args != args || !(windows::official_path(&item.path) || item.path == alias) {
             continue;
         }
-        if item.path != exe || item.icon != icon {
-            let bytes = render(dir, None, exe, &args, Some(icon))?;
+        if item.path != alias || item.icon != icon {
+            let bytes = render(dir, None, &alias, &args, Some(icon))?;
             changes.checked(&path, Some(saved), &bytes)?;
             changes.write(&record, &bytes)?;
             notify(&path);
@@ -512,6 +522,8 @@ pub(crate) fn startup(
 /// 恢复时只撤销本服务自己的参数，不覆盖用户后来改过的其他入口。
 pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
     let args = arguments(port);
+    let alias = windows::alias_path()?;
+    let official = |path: &Path| path == alias || windows::official_path(path);
     for (key, path) in locations.dedicated() {
         let record = dir.join(format!("{key}.created"));
         if !plain_file(&record)? {
@@ -521,7 +533,7 @@ pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
             let expected = fs::read(&record).map_err(|_| ERROR)?;
             if fs::read(&path).ok().as_ref() == Some(&expected) {
                 let item = inspect(&path)?;
-                if item.args != args || !windows::official_path(&item.path) {
+                if item.args != args || !official(&item.path) {
                     return Err(CHANGED.into());
                 }
                 fs::remove_file(&path).map_err(|_| ERROR)?;
@@ -540,14 +552,12 @@ pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
         }
         if plain_file(path)? {
             let current = inspect(path)?;
-            if current.args == args && windows::official_path(&current.path) {
+            if current.args == args && official(&current.path) {
                 let original = inspect(&backup)?;
-                if !original.args.is_empty()
-                    || !(original.packaged || windows::official_path(&original.path))
-                {
+                if !original.args.is_empty() || !(original.packaged || official(&original.path)) {
                     return Err(CHANGED.into());
                 }
-                if original.packaged || original.path == current.path {
+                if original.packaged || original.path == current.path || current.path == alias {
                     write(path, &fs::read(&backup).map_err(|_| ERROR)?)?;
                 } else {
                     // 商店更新后旧版本路径可能已不存在，保留当前版本并撤销联动参数。
@@ -647,7 +657,7 @@ mod tests {
         assert!(!locations.startup.exists());
         for (_, file) in locations.entries() {
             let link = inspect(file)?;
-            assert_eq!(link.path, exe);
+            assert_eq!(link.path, windows::checked_alias(&exe)?);
             assert!(link.args.contains(windows::MAIN_MARKER));
         }
         restore(&dir, &locations, 45869)?;
@@ -681,6 +691,62 @@ mod safeguards {
         )
     }
 
+    // 在临时目录中验证所有受管位置的迁移、事务回滚和卸载还原。
+    fn migrate_managed_links(dir: &Path, exe: &Path) -> Result<()> {
+        let (places, _) = locations(dir);
+        let alias = windows::alias_path()?;
+        let original = render(dir, None, exe, "", None)?;
+        let args = arguments(45123);
+        let legacy = render(dir, None, exe, &args, Some(exe))?;
+        for (key, path) in places.candidates() {
+            fs::write(&path, &legacy).unwrap();
+            fs::write(dir.join(format!("{key}.original")), &original).unwrap();
+        }
+        let mut changes = Changes::default();
+        assert_eq!(
+            check(dir, &places, &dir.join(SERVICE), 45123),
+            (0, false, true)
+        );
+        assert_eq!(configure(dir, &places, exe, 45123, true, &mut changes)?, 6);
+        for (_, path) in places.candidates() {
+            let link = inspect(&path)?;
+            assert_eq!(link.path, alias);
+            assert_eq!(link.args, args);
+        }
+        changes.rollback()?;
+        assert_eq!(fs::read(&places.desktop).unwrap(), legacy);
+        maintain(dir, &places, exe, 45123)?;
+        assert_eq!(
+            check(dir, &places, &dir.join(SERVICE), 45123),
+            (6, false, false)
+        );
+        restore(dir, &places, 45123)?;
+        for (_, path) in places.candidates() {
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_direct_shortcuts_to_alias() -> Result<()> {
+        let _com = Apartment::start()?;
+        let temp = tempfile::tempdir().unwrap();
+        let exe = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+        );
+        migrate_managed_links(temp.path(), exe)
+    }
+
+    #[test]
+    #[ignore = "临时生成指向当前商店版本的链接，不读取或修改用户快捷方式"]
+    fn real_alias_shortcuts() -> Result<()> {
+        let _com = Apartment::start()?;
+        let temp = tempfile::tempdir().unwrap();
+        let exe = windows::locate()?.exe;
+        windows::checked_alias(&exe)?;
+        migrate_managed_links(temp.path(), &exe)
+    }
+
     #[test]
     fn discover_official_links_and_restore_or_rollback() -> Result<()> {
         let _com = Apartment::start()?;
@@ -702,8 +768,9 @@ mod safeguards {
                 2
             );
             startup(dir, &places, &service, true, &mut changes)?;
-            assert_eq!(check(dir, &places, &exe, &service, 45123), (2, true));
-            assert_eq!(check(dir, &places, &exe, &service, 45124), (0, true));
+            assert_eq!(inspect(&desktop)?.path, windows::alias_path()?);
+            assert_eq!(check(dir, &places, &service, 45123), (2, true, false));
+            assert_eq!(check(dir, &places, &service, 45124), (0, true, false));
             assert!(!places.dedicated()[0].1.exists());
             if fail {
                 changes.rollback()?;
@@ -768,8 +835,8 @@ mod safeguards {
         legacy()?;
         assert_eq!(install()?, 1);
         assert_eq!(
-            check(dir, &places, &exe, &dir.join(SERVICE), 45123),
-            (1, false)
+            check(dir, &places, &dir.join(SERVICE), 45123),
+            (1, false, false)
         );
         fs::remove_file(&menu).unwrap();
         maintain(dir, &places, &exe, 45123)?;

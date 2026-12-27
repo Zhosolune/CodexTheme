@@ -1,5 +1,12 @@
 # 操作记录
 
+## 2026-12-27 20:32　修改、新增　保留 ChatGPT 商店包身份（v0.2.1）
+
+- 修改 `apps/theme/src/windows.rs`、`apps/theme/src/windows/launch.rs`，新增 `apps/theme/src/windows/identity.rs`，调整 `apps/theme/Cargo.toml`。直接启动官方 EXE 时进程缺少包身份，官方更新器无法初始化。改为核对包族专属别名，挂起创建候选，验证包全名、主应用标识、路径和参数后再决定重开。校验失败时保留原版启动。
+- 修改 `apps/theme/src/links.rs`、`apps/theme/src/registration.rs`、`apps/theme/src/service.rs`、`apps/theme/src/diagnostics.rs`。安装、修复和巡检迁移受管入口，诊断增加别名、旧入口和运行身份检查。旧窗口不注入，等待用户完全退出后重开。
+- 修改 `apps/theme/src/tests/dynamic_port.rs`、`Cargo.toml`、`Cargo.lock`、`README.md`、`docs/CodexTheme.txt`、`docs/Agent维护.md`、`docs/testing.md`、`docs/版本更新记录.md`，补充隔离更新验证、分发说明和版本。
+- 已测试。真实别名挂起核验、六处临时快捷方式迁移与还原、三轮隔离 CDP 均通过。Store 版 26.1218.6710.0 在独立桌面、临时配置下等待策略后，约 306 秒收到官方更新清单 HTTP 200，公开清单版本与安装包一致。Rust 44 项、核心规则 24 项、静默 UI 8 组、Clippy、格式、打包和交付验收 3 项通过。未操作日常客户端，未测试真实用户点击开始菜单或应用内菜单、安装新版本。
+
 ## 2026-12-27 19:36 修改｜减淡变更列表的文件名字色
 
 - `packages/theme-core/theme.mjs` 将文件名默认色调为当前文字色的 80%，减轻视觉重量，保留目录的 60% 和主题显式配色。`tests/core.test.mjs` 覆盖常驻版与预览版。

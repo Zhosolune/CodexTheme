@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     env,
     net::{Ipv4Addr, Ipv6Addr},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     process, ptr, slice,
 };
@@ -15,12 +15,14 @@ use windows_sys::Win32::{
     },
     Networking::WinSock::{AF_INET, AF_INET6},
     Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
-    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject},
     UI::Shell::CommandLineToArgvW,
 };
 
 use crate::{Result, target::Target};
+mod identity;
 mod launch;
+pub use identity::{IDENTITY_ERROR, alias_path, checked_alias};
 mod processes;
 pub use launch::{StartMenu, last_launch};
 
@@ -219,18 +221,18 @@ pub struct Instance {
 }
 
 impl Instance {
-    /// 只请求等待进程退出的权限。
+    /// 持有进程句柄，用于生命周期和包身份核验。
     pub fn attach(pid: u32, port: u16) -> Result<Self> {
-        // SAFETY: OpenProcess 成功后将唯一的关闭责任交给 OwnedHandle。
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if raw.is_null() {
-            return Err(QUERY.into());
-        }
         Ok(Self {
             pid,
             port,
-            handle: unsafe { OwnedHandle::from_raw_handle(raw) },
+            handle: processes::open(pid, PROCESS_SYNCHRONIZE).ok_or(QUERY)?,
         })
+    }
+
+    /// 核对同一个存活进程的映像、完整包名和主应用标识。
+    pub fn packaged(&self, exe: &Path) -> bool {
+        self.running() && identity::matches(self.handle.as_raw_handle(), exe) && self.running()
     }
 
     /// 非阻塞检查受管实例的生命周期。
@@ -371,16 +373,24 @@ pub(crate) fn find_instance(
         {
             continue;
         }
-        if let Some(port) =
-            managed_port(app.command_line.as_deref().ok_or(QUERY)?, target, profile)?
+        let port = managed_port(app.command_line.as_deref().ok_or(QUERY)?, target, profile);
+        if target == Target::Main
+            && port.as_ref().is_err_and(|e| e == MAIN_BUSY)
+            && !Instance::attach(app.process_id, 0)?.packaged(exe)
         {
+            return Err(IDENTITY_ERROR.into());
+        }
+        if let Some(port) = port? {
+            let instance = Instance::attach(app.process_id, port)?;
+            if target == Target::Main && !instance.packaged(exe) {
+                return Err(IDENTITY_ERROR.into());
+            }
             if parents.contains(&app.process_id) {
                 return Err(PARENT_BUSY.into());
             }
             if found.is_some() {
                 return Err("检测到多个匹配实例，无法安全选择窗口。".into());
             }
-            let instance = Instance::attach(app.process_id, port)?;
             if !instance.verified()? {
                 return Err("所选实例的回环端口未就绪，请稍后重试。".into());
             }
