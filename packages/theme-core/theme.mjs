@@ -432,9 +432,12 @@ function inlineBox(fields,outline,finish){
   return css?css+set('box-decoration-break','clone'):'';
 }
 
-// 只调整文件标签的视觉顺序，复制路径和点击打开文件仍由客户端处理。
+// 只调整文件标签的排版与默认色，复制路径和点击打开文件仍由客户端处理。
 function changeFileLayout(rule,fields,structure){
-  const label=changeRow+' button :is(span,div)'+structure.fileLabel;
+  const container=changeRow+' button :is(span,div)';
+  const label=container+structure.fileLabel;
+  // 无目录的行也使用同一文件名色，保留主题显式配色与目录原有的 60% 层次。
+  if(!fields?.cardFile)rule(container+' > .text-default',set('color',tint('currentColor',80)));
   const ellipsis=set('min-width','0')+set('overflow','hidden')+set('white-space','nowrap')+set('text-overflow','ellipsis');
   rule(label,set('display','flex')+set('flex-direction','row')+set('align-items','baseline')+
     set('min-width','0')+set('column-gap','.5em'));

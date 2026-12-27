@@ -294,6 +294,19 @@ test('绝对目录只使用文件自身或所属项目的信息',()=>{
   assert.equal(resolvePath('a.rs','../../','C:\\work'),null);
 });
 
+test('变更列表只淡化默认文件名，保留目录层次和主题显式配色',()=>{
+  for(const panel of [false,true]){
+    const rows=changes=>stylesheet({...theme,appearance:{changes}},{panel}).split('\n')
+      .filter(line=>line.includes('turn-diff-file-row')&&line.includes('color:')).join('\n');
+    const defaults=rows({});
+    assert.match(defaults,/> \.text-default\{color:color-mix\(in srgb, currentColor 80%, transparent\)/);
+    assert.match(defaults,/> \.text-codex-description\{.*currentColor 60%, transparent/);
+    const custom=rows({cardFile:'#456789'});
+    assert.doesNotMatch(custom,/currentColor 80%/);
+    assert.match(custom,/color:#456789/);
+  }
+});
+
 test('文件变更摘要只保存显式设置，限制颜色字段和卡片作用域',()=>{
   const appearance={changes:{cardBg:'#112233',cardAdded:'#42aa73',cardDeleted:'#cf536a',opacity:65,radius:10}};
   assert.deepEqual(validate({...theme,appearance}).appearance,appearance);
