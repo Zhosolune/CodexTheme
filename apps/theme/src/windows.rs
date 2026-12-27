@@ -166,6 +166,13 @@ fn listeners(family: u16) -> Result<Vec<u32>> {
 
 /// 必须存在目标进程的 IPv4 本机监听，且同一端口不允许该进程对外监听。
 pub fn owns_port(port: u16, pid: u32) -> Result<bool> {
+    with_listeners(|v4, v6| owns_loopback_port(port, pid, v4, v6))
+}
+
+// 两张表使用同一轮采样，发现端口与后续复核遵循相同的地址限制。
+fn with_listeners<T>(
+    inspect: impl FnOnce(&[MIB_TCPROW_OWNER_PID], &[MIB_TCP6ROW_OWNER_PID]) -> T,
+) -> Result<T> {
     let v4 = listeners(AF_INET)?;
     let v6 = listeners(AF_INET6)?;
     // SAFETY: 两种表头均为一个 DWORD，行结构仅含字节和 DWORD，按实际分配容量限制行数。
@@ -186,7 +193,26 @@ pub fn owns_port(port: u16, pid: u32) -> Result<bool> {
             v6[0] as usize,
         )
     };
-    Ok(owns_loopback_port(port, pid, rows4, rows6))
+    Ok(inspect(rows4, rows6))
+}
+
+// 只接受已核验主进程唯一的 IPv4 回环监听。遇到歧义不逐端口探测，也不采信旧配置文件。
+fn dynamic_port(
+    pid: u32,
+    v4: &[MIB_TCPROW_OWNER_PID],
+    v6: &[MIB_TCP6ROW_OWNER_PID],
+) -> Result<u16> {
+    let mut ports = v4
+        .iter()
+        .filter(|r| {
+            r.dwOwningPid == pid && r.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()
+        })
+        .map(|r| u16::from_be(r.dwLocalPort as u16));
+    let port = ports.next().ok_or("正在等待 ChatGPT 发布动态调试端口。")?;
+    if port == 0 || ports.any(|p| p != port) || !owns_loopback_port(port, pid, v4, v6) {
+        return Err("无法唯一确认 ChatGPT 的本机调试端口，已暂停连接。".into());
+    }
+    Ok(port)
 }
 
 // 独立判断监听表，测试非回环地址时无需打开外部端口。
@@ -198,7 +224,15 @@ fn owns_loopback_port(
 ) -> bool {
     let mut found = false;
     for row in rows4 {
-        if row.dwOwningPid == pid && u16::from_be(row.dwLocalPort as u16) == port {
+        if u16::from_be(row.dwLocalPort as u16) == port {
+            if row.dwOwningPid != pid {
+                if row.dwLocalAddr == 0
+                    || row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()
+                {
+                    return false;
+                }
+                continue;
+            }
             if row.dwLocalAddr.to_ne_bytes() != Ipv4Addr::LOCALHOST.octets() {
                 return false;
             }
@@ -217,6 +251,7 @@ fn owns_loopback_port(
 pub struct Instance {
     pub pid: u32,
     pub port: u16,
+    installation: Option<u16>,
     handle: OwnedHandle,
 }
 
@@ -226,8 +261,33 @@ impl Instance {
         Ok(Self {
             pid,
             port,
+            installation: None,
             handle: processes::open(pid, PROCESS_SYNCHRONIZE).ok_or(QUERY)?,
         })
+    }
+
+    /// 从同一个已核验商店主进程的监听表发现端口，持有进程句柄直至连接结束。
+    pub fn dynamic(pid: u32, installation: u16, exe: &Path) -> Result<Self> {
+        let mut client = Self::attach(pid, 0)?;
+        if installation == 0 || !client.packaged(exe) {
+            return Err(IDENTITY_ERROR.into());
+        }
+        client.port = with_listeners(|v4, v6| dynamic_port(pid, v4, v6))??;
+        client.installation = Some(installation);
+        if !client.verified()? {
+            return Err("发现动态端口时客户端已退出或监听已变更。".into());
+        }
+        Ok(client)
+    }
+
+    /// 旧版固定端口兼作安装标识，新版从启动参数取得标识，绝不拿随机端口代替。
+    pub fn belongs_to(&self, installation: u16) -> bool {
+        installation != 0 && self.installation.unwrap_or(self.port) == installation
+    }
+
+    /// 区分动态连接与升级前仍在运行的固定端口窗口。
+    pub fn is_dynamic(&self) -> bool {
+        self.installation.is_some()
     }
 
     /// 核对同一个存活进程的映像、完整包名和主应用标识。
@@ -277,8 +337,15 @@ fn arguments(line: &str) -> Option<Vec<String>> {
     Some(args)
 }
 
+// 旧版携带实际端口，新版只携带安装标识。
+#[derive(Debug, PartialEq)]
+enum Endpoint {
+    Fixed(u16),
+    Dynamic(u16),
+}
+
 // 独立目标必须匹配专属目录。主目标需要主题服务标记且不能指定独立数据目录。
-fn managed_port(line: &str, target: Target, profile: &Path) -> Result<Option<u16>> {
+fn managed_port(line: &str, target: Target, profile: &Path) -> Result<Option<Endpoint>> {
     let args = arguments(line).ok_or(QUERY)?;
     if args
         .iter()
@@ -313,17 +380,39 @@ fn managed_port(line: &str, target: Target, profile: &Path) -> Result<Option<u16
             }
         }
     }
-    let port = single("--remote-debugging-port=")
-        .and_then(|p| p.parse::<u16>().ok())
-        .filter(|&p| p > 0);
-    if single("--remote-debugging-address=") != Some("127.0.0.1") || port.is_none() {
+    let number = |s: &str| {
+        s.parse::<u16>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == s)
+    };
+    let endpoint = match single("--remote-debugging-port=") {
+        Some("0") if target == Target::Main => single("--codex-theme-install=")
+            .and_then(number)
+            .map(Endpoint::Dynamic),
+        Some(s) if !args.iter().any(|a| a.starts_with("--codex-theme-install=")) => {
+            number(s).map(Endpoint::Fixed)
+        }
+        _ => None,
+    };
+    if single("--remote-debugging-address=") != Some("127.0.0.1")
+        || endpoint.is_none()
+        || args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--remote-debugging-address"
+                    | "--remote-debugging-port"
+                    | "--codex-theme-install"
+                    | "--remote-debugging-pipe"
+            )
+        })
+    {
         return if target == Target::Main {
             Err(MAIN_BUSY.into())
         } else {
             Ok(None)
         };
     }
-    Ok(port)
+    Ok(endpoint)
 }
 
 /// 仅接受正式商店包内的应用主程序，兼容上个版本遗留的快捷方式。
@@ -373,28 +462,33 @@ pub(crate) fn find_instance(
         {
             continue;
         }
-        let port = managed_port(app.command_line.as_deref().ok_or(QUERY)?, target, profile);
+        let endpoint = managed_port(app.command_line.as_deref().ok_or(QUERY)?, target, profile);
         if target == Target::Main
-            && port.as_ref().is_err_and(|e| e == MAIN_BUSY)
+            && endpoint.as_ref().is_err_and(|e| e == MAIN_BUSY)
             && !Instance::attach(app.process_id, 0)?.packaged(exe)
         {
             return Err(IDENTITY_ERROR.into());
         }
-        if let Some(port) = port? {
-            let instance = Instance::attach(app.process_id, port)?;
-            if target == Target::Main && !instance.packaged(exe) {
-                return Err(IDENTITY_ERROR.into());
-            }
+        if let Some(endpoint) = endpoint? {
             if parents.contains(&app.process_id) {
                 return Err(PARENT_BUSY.into());
             }
             if found.is_some() {
                 return Err("检测到多个匹配实例，无法安全选择窗口。".into());
             }
-            if !instance.verified()? {
-                return Err("所选实例的回环端口未就绪，请稍后重试。".into());
-            }
-            found = Some(instance);
+            found = Some(match endpoint {
+                Endpoint::Dynamic(id) => Instance::dynamic(app.process_id, id, exe)?,
+                Endpoint::Fixed(port) => {
+                    let instance = Instance::attach(app.process_id, port)?;
+                    if target == Target::Main && !instance.packaged(exe) {
+                        return Err(IDENTITY_ERROR.into());
+                    }
+                    if !instance.verified()? {
+                        return Err("所选实例的回环端口未就绪，请稍后重试。".into());
+                    }
+                    instance
+                }
+            });
         }
     }
     Ok(found)
@@ -425,6 +519,24 @@ mod tests {
             ..Default::default()
         };
         assert!(owns_loopback_port(port, pid, &[local], &[]));
+        let another = MIB_TCPROW_OWNER_PID {
+            dwLocalPort: (port + 1).to_be().into(),
+            ..local
+        };
+        let unrelated = MIB_TCPROW_OWNER_PID {
+            dwOwningPid: pid + 1,
+            ..another
+        };
+        assert_eq!(dynamic_port(pid, &[local, unrelated], &[]), Ok(port));
+        assert!(dynamic_port(pid, &[local, another], &[]).is_err());
+        assert!(dynamic_port(pid, &[unrelated], &[]).is_err());
+        assert!(dynamic_port(pid, &[local, wildcard], &[]).is_err());
+        assert!(dynamic_port(pid, &[local], &[wildcard6]).is_err());
+        let conflict = MIB_TCPROW_OWNER_PID {
+            dwOwningPid: pid + 1,
+            ..local
+        };
+        assert!(dynamic_port(pid, &[local, conflict], &[]).is_err());
         assert!(!owns_loopback_port(port, pid, &[wildcard], &[]));
         // 即使已经找到回环监听，同进程同端口的对外监听也必须拒绝。
         assert!(!owns_loopback_port(port, pid, &[local, wildcard], &[]));
@@ -448,7 +560,20 @@ mod tests {
             r#""C:\Program Files\ChatGPT.exe" --remote-debugging-address=127.0.0.1 --remote-debugging-port=42000 {MAIN_MARKER}"#
         );
         let identify = |s: &str| managed_port(s, Target::Main, &profile);
-        assert_eq!(identify(&line).unwrap(), Some(42000));
+        assert_eq!(identify(&line).unwrap(), Some(Endpoint::Fixed(42000)));
+        let dynamic = format!("ChatGPT.exe {}", crate::links::arguments(42000));
+        assert_eq!(identify(&dynamic).unwrap(), Some(Endpoint::Dynamic(42000)));
+        for bad in [
+            "--codex-theme-install=7",
+            "--remote-debugging-port=0",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-pipe",
+        ] {
+            assert!(identify(&format!("{dynamic} {bad}")).is_err());
+        }
+        for bad in ["0", "65536", "-1", ""] {
+            assert!(identify(&dynamic.replace("42000", bad)).is_err());
+        }
         assert_eq!(
             managed_port(&line, Target::Independent, &profile).unwrap(),
             None
@@ -487,7 +612,7 @@ mod tests {
         let line = r#""C:\Program Files\ChatGPT.exe" --remote-debugging-address=127.0.0.1 --remote-debugging-port=42000 "--user-data-dir=C:\工作 室\Profile""#;
         assert_eq!(
             managed_port(line, Target::Independent, profile).unwrap(),
-            Some(42000)
+            Some(Endpoint::Fixed(42000))
         );
         assert_eq!(managed_port(line, Target::Main, profile).unwrap(), None);
         for invalid in [

@@ -24,8 +24,8 @@
 - `cargo test --locked -p codex-theme --lib verify_suspended_alias -- --ignored --nocapture` 走正式联动的候选进程创建和核验流程，仅回收本轮挂起进程。另用 `cargo test --locked -p codex-theme --lib real_alias_shortcuts -- --ignored` 在临时目录验证指向真实商店版本的六个入口迁移、回滚与还原，不触及现有快捷方式。
 - `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_updater -- --ignored --nocapture` 通过官方别名启动独立、未登录的联网实例，等待宿主的后台更新检查，最长 360 秒。只汇总本轮更新器事件和官方清单响应，临时网络日志随目录清理。该项不触发手动安装或重启。清单 HTTP 成功表示更新器已发出请求并收到响应，是否有可用更新以明确的检查结果为准。
 - `cargo test --locked -p codex-theme launch` 同时验证独立检测线程、快速退出重开、短时重开保护及入口巡检锁竞争。
-- `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_port -- --ignored --nocapture` 显式启动三轮 Store 版测试实例。每轮使用不可见桌面、独立配置、临时 CODEX_HOME 和独立 Windows 作业。只从本轮目录读取 `DevToolsActivePort`，核验本轮子进程持有回环监听，再用正式目标过滤器及只读 CDP 表达式检查应用页加载。系统不允许创建独立桌面时停止，不回退到日常桌面。测试结束回收进程树和临时目录。
-- 动态端口验证覆盖显式指定 `--user-data-dir` 的独立实例。正式入口仍使用安装时分配的端口。切换前需在独立 Windows 测试用户下验证默认配置的端口文件位置、过期文件处理、宿主更新、快捷方式迁移以及诊断与回退。
+- `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_port -- --ignored --nocapture` 通过官方别名启动三轮 Store 版测试实例。每轮使用不可见桌面、独立配置、临时 CODEX_HOME 和独立 Windows 作业。用正式逻辑核验包身份并按主进程发现动态端口，仅在测试中读取本轮 `DevToolsActivePort` 交叉比对。用正式服务应用内置主题，验证实际计算样式及 theme 模式后恢复。联网测试也会在更新检查期间保持并复核样式。无法创建独立桌面时停止，测试结束回收进程树和临时目录。
+- `cargo test --locked -p codex-theme --lib isolated_start_menu_handoff -- --ignored --nocapture` 占住旧端口，使用两个挂起的真实商店进程验证无参数启动发现、接力判定及动态参数、包身份。模拟外壳来源和父子关系，候选进程不恢复执行。实际开始菜单点击及默认配置的单实例行为仍按下方独立用户流程测试。
 - `cargo test --locked -p codex-theme --lib windows::launch` 检查无参数启动、旧实例、独立配置、渲染进程、来源、开关和端口。仅用测试进程自身启动的子进程验证退出和重开，禁止对日常客户端进行冷启动实验。
 - `cargo test --locked -p codex-theme --lib windows::` 还覆盖原生命令行读取、返回范围校验、快速重开、分段时限及最近判定。仅在明确需要诊断已有普通窗口时，执行 `cargo test --locked -p codex-theme --lib windows::launch::tests::measure_shell_snapshot -- --ignored --nocapture` 只读测量五轮进程树核验，预期因渲染或工作进程已存在而跳过。此项不连接调试端口，不执行重启。
 - 另在独立 Windows 测试用户下核对原版入口。安装后开启联动，确认开始菜单仅一个官方 ChatGPT 图标，完全退出后等待服务空闲，再点该图标并用独立终端执行 verify。核对 mode 为 theme、默认配置及单个主实例。依次验证已有窗口、关闭联动、修复、卸载与重装，不应自动补建图标。

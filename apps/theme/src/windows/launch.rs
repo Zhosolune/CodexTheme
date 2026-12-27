@@ -8,7 +8,6 @@ use crate::{Result, links, release};
 use std::{
     collections::{HashSet, VecDeque},
     fs,
-    net::{Ipv4Addr, TcpListener},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     ptr::null,
@@ -157,11 +156,11 @@ fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> Check {
     Ok(())
 }
 
-fn ready(dir: &Path, port: u16) -> bool {
+fn ready(dir: &Path, installation: u16) -> bool {
     fs::read(dir.join("start-menu")).is_ok_and(|bytes| bytes == b"1")
-        && ["enabled", "port"]
-            .iter()
-            .all(|name| fs::read_to_string(dir.join(name)).is_ok_and(|v| v == port.to_string()))
+        && ["enabled", "port"].iter().all(|name| {
+            fs::read_to_string(dir.join(name)).is_ok_and(|v| v == installation.to_string())
+        })
 }
 
 // 两段时间分别受限。系统时钟变化或停顿也不能使已运行的实例重新获得资格。
@@ -214,7 +213,26 @@ impl Drop for Pending {
 
 impl Pending {
     // 仅使用包族专属的执行别名；即使路径在检查后被换掉，也不会执行未通过身份校验的进程。
-    fn create(exe: &Path, port: u16) -> std::result::Result<Self, &'static str> {
+    fn create(exe: &Path, installation: u16) -> std::result::Result<Self, &'static str> {
+        let args = links::arguments(installation);
+        let pending = Self::suspended(exe, &args)?;
+        if !command_line(pending.process.as_raw_handle())
+            .as_deref()
+            .and_then(arguments)
+            .is_some_and(|actual| {
+                actual
+                    .iter()
+                    .map(String::as_str)
+                    .eq(args.split_ascii_whitespace())
+            })
+        {
+            return Err("官方别名未保留联动参数");
+        }
+        Ok(pending)
+    }
+
+    // 生产只传入由本安装生成的联动参数，测试可用空参数模拟原版图标创建的主进程。
+    fn suspended(exe: &Path, args: &str) -> std::result::Result<Self, &'static str> {
         let alias = identity::checked_alias(exe).map_err(|_| "官方应用执行别名不可用")?;
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
         let alias = alias.to_str().ok_or("无法读取别名路径")?;
@@ -223,7 +241,11 @@ impl Pending {
                 .and_then(Path::to_str)
                 .ok_or("无法定位安装目录")?,
         );
-        let mut line = wide(&format!(r#""{alias}" {}"#, links::arguments(port)));
+        let mut line = if args.is_empty() {
+            wide(&format!(r#""{}""#, exe.display()))
+        } else {
+            wide(&format!(r#""{alias}" {args}"#))
+        };
         let app = wide(alias);
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -258,17 +280,6 @@ impl Pending {
         if !identity::matches(raw, exe) {
             return Err("候选进程的商店包身份不匹配");
         }
-        if !command_line(raw)
-            .as_deref()
-            .and_then(arguments)
-            .is_some_and(|args| {
-                args.iter()
-                    .map(String::as_str)
-                    .eq(links::arguments(port).split_ascii_whitespace())
-            })
-        {
-            return Err("官方别名未保留联动参数");
-        }
         Ok(pending)
     }
 
@@ -286,7 +297,7 @@ impl Pending {
 // 在所有慢操作之后再次读取进程树，按同一进程句柄检查窗口和年龄。
 fn validate(
     dir: &Path,
-    port: u16,
+    installation: u16,
     host: &Installation,
     pid: u32,
     detected: Duration,
@@ -302,19 +313,18 @@ fn validate(
         return Err("系统外壳不可用");
     }
     let lock = maintenance_guard(dir, started)?;
-    if !ready(dir, port) {
-        return Err("开关或端口设置已变更");
+    if !ready(dir, installation) {
+        return Err("开关或安装标识已变更");
     }
     if !locate().is_ok_and(|v| v.exe == host.exe) || release::compatible(&host.version).is_err() {
         return Err("客户端版本或路径已变更");
     }
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|_| "联动端口被占用")?;
     let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).ok_or("无法取得新进程句柄")?;
     let raw = handle.as_raw_handle();
     if !identity::matches(raw, &host.exe) {
         return Err("应用标识或路径不匹配");
     }
-    let pending = Pending::create(&host.exe, port)?;
+    let pending = Pending::create(&host.exe, installation)?;
     let mut snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
     // 唯一豁免的是本轮保有句柄、尚未运行的候选进程。
     snapshot.clients.retain(|p| p.process_id != pending.pid);
@@ -325,8 +335,8 @@ fn validate(
     }) {
         return Err("检测到其他子进程");
     }
-    if !ready(dir, port) {
-        return Err("开关或端口设置已变更");
+    if !ready(dir, installation) {
+        return Err("开关或安装标识已变更");
     }
     // SAFETY: 回调只读窗口归属，保留已显示或核验失败的进程。
     if unsafe { EnumWindows(Some(check_window), pid as LPARAM) } == 0 {
@@ -360,12 +370,18 @@ pub fn last_launch(dir: &Path) -> Option<String> {
         .map(|v| v.chars().take(160).collect())
 }
 
-fn replace(dir: &Path, port: u16, host: &Installation, pid: u32, raw: HANDLE) -> Result<bool> {
+fn replace(
+    dir: &Path,
+    installation: u16,
+    host: &Installation,
+    pid: u32,
+    raw: HANDLE,
+) -> Result<bool> {
     let started = Instant::now();
     let detected = age(raw);
     let result = detected
         .ok_or("无法核对创建时间")
-        .and_then(|age| validate(dir, port, host, pid, age, started));
+        .and_then(|age| validate(dir, installation, host, pid, age, started));
     let elapsed = started.elapsed();
     match result {
         Err(reason) => {
@@ -422,7 +438,7 @@ impl StartMenu {
     }
 
     /// 检查新出现的进程。只有匹配官方程序时才执行完整核验。
-    pub fn poll(&mut self, dir: &Path, port: u16, host: &Installation) -> Result<bool> {
+    pub fn poll(&mut self, dir: &Path, installation: u16, host: &Installation) -> Result<bool> {
         for pid in self.arrivals(snapshot()) {
             let Some(handle) = open(pid, 0) else { continue };
             let raw = handle.as_raw_handle();
@@ -448,7 +464,7 @@ impl StartMenu {
                 record(dir, age(raw), Duration::ZERO, "跳过 · 短时重开保护");
                 continue;
             }
-            match replace(dir, port, host, pid, raw) {
+            match replace(dir, installation, host, pid, raw) {
                 Ok(false) => continue,
                 Ok(true) => {
                     self.launches.push_back(Instant::now());
@@ -491,6 +507,57 @@ mod tests {
         let pending = Pending::create(&host.exe, 43123).unwrap();
         eprintln!("别名包身份、映像及参数核验耗时 {:?}", start.elapsed());
         assert!(!pending.started);
+    }
+
+    #[test]
+    #[ignore = "用本轮两个挂起的商店进程模拟原版图标接力，不运行日常配置"]
+    fn isolated_start_menu_handoff() {
+        use std::net::TcpListener;
+        let host = locate().unwrap();
+        // 故意占住旧端口，新联动不应尝试绑定它。
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = busy.local_addr().unwrap().port();
+        let mut menu = StartMenu::default();
+        menu.arrivals(snapshot());
+        let original = Pending::suspended(&host.exe, "").unwrap();
+        let handle = original.process.as_raw_handle();
+        let start = Instant::now();
+        assert!(menu.arrivals(snapshot()).contains(&original.pid));
+        let seen = age(handle).unwrap();
+        let pending = Pending::create(&host.exe, id).unwrap();
+        // 仅模拟系统外壳和父子关系。路径、参数、包身份与进程创建时间均取自真实句柄。
+        let shell = process::id();
+        let mut parent = client(shell, 0, "");
+        parent.executable_path = Some(r"C:\Windows\explorer.exe".into());
+        let app = Client {
+            process_id: original.pid,
+            parent_process_id: shell,
+            session_id: parent.session_id,
+            command_line: command_line(handle),
+            executable_path: image(handle).map(|p| p.display().to_string()),
+        };
+        eligible(&[parent, app], original.pid, shell, &host.exe).unwrap();
+        timing(seen, start.elapsed(), age(handle).unwrap()).unwrap();
+        assert!(
+            restart(&original.process, || {
+                let line = command_line(pending.process.as_raw_handle()).unwrap();
+                assert_eq!(
+                    super::super::managed_port(&line, crate::target::Target::Main, Path::new(""))
+                        .unwrap(),
+                    Some(super::super::Endpoint::Dynamic(id))
+                );
+                assert!(identity::matches(
+                    pending.process.as_raw_handle(),
+                    &host.exe
+                ));
+                Ok(())
+            })
+            .unwrap()
+        );
+        eprintln!(
+            "原版无参数进程接力至动态参数核验通过，耗时 {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

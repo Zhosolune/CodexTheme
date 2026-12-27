@@ -1,5 +1,13 @@
 # 操作记录
 
+## 2026-12-27 22:49 修改 · 正式接入动态 CDP 端口（v0.3.0）
+
+- 目标与原因：解除固定端口占用对原版图标联动和快捷方式的影响，保留商店身份与更新检查能力。
+- 修改：`apps/theme/src/windows.rs`、`windows/launch.rs`、`links.rs`、`registration.rs`、`service.rs`、`diagnostics.rs`（均在 `apps/theme/src/` 下）统一动态参数、安装标识、进程监听核验、重试、入口迁移及旧版回退。同步 `Cargo.toml`、`Cargo.lock`、`README.md`、`docs/Agent维护.md`、`docs/CodexTheme.txt`、`docs/testing.md` 和 `docs/版本更新记录.md`。
+- 已测试：格式、Clippy、44 项 Rust 测试、24 项核心测试、8 组静默 UI、3 项启动与入口专项及 3 项交付校验通过。旧端口占用时通过挂起进程接力测试，六处临时快捷方式迁移、回退、还原通过。
+- 已测试：`apps/theme/src/tests/dynamic_port.rs` 在商店版 26.1218.6710.0 的三轮独立窗口中核对包身份、动态端口和主题计算样式。联网独立窗口保持主题，约 303 秒后收到官方更新清单 HTTP 200。
+- 待测试：接力测试模拟外壳来源，实际开始菜单点击、默认配置单实例及手动检查更新留待独立 Windows 测试用户验收。未部署至日常服务，未安装宿主更新。
+
 ## 2026-12-27 20:32　修改、新增　保留 ChatGPT 商店包身份（v0.2.1）
 
 - 修改 `apps/theme/src/windows.rs`、`apps/theme/src/windows/launch.rs`，新增 `apps/theme/src/windows/identity.rs`，调整 `apps/theme/Cargo.toml`。直接启动官方 EXE 时进程缺少包身份，官方更新器无法初始化。改为核对包族专属别名，挂起创建候选，验证包全名、主应用标识、路径和参数后再决定重开。校验失败时保留原版启动。

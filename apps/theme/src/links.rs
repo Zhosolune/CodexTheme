@@ -314,7 +314,15 @@ fn plain_file(path: &Path) -> Result<bool> {
 }
 
 /// 快捷方式与原版联动共享参数，始终使用默认配置和本机回环地址。
-pub(crate) fn arguments(port: u16) -> String {
+pub fn arguments(installation: u16) -> String {
+    format!(
+        "--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 {} --codex-theme-install={installation}",
+        windows::MAIN_MARKER
+    )
+}
+
+// 只用于识别旧版受管入口和向旧版回退。
+fn fixed_arguments(port: u16) -> String {
     format!(
         "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port} {}",
         windows::MAIN_MARKER
@@ -322,8 +330,13 @@ pub(crate) fn arguments(port: u16) -> String {
 }
 
 /// 汇总可用入口、自启状态及是否残留旧版直连入口，不返回用户路径。
-pub fn check(dir: &Path, places: &Locations, service: &Path, port: u16) -> (usize, bool, bool) {
-    let args = arguments(port);
+pub fn check(
+    dir: &Path,
+    places: &Locations,
+    service: &Path,
+    installation: u16,
+) -> (usize, bool, bool) {
+    let args = arguments(installation);
     let alias = windows::alias_path().ok();
     let mut legacy = false;
     let mut matches = |p: &Path| {
@@ -333,6 +346,11 @@ pub fn check(dir: &Path, places: &Locations, service: &Path, port: u16) -> (usiz
         let Ok(item) = inspect(p) else {
             return false;
         };
+        if item.args == fixed_arguments(installation)
+            && (windows::official_path(&item.path) || Some(&item.path) == alias.as_ref())
+        {
+            legacy = true;
+        }
         if item.args != args {
             return false;
         }
@@ -369,7 +387,7 @@ pub fn check(dir: &Path, places: &Locations, service: &Path, port: u16) -> (usiz
 }
 
 /// 仅提示任务栏中仍使用旧参数的官方入口，保留系统固定项原样。
-pub fn pinned_warning(port: u16) -> bool {
+pub fn pinned_warning(installation: u16) -> bool {
     use windows_api::Win32::UI::Shell::FOLDERID_RoamingAppData;
     let Ok(base) = known_folder(&FOLDERID_RoamingAppData) else {
         return false;
@@ -384,15 +402,31 @@ pub fn pinned_warning(port: u16) -> bool {
                 && inspect(&path).is_ok_and(|item| {
                     item.packaged
                         || windows::official_path(&item.path)
-                        || Some(&item.path) == alias.as_ref() && item.args != arguments(port)
+                        || Some(&item.path) == alias.as_ref()
+                            && item.args != arguments(installation)
                 })
         })
 }
 
+/// 安装和巡检使用动态端口，回退时根据目标服务版本生成它能识别的参数。
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Install,
+    Maintain,
+    Fixed,
+}
+
 /// 后台巡检只维护已接管的现有入口，不恢复用户手动删除的快捷方式。
-pub fn maintain(dir: &Path, locations: &Locations, exe: &Path, port: u16) -> Result<()> {
+pub fn maintain(dir: &Path, locations: &Locations, exe: &Path, installation: u16) -> Result<()> {
     let mut changes = Changes::default();
-    if let Err(error) = configure(dir, locations, exe, port, true, &mut changes) {
+    if let Err(error) = configure(
+        dir,
+        locations,
+        exe,
+        installation,
+        Mode::Maintain,
+        &mut changes,
+    ) {
         changes.rollback()?;
         return Err(error);
     }
@@ -404,11 +438,17 @@ pub(crate) fn configure(
     dir: &Path,
     locations: &Locations,
     exe: &Path,
-    port: u16,
-    maintenance: bool,
+    installation: u16,
+    mode: Mode,
     changes: &mut Changes,
 ) -> Result<usize> {
-    let args = arguments(port);
+    let dynamic = arguments(installation);
+    let fixed = fixed_arguments(installation);
+    let (args, previous) = if mode == Mode::Fixed {
+        (fixed, dynamic)
+    } else {
+        (dynamic, fixed)
+    };
     let alias = windows::alias_path()?;
     // 使用不同文件名使已缓存旧白图标的链接也能立即刷新。
     let light = light_taskbar();
@@ -442,7 +482,7 @@ pub(crate) fn configure(
     for (key, path) in locations.candidates() {
         let backup = dir.join(format!("{key}.original"));
         let known = plain_file(&backup)?;
-        if maintenance && !known || !plain_file(&path).unwrap_or(false) {
+        if mode == Mode::Maintain && !known || !plain_file(&path).unwrap_or(false) {
             continue;
         }
         let Ok(before) = fs::read(&path) else {
@@ -456,7 +496,7 @@ pub(crate) fn configure(
             count += 1;
             continue;
         }
-        if !(link.args.is_empty() || known && link.args == args) {
+        if !(link.args.is_empty() || known && (link.args == args || link.args == previous)) {
             continue;
         }
         // 只读入口沿用用户设置。
@@ -481,10 +521,12 @@ pub(crate) fn configure(
             continue;
         }
         let item = inspect(&path)?;
-        if item.args != args || !(windows::official_path(&item.path) || item.path == alias) {
+        if (item.args != args && item.args != previous)
+            || !(windows::official_path(&item.path) || item.path == alias)
+        {
             continue;
         }
-        if item.path != alias || item.icon != icon {
+        if item.path != alias || item.args != args || item.icon != icon {
             let bytes = render(dir, None, &alias, &args, Some(icon))?;
             changes.checked(&path, Some(saved), &bytes)?;
             changes.write(&record, &bytes)?;
@@ -520,8 +562,9 @@ pub(crate) fn startup(
 }
 
 /// 恢复时只撤销本服务自己的参数，不覆盖用户后来改过的其他入口。
-pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
-    let args = arguments(port);
+pub fn restore(dir: &Path, locations: &Locations, installation: u16) -> Result<()> {
+    let args = arguments(installation);
+    let fixed = fixed_arguments(installation);
     let alias = windows::alias_path()?;
     let official = |path: &Path| path == alias || windows::official_path(path);
     for (key, path) in locations.dedicated() {
@@ -533,7 +576,7 @@ pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
             let expected = fs::read(&record).map_err(|_| ERROR)?;
             if fs::read(&path).ok().as_ref() == Some(&expected) {
                 let item = inspect(&path)?;
-                if item.args != args || !official(&item.path) {
+                if (item.args != args && item.args != fixed) || !official(&item.path) {
                     return Err(CHANGED.into());
                 }
                 fs::remove_file(&path).map_err(|_| ERROR)?;
@@ -552,7 +595,7 @@ pub fn restore(dir: &Path, locations: &Locations, port: u16) -> Result<()> {
         }
         if plain_file(path)? {
             let current = inspect(path)?;
-            if current.args == args && official(&current.path) {
+            if (current.args == args || current.args == fixed) && official(&current.path) {
                 let original = inspect(&backup)?;
                 if !original.args.is_empty() || !(original.packaged || official(&original.path)) {
                     return Err(CHANGED.into());
@@ -618,7 +661,7 @@ mod tests {
                 &locations,
                 &exe,
                 45869,
-                false,
+                Mode::Install,
                 &mut Changes::default()
             )?,
             2
@@ -640,13 +683,27 @@ mod tests {
             &render(&dir, Some(&old), &exe, &old.args, Some(&white))?,
         )?;
         assert_eq!(
-            configure(&dir, &locations, &exe, 45869, true, &mut Changes::default())?,
+            configure(
+                &dir,
+                &locations,
+                &exe,
+                45869,
+                Mode::Maintain,
+                &mut Changes::default()
+            )?,
             2
         );
         assert_eq!(inspect(&locations.desktop)?.icon, desired);
         let old_bytes = fs::read(&locations.desktop).unwrap();
         assert_eq!(
-            configure(&dir, &locations, &exe, 45869, true, &mut Changes::default())?,
+            configure(
+                &dir,
+                &locations,
+                &exe,
+                45869,
+                Mode::Maintain,
+                &mut Changes::default()
+            )?,
             2
         );
         assert_eq!(fs::read(&locations.desktop).unwrap(), old_bytes);
@@ -697,7 +754,7 @@ mod safeguards {
         let alias = windows::alias_path()?;
         let original = render(dir, None, exe, "", None)?;
         let args = arguments(45123);
-        let legacy = render(dir, None, exe, &args, Some(exe))?;
+        let legacy = render(dir, None, exe, &fixed_arguments(45123), Some(exe))?;
         for (key, path) in places.candidates() {
             fs::write(&path, &legacy).unwrap();
             fs::write(dir.join(format!("{key}.original")), &original).unwrap();
@@ -707,7 +764,10 @@ mod safeguards {
             check(dir, &places, &dir.join(SERVICE), 45123),
             (0, false, true)
         );
-        assert_eq!(configure(dir, &places, exe, 45123, true, &mut changes)?, 6);
+        assert_eq!(
+            configure(dir, &places, exe, 45123, Mode::Maintain, &mut changes)?,
+            6
+        );
         for (_, path) in places.candidates() {
             let link = inspect(&path)?;
             assert_eq!(link.path, alias);
@@ -720,6 +780,21 @@ mod safeguards {
             check(dir, &places, &dir.join(SERVICE), 45123),
             (6, false, false)
         );
+        configure(
+            dir,
+            &places,
+            exe,
+            45123,
+            Mode::Fixed,
+            &mut Changes::default(),
+        )?;
+        for (_, path) in places.candidates() {
+            let link = inspect(&path)?;
+            assert_eq!(link.path, alias);
+            assert_eq!(link.args, fixed_arguments(45123));
+        }
+        maintain(dir, &places, exe, 45123)?;
+        assert_eq!(inspect(&places.desktop)?.args, args);
         restore(dir, &places, 45123)?;
         for (_, path) in places.candidates() {
             assert_eq!(fs::read(&path).unwrap(), original);
@@ -764,7 +839,7 @@ mod safeguards {
         for fail in [true, false] {
             let mut changes = Changes::default();
             assert_eq!(
-                configure(dir, &places, &exe, 45123, false, &mut changes)?,
+                configure(dir, &places, &exe, 45123, Mode::Install, &mut changes)?,
                 2
             );
             startup(dir, &places, &service, true, &mut changes)?;
@@ -800,7 +875,7 @@ mod safeguards {
         protected.set_readonly(true);
         fs::set_permissions(&places.desktop, protected).unwrap();
         let mut changes = Changes::default();
-        let result = configure(dir, &places, &exe, 45123, false, &mut changes);
+        let result = configure(dir, &places, &exe, 45123, Mode::Install, &mut changes);
         fs::set_permissions(&places.desktop, permissions).unwrap();
         assert_eq!(result?, 0);
         assert!(places.dedicated().iter().all(|(_, path)| !path.exists()));
@@ -817,7 +892,16 @@ mod safeguards {
         let dir = temp.path();
         let (places, exe) = locations(dir);
         let [(_, desktop), (key, menu)] = places.dedicated();
-        let install = || configure(dir, &places, &exe, 45123, false, &mut Changes::default());
+        let install = || {
+            configure(
+                dir,
+                &places,
+                &exe,
+                45123,
+                Mode::Install,
+                &mut Changes::default(),
+            )
+        };
         assert_eq!(install()?, 0);
         maintain(dir, &places, &exe, 45123)?;
         assert!(!menu.exists() && !desktop.exists());
@@ -868,7 +952,15 @@ mod safeguards {
         fs::write(&places.desktop, &file).unwrap();
         fs::write(&places.startup, &file).unwrap();
         assert_eq!(
-            configure(dir, &places, &exe, 45678, false, &mut Changes::default()).unwrap(),
+            configure(
+                dir,
+                &places,
+                &exe,
+                45678,
+                Mode::Install,
+                &mut Changes::default()
+            )
+            .unwrap(),
             0
         );
         assert!(startup(dir, &places, &exe, true, &mut Changes::default()).is_err());

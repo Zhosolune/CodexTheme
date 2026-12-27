@@ -1,4 +1,4 @@
-//! 仅显式执行。新建不可见桌面和独立配置，只读核对本轮子进程的动态端口与应用页。
+//! 仅显式执行。在不可见桌面和独立配置中验证动态端口、正式样式和更新器。
 use crate::{cdp, windows};
 use std::{
     env, fs, io,
@@ -84,8 +84,10 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
     } else {
         r#"--disable-background-networking --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost""#.to_string()
     };
+    const INSTALLATION: u16 = 43123;
+    let launch_args = crate::links::arguments(INSTALLATION);
     let mut args = wide(&format!(
-        r#""{}" "--user-data-dir={}" --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --codex-theme-studio-main --no-first-run {network}"#,
+        r#""{}" "--user-data-dir={}" {launch_args} --no-first-run {network}"#,
         alias.display(),
         profile.display()
     ));
@@ -150,6 +152,8 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
         (desktop, job, process)
     };
     let start = Instant::now();
+    let owner = uuid::Uuid::new_v4().to_string();
+    let mut active = None;
     let mut published = None;
     let mut verified = false;
     let mut pages = 0;
@@ -182,7 +186,15 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
             continue;
         }
         published.get_or_insert(start.elapsed());
-        let client = windows::Instance::attach(info.dwProcessId, port).unwrap();
+        let Ok(client) = windows::Instance::dynamic(info.dwProcessId, INSTALLATION, &host.exe)
+        else {
+            continue;
+        };
+        assert_eq!(
+            client.port, port,
+            "Windows 监听表须与独立实例公布的端口一致"
+        );
+        assert!(client.belongs_to(INSTALLATION) && !client.belongs_to(INSTALLATION + 1));
         assert!(client.packaged(&host.exe));
         if !client.verified().unwrap() {
             continue;
@@ -201,12 +213,24 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
         .filter(|v| matches!(v, Ok(serde_json::Value::Bool(true))))
         .count();
         if pages > 0 {
+            // 首次导航后应用可能重载，按常驻服务的行为重取目标，直至实际样式生效。
+            if crate::service::check_store_theme(&client, root, &owner, INSTALLATION).is_err() {
+                continue;
+            }
+            eprintln!("正式样式验证通过 · {pages} 个应用窗口 · theme");
+            active = Some(client);
             break;
         }
     }
-    if online && pages > 0 {
+    let client = active.expect("独立窗口未能通过正式主题验证");
+    if online {
         let mut previous = Vec::new();
+        let mut renewal = Instant::now();
         loop {
+            if renewal.elapsed() >= Duration::from_secs(3) {
+                crate::service::check_store_theme(&client, root, &owner, INSTALLATION).unwrap();
+                renewal = Instant::now();
+            }
             let mut events = Vec::new();
             inspect_updates(root, &mut events);
             events.sort_unstable();
@@ -235,6 +259,10 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
             );
         }
     }
+    assert!(client.packaged(&host.exe));
+    crate::service::check_store_theme(&client, root, &owner, INSTALLATION).unwrap();
+    let ids = crate::service::pages(&client).unwrap();
+    cdp::send(&client, &ids, cdp::restore(&owner), false).unwrap();
     drop(job);
     // SAFETY: 等待本轮进程释放临时目录，禁止按进程名清理。
     unsafe {

@@ -82,10 +82,10 @@ impl Report {
 pub(crate) fn probe(
     client: &windows::Instance,
     dir: &Path,
-    port: u16,
+    installation: u16,
 ) -> Result<(usize, &'static str)> {
-    if port == 0 || client.port != port {
-        return Err("端口与当前安装不一致，请从已配置的启动入口重新打开客户端。".into());
+    if !client.belongs_to(installation) {
+        return Err("启动标识与当前安装不一致，请从已配置的启动入口重新打开客户端。".into());
     }
     let owner = fs::read_to_string(dir.join("owner"))
         .ok()
@@ -127,12 +127,13 @@ pub(crate) fn probe(
 }
 
 // 使用安装记录交叉核对启用标记，绝不通过诊断参数接受外部端口。
-fn configured_port(dir: &Path) -> Option<u16> {
-    let port = fs::read_to_string(dir.join("port"))
+fn installation_id(dir: &Path) -> Option<u16> {
+    let installation = fs::read_to_string(dir.join("port"))
         .ok()?
         .parse::<u16>()
         .ok()?;
-    (port != 0 && fs::read_to_string(dir.join("enabled")).ok()? == port.to_string()).then_some(port)
+    (installation != 0 && fs::read_to_string(dir.join("enabled")).ok()? == installation.to_string())
+        .then_some(installation)
 }
 
 // 普通主窗口也先核验身份，再判断是否有联动参数。端口未就绪时不推断更新器状态。
@@ -184,11 +185,11 @@ fn diagnose(root: &Path, verify: bool) -> Report {
             "安全模式已启用，个人主题与样式暂停使用。",
         )
     }
-    let port = configured_port(&dir);
+    let installation = installation_id(&dir);
     let running = registration::service_running(&dir);
     report.check(
         "enabled",
-        port.is_some(),
+        installation.is_some(),
         "安装与启用记录一致",
         "启用记录缺失或不一致，请运行安装器安装或修复。",
     );
@@ -241,7 +242,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         Ok(_) => report.push("executionAlias", "ok", "官方应用执行别名与商店主程序一致"),
         Err(reason) => report.push("executionAlias", "error", reason),
     }
-    let Some(port) = port else {
+    let Some(installation) = installation else {
         return report;
     };
     // Shell 使用独立的 STA 线程。
@@ -251,8 +252,8 @@ fn diagnose(root: &Path, verify: bool) -> Report {
                 let _com = links::Apartment::start()?;
                 let places = links::Locations::current()?;
                 let (count, login, legacy) =
-                    links::check(&dir, &places, &root.join(links::SERVICE), port);
-                Ok((count, login, legacy, links::pinned_warning(port)))
+                    links::check(&dir, &places, &root.join(links::SERVICE), installation);
+                Ok((count, login, legacy, links::pinned_warning(installation)))
             })
             .join()
     });
@@ -262,7 +263,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
                 report.push(
                     "legacyShortcut",
                     "error",
-                    "发现旧版直接启动 EXE 的联动入口，请运行安装器修复并重新固定入口。",
+                    "发现旧版固定端口或直接启动 EXE 的入口，请运行安装器修复并重新固定入口。",
                 );
             }
             report.check(
@@ -312,10 +313,22 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         format!("本次进程检查耗时 {} ms", started.elapsed().as_millis()),
     );
     match connection {
-        Ok(Some(client)) if client.port == port => {
-            report.push("connection", "ok", "已确认客户端进程及本机调试端口归属");
+        Ok(Some(client)) if client.belongs_to(installation) => {
+            if client.is_dynamic() {
+                report.push(
+                    "connection",
+                    "ok",
+                    "已核验安装标识和当前主进程的动态回环端口",
+                );
+            } else {
+                report.push(
+                    "connection",
+                    "warn",
+                    "当前窗口仍使用已核验的旧版固定端口，完全退出重开后切换动态端口。",
+                );
+            }
             if verify && running {
-                match probe(&client, &dir, port) {
+                match probe(&client, &dir, installation) {
                     Ok((count, mode)) => {
                         if report.safe_mode && mode != "native" {
                             report.push("safeMode", "error", "窗口尚未进入安全模式，请稍后重试。");
@@ -343,7 +356,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         Ok(Some(_)) => report.push(
             "connection",
             "error",
-            "启动端口不一致，请完全退出后从已配置的入口打开。",
+            "启动标识不一致，请完全退出后从已配置的入口打开。",
         ),
         Ok(None) => report.push(
             "connection",
@@ -388,12 +401,12 @@ pub(crate) fn command(root: &Path, args: &[OsString]) -> i32 {
 fn inconsistent_installation_and_json_exit_state() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    assert_eq!(configured_port(dir), None);
+    assert_eq!(installation_id(dir), None);
     fs::write(dir.join("port"), "43000").unwrap();
     fs::write(dir.join("enabled"), "43001").unwrap();
-    assert_eq!(configured_port(dir), None);
+    assert_eq!(installation_id(dir), None);
     fs::write(dir.join("enabled"), "43000").unwrap();
-    assert_eq!(configured_port(dir), Some(43000));
+    assert_eq!(installation_id(dir), Some(43000));
     let mut report = Report::new(true);
     report.push("taskbar", "warn", "旧入口");
     assert!(report.ok);

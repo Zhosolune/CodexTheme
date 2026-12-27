@@ -8,7 +8,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    net::{Ipv4Addr, TcpListener},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -39,7 +38,7 @@ pub fn status(folder: &Path) -> Value {
 }
 
 // 仅移除自己的自启入口。服务检测到标记消失，先清理样式，再主动退出。
-fn uninstall(dir: &Path, places: &Locations, service: &Path, port: u16) -> Result<()> {
+fn uninstall(dir: &Path, places: &Locations, service: &Path, installation: u16) -> Result<()> {
     let enabled = dir.join("enabled");
     if enabled.exists() {
         fs::remove_file(enabled).map_err(|_| "无法关闭常驻服务。")?
@@ -54,7 +53,7 @@ fn uninstall(dir: &Path, places: &Locations, service: &Path, port: u16) -> Resul
         return Err("服务正在清理样式，请稍后重试。".into());
     }
     let startup = links::startup(dir, places, service, false, &mut Changes::default());
-    links::restore(dir, places, port)?;
+    links::restore(dir, places, installation)?;
     startup?;
     // 卸载后再次安装时，需要用户重新选择是否允许冷启动联动。
     match fs::remove_file(dir.join("start-menu")) {
@@ -86,16 +85,12 @@ pub fn configure(
     lock.try_lock().map_err(|_| "另一项服务配置正在进行。")?;
     let record = dir.join("port");
     let fresh = !record.exists();
-    let port = if fresh {
+    let installation = if fresh {
         if changes.is_none() {
             return Ok(());
         }
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| "无法分配本机端口")?;
-        listener
-            .local_addr()
-            .map_err(|_| "无法读取本机端口")?
-            .port()
+        // 沿用旧记录格式便于回退。安装标识只用于匹配入口，不占用任何监听端口。
+        49152 + (uuid::Uuid::new_v4().as_u128() as u16 % 16384)
     } else {
         fs::read_to_string(&record)
             .ok()
@@ -104,7 +99,7 @@ pub fn configure(
             .ok_or("服务配置损坏，已保留备份。")?
     };
     let Some(changes) = changes else {
-        return uninstall(&dir, &places, &service, port);
+        return uninstall(&dir, &places, &service, installation);
     };
     if fresh
         && places
@@ -120,9 +115,17 @@ pub fn configure(
     let app = windows::locate()?;
     crate::release::compatible(&app.version)?;
     windows::checked_alias(&app.exe)?;
-    let bytes = port.to_string();
+    let bytes = installation.to_string();
     changes.write(&record, bytes.as_bytes())?;
-    links::configure(&dir, &places, &app.exe, port, false, changes)?;
+    let mode = if version
+        .and_then(crate::release::version)
+        .is_some_and(|v| v >= [0, 3, 0])
+    {
+        links::Mode::Install
+    } else {
+        links::Mode::Fixed
+    };
+    links::configure(&dir, &places, &app.exe, installation, mode, changes)?;
     links::startup(&dir, &places, &service, true, changes)?;
     changes.write(&dir.join("enabled"), bytes.as_bytes())?;
     launch(folder, true, version)

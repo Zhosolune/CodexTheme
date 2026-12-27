@@ -341,7 +341,7 @@ fn clear(instance: &Instance, owner: &str) {
     }
 }
 
-fn repair(dir: &Path, port: u16) -> Result<()> {
+fn repair(dir: &Path, installation: u16) -> Result<()> {
     // Shell 使用独立 STA 线程，修复只触及安装时已备份的入口。
     thread::scope(|scope| {
         scope
@@ -351,7 +351,7 @@ fn repair(dir: &Path, port: u16) -> Result<()> {
                 let app = windows::locate()?;
                 release::compatible(&app.version)?;
                 windows::checked_alias(&app.exe)?;
-                links::maintain(dir, &places, &app.exe, port)
+                links::maintain(dir, &places, &app.exe, installation)
             })
             .join()
             .map_err(|_| "检查入口失败")?
@@ -377,11 +377,11 @@ struct LaunchWatch {
 }
 
 impl LaunchWatch {
-    // 只有明确开启且通过宿主兼容性检查时才创建。核验阶段仍实时读取开关、端口和安装路径。
-    fn start(dir: &Path, port: u16, host: &windows::Installation) -> Result<Self> {
+    // 只有明确开启且通过宿主兼容性检查时才创建。核验阶段仍实时读取开关、安装标识和路径。
+    fn start(dir: &Path, installation: u16, host: &windows::Installation) -> Result<Self> {
         let (dir, host) = (dir.to_owned(), host.clone());
         let mut menu = windows::StartMenu::default();
-        Self::spawn(move || menu.poll(&dir, port, &host))
+        Self::spawn(move || menu.poll(&dir, installation, &host))
     }
 
     // 无事件时只通知停止，不向主线程堆积轮询结果。
@@ -426,7 +426,7 @@ impl Drop for LaunchWatch {
 pub fn run(folder: &Path) -> Result<()> {
     let dir = folder.join("resident");
     let enabled = dir.join("enabled");
-    let Some(port) = fs::read_to_string(&enabled)
+    let Some(installation) = fs::read_to_string(&enabled)
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|v| *v > 0)
@@ -440,7 +440,7 @@ pub fn run(folder: &Path) -> Result<()> {
     let fixture = std::env::var("STUDIO_EDGE_PID")
         .ok()
         .and_then(|v| v.parse().ok())
-        .map(|pid| Instance::attach(pid, port))
+        .map(|pid| Instance::attach(pid, installation))
         .transpose()?;
     #[cfg(not(test))]
     let fixture: Option<Instance> = None;
@@ -481,7 +481,7 @@ pub fn run(folder: &Path) -> Result<()> {
         if fixture.is_none() && Instant::now() >= check {
             // 安装或还原期间让出入口文件，防止两个进程同时替换同一个快捷方式。
             if let Ok(_install) = lock(&dir, "install.lock") {
-                warning = repair(&dir, port).is_err();
+                warning = repair(&dir, installation).is_err();
             }
             check = Instant::now() + Duration::from_secs(60);
         }
@@ -501,7 +501,7 @@ pub fn run(folder: &Path) -> Result<()> {
                         if !edge.running() {
                             return Ok("等待测试窗口");
                         }
-                        Some(Instance::attach(edge.pid, port)?)
+                        Some(Instance::attach(edge.pid, installation)?)
                     } else {
                         let previous = host.take();
                         let current = windows::locate()?;
@@ -512,9 +512,9 @@ pub fn run(folder: &Path) -> Result<()> {
                         }
                         let current = host.insert(current);
                         let app = windows::existing(&current.exe, Target::Main)?;
-                        if app.as_ref().is_some_and(|v| v.port != port) {
+                        if app.as_ref().is_some_and(|v| !v.belongs_to(installation)) {
                             return Err(
-                                "客户端使用了其他安装的端口，请从本次配置的入口重新打开。".into()
+                                "客户端属于其他主题服务安装，请从本次配置的入口重新打开。".into()
                             );
                         }
                         app
@@ -536,11 +536,15 @@ pub fn run(folder: &Path) -> Result<()> {
                     3
                 };
                 if health {
-                    crate::diagnostics::probe(client, &dir, port)?;
+                    crate::diagnostics::probe(client, &dir, installation)?;
                     healthy = true;
                 }
                 Ok("已连接 · 在 ChatGPT 设置的外观页切换主题")
             })();
+            // 宿主仍在运行时监听也可能变化。失败后重新按进程发现，避免一直尝试旧端口。
+            if status.is_err() && target.as_ref().is_some_and(Instance::is_dynamic) {
+                target = None;
+            }
             // 旧版无身份窗口和普通窗口均留待用户重开。安装器尚在父进程链上时也只验服务。
             if health
                 && (healthy
@@ -578,7 +582,7 @@ pub fn run(folder: &Path) -> Result<()> {
             && dir.join("start-menu").is_file()
         {
             if watch.is_none() {
-                match LaunchWatch::start(&dir, port, host) {
+                match LaunchWatch::start(&dir, installation, host) {
                     Ok(active) => watch = Some(active),
                     Err(e) => {
                         let _ = storage::atomic_write(&dir.join("status"), e.as_bytes());
@@ -773,6 +777,39 @@ fn launch_watch_keeps_sampling_during_slow_service_work() {
     assert!(watch.events.try_recv().is_err());
     drop(watch);
     assert!(rx.into_iter().last().unwrap() >= 4);
+}
+
+/// 在本轮隔离的官方窗口应用或续期正式主题，检查面板、样式表和计算样式。
+#[cfg(test)]
+pub(crate) fn check_store_theme(
+    client: &Instance,
+    root: &Path,
+    owner: &str,
+    installation: u16,
+) -> Result<()> {
+    let dir = root.join("resident");
+    if !dir.exists() {
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("owner"), owner).unwrap();
+        let mut selected = selection(&dir, &Catalog::default());
+        selected.choice = "4".into();
+        selected.last = "4".into();
+        fs::write(dir.join("choice"), json!(selected).to_string()).unwrap();
+    }
+    let ids = pages(client)?;
+    apply(
+        client,
+        &ids,
+        owner,
+        &dir,
+        &mut Catalog::default(),
+        &mut Controls::default(),
+    )?;
+    let (windows, mode) = crate::diagnostics::probe(client, &dir, installation)?;
+    if windows == 0 || mode != "theme" {
+        return Err("独立窗口主题未生效".into());
+    }
+    Ok(())
 }
 
 /// 在测试指定的独立窗口验证面板定位和撤销。
