@@ -1,5 +1,12 @@
 # 操作记录
 
+## 2026-12-27 08:08　修改、新增　原版入口可靠性与动态端口验证（v0.1.1）
+
+- 修改 `apps/theme/src/service.rs`、`apps/theme/src/windows.rs`、`apps/theme/src/windows/launch.rs`。解决同步阻塞和重开后固定冷却导致的漏检。独立线程每轮等待 50 毫秒，保留 500 毫秒发现和 400 毫秒核验上限，短暂等待入口巡检锁，跳过未知直接子进程。10 秒内最多自动重开 3 次，重开出错暂停 10 秒。
+- 新增 `apps/theme/src/tests/dynamic_port.rs`，修改 `apps/theme/src/tests.rs`、`apps/theme/Cargo.toml`。独立桌面和配置下启动 Store 版 26.1218.6710.0，三轮均通过动态端口文件、回环归属、应用页及文档就绪检查。正式入口沿用安装端口，默认配置的端口文件位置、旧文件处理和迁移尚待独立 Windows 用户验证。
+- 修改 `Cargo.toml`、`Cargo.lock`、`README.md`、`docs/CodexTheme.txt`、`docs/testing.md`、`docs/版本更新记录.md`，同步版本、短时保护与隔离测试方法。
+- 已测试。Rust 常规 40 项、Clippy、格式、核心规则、全部 8 组静默 UI、独立 Store 动态端口测试及 3 项交付验收通过。待测试。新用户下实际点击原版开始菜单图标的端到端验证，未操作日常客户端。
+
 ## 2026-12-27 06:03 修改 · 原版 ChatGPT 冷启动超时与快速重开漏检
 
 - 目标：解决 WMI 查询耗时接近 500 毫秒导致启动核验超时，以及普通实例退出后短时间内再启动可能漏检的问题。

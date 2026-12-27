@@ -6,7 +6,7 @@ use super::{
 use crate::{Result, links, release};
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs,
     net::{Ipv4Addr, TcpListener},
     os::windows::io::{AsRawHandle, OwnedHandle},
@@ -33,11 +33,14 @@ const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
 const DISCOVERY: Duration = Duration::from_millis(500);
 const VALIDATION: Duration = Duration::from_millis(400);
 const LAST_LAUNCH: &str = "last-launch";
+const BURST: Duration = Duration::from_secs(10);
 
-/// 仅在主实例缺席时记录进程编号。首次采样只建立基线，已有进程永不接管。
+/// 首次采样只建立基线，已有进程永不接管。跨越客户端退出持续观察，防止快速重开漏检。
 #[derive(Default)]
 pub struct StartMenu {
     previous: Option<HashSet<u32>>,
+    launches: VecDeque<Instant>,
+    failed: Option<Instant>,
 }
 
 // 枚举失败或数组不够时丢弃本轮，绝不将不完整的列表当作基线。
@@ -183,6 +186,23 @@ fn timing(detected: Duration, elapsed: Duration, current: Duration) -> Check {
     Ok(())
 }
 
+// 入口巡检也会短暂持有安装锁。只给短暂竞争让出时间，真正的安装占用仍保留普通启动。
+fn maintenance_guard(dir: &Path, started: Instant) -> std::result::Result<fs::File, &'static str> {
+    let lock = fs::File::options()
+        .write(true)
+        .open(dir.join("install.lock"))
+        .map_err(|_| "安装锁不可用")?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < Duration::from_millis(80) => {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => return Err("正在维护安装"),
+        }
+    }
+}
+
 // 在所有慢操作之后再次读取进程树，按同一进程句柄检查窗口和年龄。
 fn validate(
     dir: &Path,
@@ -201,11 +221,7 @@ fn validate(
     if shell == 0 {
         return Err("系统外壳不可用");
     }
-    let lock = fs::File::options()
-        .write(true)
-        .open(dir.join("install.lock"))
-        .map_err(|_| "安装锁不可用")?;
-    lock.try_lock().map_err(|_| "正在维护安装")?;
+    let lock = maintenance_guard(dir, started)?;
     if !ready(dir, port) {
         return Err("开关或端口设置已变更");
     }
@@ -220,6 +236,15 @@ fn validate(
     }
     let snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
     eligible(&snapshot.clients, pid, shell, &host.exe)?;
+    // 快照只查询已知映像的命令行，其他直接子进程同样可能是已启动的工作进程。
+    if snapshot.parents.iter().any(|(child, parent)| {
+        *parent == pid && !snapshot.clients.iter().any(|p| p.process_id == *child)
+    }) {
+        return Err("检测到其他子进程");
+    }
+    if !ready(dir, port) {
+        return Err("开关或端口设置已变更");
+    }
     // SAFETY: 回调只读窗口归属，保留已显示或核验失败的进程。
     if unsafe { EnumWindows(Some(check_window), pid as LPARAM) } == 0 {
         return Err("窗口已显示或无法核验");
@@ -304,9 +329,16 @@ fn restart(handle: &OwnedHandle, command: &mut Command) -> Result<bool> {
 }
 
 impl StartMenu {
-    /// 已连接或处于冷却期时只记住现有进程，避免下一轮将其视为新启动。
-    pub fn baseline(&mut self) {
-        self.previous = snapshot();
+    // 按真正发起的重开限频。带标记的重开进程不参与接管，也不消耗用户再次启动的机会。
+    fn limited(&mut self, now: Instant) -> bool {
+        while self
+            .launches
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= BURST)
+        {
+            self.launches.pop_front();
+        }
+        self.launches.len() >= 3 || self.failed.is_some_and(|t| now.duration_since(t) < BURST)
     }
 
     // 先保留新基线，已检测或已有的实例都不再重试。
@@ -341,8 +373,20 @@ impl StartMenu {
                 record(dir, age(raw), Duration::ZERO, "跳过 · 带有自定义启动参数");
                 continue;
             }
-            if replace(dir, port, host, pid, raw)? {
-                return Ok(true);
+            if self.limited(Instant::now()) {
+                record(dir, age(raw), Duration::ZERO, "跳过 · 短时重开保护");
+                continue;
+            }
+            match replace(dir, port, host, pid, raw) {
+                Ok(false) => continue,
+                Ok(true) => {
+                    self.launches.push_back(Instant::now());
+                    return Ok(true);
+                }
+                Err(e) => {
+                    self.failed = Some(Instant::now());
+                    return Err(e);
+                }
             }
         }
         Ok(false)
@@ -363,6 +407,40 @@ mod tests {
             command_line: Some(format!(r#""{EXE}" {args}"#)),
             executable_path: Some(EXE.into()),
         }
+    }
+
+    #[test]
+    fn brief_maintenance_contention_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let file = fs::File::create(dir.join("install.lock")).unwrap();
+        file.lock().unwrap();
+        assert_eq!(
+            maintenance_guard(dir, Instant::now() - VALIDATION).unwrap_err(),
+            "正在维护安装"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(file);
+        });
+        let _guard = maintenance_guard(dir, Instant::now()).unwrap();
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn quick_reopen_has_a_bounded_retry_budget() {
+        let mut menu = StartMenu::default();
+        let start = Instant::now();
+        for n in 0..3 {
+            let now = start + Duration::from_millis(n * 600);
+            assert!(!menu.limited(now));
+            menu.launches.push_back(now);
+        }
+        assert!(menu.limited(start + Duration::from_secs(9)));
+        assert!(!menu.limited(start + BURST));
+        menu.failed = Some(start + BURST);
+        assert!(menu.limited(start + BURST + Duration::from_secs(9)));
+        assert!(!menu.limited(start + BURST * 2));
     }
 
     #[test]

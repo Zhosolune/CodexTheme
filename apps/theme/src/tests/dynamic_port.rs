@@ -1,0 +1,227 @@
+//! 仅显式执行。新建不可见桌面和独立配置，只读核对本轮子进程的动态端口与应用页。
+use crate::{cdp, windows};
+use std::{
+    env, fs, io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
+    ptr::null,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Foundation::{GENERIC_ALL, WAIT_TIMEOUT};
+use windows_sys::Win32::System::{
+    JobObjects::*,
+    StationsAndDesktops::{CloseDesktop, CreateDesktopW, HDESK},
+    Threading::*,
+};
+
+struct Desktop(HDESK);
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // SAFETY: 本测试独占此桌面，未切换任何线程的桌面。
+        unsafe { CloseDesktop(self.0) };
+    }
+}
+
+// 不继承日常应用配置、凭据或代理，显式指定 Chromium 与宿主各自使用的路径。
+fn environment(root: &Path, profile: &Path) -> Vec<u16> {
+    let mut vars = std::collections::BTreeMap::new();
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "PATH",
+        "ComSpec",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramData",
+        "ProgramFiles(x86)",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "PATHEXT",
+        "ALLUSERSPROFILE",
+        "USERNAME",
+        "COMPUTERNAME",
+    ] {
+        if let Ok(v) = env::var(key) {
+            vars.insert(key.to_ascii_uppercase(), v);
+        }
+    }
+    for key in ["USERPROFILE", "HOME", "TEMP", "TMP"] {
+        vars.insert(key.into(), root.display().to_string());
+    }
+    for (key, sub) in [("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")] {
+        let path = root.join("AppData").join(sub);
+        fs::create_dir_all(&path).unwrap();
+        vars.insert(key.into(), path.display().to_string());
+    }
+    vars.insert("CODEX_HOME".into(), root.join("home").display().to_string());
+
+    vars.insert(
+        "CODEX_ELECTRON_USER_DATA_PATH".into(),
+        profile.display().to_string(),
+    );
+    vars.into_iter()
+        .map(|(k, v)| format!("{k}={v}\0"))
+        .collect::<String>()
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+// 子进程加入独立作业前保持挂起，测试异常时关闭作业句柄也会回收本轮的进程树。
+fn probe(host: &windows::Installation, root: &Path) {
+    let profile = root.join("profile");
+    fs::create_dir(&profile).unwrap();
+    fs::create_dir(root.join("home")).unwrap();
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let mut name = wide(&format!("ThemeProbe-{}", uuid::Uuid::new_v4()));
+    let exe = wide(host.exe.to_str().unwrap());
+    let cwd = wide(host.exe.parent().unwrap().to_str().unwrap());
+    let env = environment(root, &profile);
+    let mut args = wide(&format!(
+        r#""{}" "--user-data-dir={}" --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --disable-background-networking --no-first-run --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost""#,
+        host.exe.display(),
+        profile.display()
+    ));
+    let mut info = PROCESS_INFORMATION::default();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: name.as_mut_ptr(),
+        ..Default::default()
+    };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: 启动参数和环境块均由本函数持有，不继承句柄，所有权只交给本轮的资源守卫。
+    let (_desktop, job, process) = unsafe {
+        let desktop = CreateDesktopW(name.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+        assert!(
+            !desktop.is_null(),
+            "创建独立桌面失败 {}",
+            io::Error::last_os_error()
+        );
+        let desktop = Desktop(desktop);
+        let j = CreateJobObjectW(null(), null());
+        assert!(!j.is_null());
+        let job = OwnedHandle::from_raw_handle(j);
+        assert_ne!(
+            SetInformationJobObject(
+                j,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&limits) as u32
+            ),
+            0
+        );
+        assert_ne!(
+            CreateProcessW(
+                exe.as_ptr(),
+                args.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env.as_ptr().cast(),
+                cwd.as_ptr(),
+                &startup,
+                &mut info
+            ),
+            0,
+            "启动隔离宿主失败 {}",
+            io::Error::last_os_error()
+        );
+        let process = OwnedHandle::from_raw_handle(info.hProcess);
+        let _thread = OwnedHandle::from_raw_handle(info.hThread);
+        if AssignProcessToJobObject(j, info.hProcess) == 0 {
+            TerminateProcess(info.hProcess, 1);
+            panic!("无法隔离本轮子进程");
+        }
+        assert_ne!(ResumeThread(info.hThread), u32::MAX);
+        (desktop, job, process)
+    };
+    let start = Instant::now();
+    let mut published = None;
+    let mut verified = false;
+    let mut pages = 0;
+    while start.elapsed() < Duration::from_secs(15) {
+        // SAFETY: 只查询本轮创建的进程。
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 50) } != WAIT_TIMEOUT {
+            let mut code = 0;
+            // SAFETY: 仅查询本轮测试子进程的退出码。
+            unsafe {
+                GetExitCodeProcess(process.as_raw_handle(), &mut code);
+            }
+            eprintln!("隔离宿主退出 {code:#x}");
+            break;
+        }
+        let Ok(raw) = fs::read_to_string(profile.join("DevToolsActivePort")) else {
+            continue;
+        };
+        let mut lines = raw.lines();
+        let Some(port) = lines
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+        else {
+            continue;
+        };
+        if !lines
+            .next()
+            .is_some_and(|s| s.starts_with("/devtools/browser/"))
+        {
+            continue;
+        }
+        published.get_or_insert(start.elapsed());
+        let client = windows::Instance::attach(info.dwProcessId, port).unwrap();
+        if !client.verified().unwrap() {
+            continue;
+        }
+        verified = true;
+        let ids = cdp::targets(&client, None).unwrap_or_default();
+        // 仅核对测试页面的文档状态，既不读取内容也不写入样式。
+        pages = cdp::send(
+            &client,
+            &ids,
+            "document.readyState === 'complete'".into(),
+            true,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| matches!(v, Ok(serde_json::Value::Bool(true))))
+        .count();
+        if pages > 0 {
+            break;
+        }
+    }
+    drop(job);
+    // SAFETY: 等待本轮进程释放临时目录，禁止按进程名清理。
+    unsafe {
+        WaitForSingleObject(process.as_raw_handle(), 3000);
+    }
+    eprintln!(
+        "宿主 {} · 发布端口 {published:?} · 回环归属 {verified} · 应用页 {pages}",
+        host.version
+    );
+    assert!(verified && pages > 0);
+}
+
+#[test]
+#[ignore = "显式验证 Store 版的独立测试实例，不使用日常配置"]
+fn isolated_store_port() {
+    let host = windows::locate().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("theme-port-")
+        .tempdir()
+        .unwrap();
+    eprintln!("独立测试目录 {}", root.path().display());
+    let result = std::panic::catch_unwind(|| {
+        for round in 1..=3 {
+            let dir = root.path().join(round.to_string());
+            fs::create_dir(&dir).unwrap();
+            probe(&host, &dir);
+        }
+    });
+    root.close().unwrap();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}

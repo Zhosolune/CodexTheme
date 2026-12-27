@@ -32,6 +32,7 @@ pub const MAIN_BUSY: &str = "主窗口已在运行，但未开启联动。请等
 pub const PARENT_BUSY: &str = "正在等待启动程序退出。";
 
 /// 来自当前用户已注册的应用包，排除同名命令行工具。
+#[derive(Clone)]
 pub struct Installation {
     pub exe: PathBuf,
     pub version: String,

@@ -1,4 +1,5 @@
 use super::*;
+mod dynamic_port;
 use serde_json::json;
 use std::{env, fs, net::TcpListener, path::PathBuf, process};
 // 测试窗口和主题文件分别隔离，不复用本机用户配置。

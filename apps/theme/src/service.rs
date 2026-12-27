@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::Path,
-    sync::LazyLock,
+    sync::{LazyLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -368,6 +368,59 @@ fn lock(dir: &Path, name: &str) -> Result<fs::File> {
     Ok(file)
 }
 
+// 服务主循环会等待 CDP、面板和入口维护。检测独立运行，退出前必须先停止并回收线程。
+struct LaunchWatch {
+    stop: mpsc::Sender<()>,
+    events: mpsc::Receiver<Result<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl LaunchWatch {
+    // 只有明确开启且通过宿主兼容性检查时才创建。核验阶段仍实时读取开关、端口和安装路径。
+    fn start(dir: &Path, port: u16, host: &windows::Installation) -> Result<Self> {
+        let (dir, host) = (dir.to_owned(), host.clone());
+        let mut menu = windows::StartMenu::default();
+        Self::spawn(move || menu.poll(&dir, port, &host))
+    }
+
+    // 无事件时只通知停止，不向主线程堆积轮询结果。
+    fn spawn(mut poll: impl FnMut() -> Result<bool> + Send + 'static) -> Result<Self> {
+        let (stop, shutdown) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("start-menu".into())
+            .spawn(move || {
+                loop {
+                    let result = poll();
+                    if !matches!(result, Ok(false)) && tx.send(result.map(|_| ())).is_err() {
+                        break;
+                    }
+                    if !matches!(
+                        shutdown.recv_timeout(Duration::from_millis(50)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| "无法启动原版图标检测线程。")?;
+        Ok(Self {
+            stop,
+            events,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for LaunchWatch {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// 登录后等待主窗口。冷启动联动只在显式开启且主实例缺席时运行。
 pub fn run(folder: &Path) -> Result<()> {
     let dir = folder.join("resident");
@@ -394,9 +447,9 @@ pub fn run(folder: &Path) -> Result<()> {
     storage::atomic_write(&dir.join("owner"), owner.as_bytes())
         .map_err(|_| "无法写入本轮服务标记。")?;
     let mut target: Option<Instance> = None;
-    let mut host = None;
-    let mut menu = windows::StartMenu::default();
-    let mut cooldown = Instant::now();
+    let mut host: Option<windows::Installation> = None;
+    let mut watch: Option<LaunchWatch> = None;
+    let mut fast_until = Instant::now();
     let mut last = String::new();
     let mut check = Instant::now() + Duration::from_secs(10);
     let mut warning = false;
@@ -442,18 +495,20 @@ pub fn run(folder: &Path) -> Result<()> {
                 if !target.as_ref().is_some_and(Instance::running) {
                     target = None;
                     // 刚重开时端口可能还没绑定，短暂加快连接检查，避免首屏等满五秒。
-                    delay = if Instant::now() < cooldown { 0 } else { 5 };
+                    delay = if Instant::now() < fast_until { 0 } else { 5 };
                     target = if let Some(edge) = fixture.as_ref() {
                         if !edge.running() {
                             return Ok("等待测试窗口");
                         }
                         Some(Instance::attach(edge.pid, port)?)
                     } else {
-                        host = None;
+                        let previous = host.take();
                         let current = windows::locate()?;
                         controls.host.clone_from(&current.version);
-                        release::compatible(&controls.host)?;
-                        // 保留已核实的主程序路径。即使本轮遇到普通窗口，也能观察接下来的快速重开。
+                        release::compatible(&current.version)?;
+                        if previous.is_some_and(|old| old.exe != current.exe) {
+                            watch = None;
+                        }
                         let current = host.insert(current);
                         let app = windows::existing(&current.exe, Target::Main)?;
                         if app.as_ref().is_some_and(|v| v.port != port) {
@@ -468,7 +523,7 @@ pub fn run(folder: &Path) -> Result<()> {
                     healthy = true;
                     return Ok("等待 ChatGPT 启动");
                 };
-                delay = if Instant::now() < cooldown { 0 } else { 3 };
+                delay = if Instant::now() < fast_until { 0 } else { 3 };
                 let ids = pages(client)?;
                 if ids.is_empty() {
                     return Ok("等待 ChatGPT 窗口");
@@ -512,35 +567,49 @@ pub fn run(folder: &Path) -> Result<()> {
             }
             next = Instant::now() + Duration::from_secs(delay);
         }
-        // 已有受管窗口时只更新进程编号基线。普通窗口退出后无需等到下一次连接检查。
+        // 连接加速和启动检测互不阻塞，刚重开后再次退出也不会丢弃新进程。
         if let Some(host) = &host
             && fixture.is_none()
             && !health
             && dir.join("start-menu").is_file()
         {
-            if target.is_some() || cooldown > Instant::now() {
-                menu.baseline();
-                thread::sleep(Duration::from_millis(350));
-                continue;
-            }
-            match menu.poll(&dir, port, host) {
-                Ok(false) => {}
-                result => {
-                    cooldown = Instant::now() + Duration::from_secs(10);
-                    next = Instant::now() + Duration::from_millis(700);
-                    if let Err(message) = result {
-                        let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
-                        last = message;
-                        next = cooldown;
+            if watch.is_none() {
+                match LaunchWatch::start(&dir, port, host) {
+                    Ok(active) => watch = Some(active),
+                    Err(e) => {
+                        let _ = storage::atomic_write(&dir.join("status"), e.as_bytes());
+                        thread::sleep(Duration::from_millis(350));
+                        continue;
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(100));
         } else {
-            menu = windows::StartMenu::default();
-            thread::sleep(Duration::from_millis(350));
+            watch = None;
+        }
+        let wait = if Instant::now() < fast_until {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(350)
+        };
+        if let Some(active) = &watch {
+            match active.events.recv_timeout(wait) {
+                Ok(Ok(())) => {
+                    fast_until = Instant::now() + Duration::from_secs(10);
+                    next = Instant::now();
+                }
+                Ok(Err(message)) => {
+                    let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
+                    last = message;
+                    next = Instant::now() + Duration::from_secs(10);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => watch = None,
+            }
+        } else {
+            thread::sleep(wait);
         }
     }
+    drop(watch);
     if let Some(client) = target.as_ref() {
         clear(client, &owner)
     }
@@ -676,6 +745,30 @@ fn separate_fonts_survive_native_mode() {
     saved.fonts.clear();
     saved.choice = "0".into();
     assert!(!saved.valid(&Catalog::default()));
+}
+
+#[test]
+fn launch_watch_keeps_sampling_during_slow_service_work() {
+    let (tx, rx) = mpsc::channel();
+    let mut samples = 0;
+    let watch = LaunchWatch::spawn(move || {
+        samples += 1;
+        tx.send(samples).unwrap();
+        match samples {
+            2 => Ok(true),
+            3 => Err("重开失败".into()),
+            _ => Ok(false),
+        }
+    })
+    .unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    // 主线程超过整个发现时限未读通知。两条结果应按顺序保留，后续采样仍继续。
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(watch.events.try_recv().unwrap(), Ok(()));
+    assert_eq!(watch.events.try_recv().unwrap(), Err("重开失败".into()));
+    assert!(watch.events.try_recv().is_err());
+    drop(watch);
+    assert!(rx.into_iter().last().unwrap() >= 4);
 }
 
 /// 在测试指定的独立窗口验证面板定位和撤销。
