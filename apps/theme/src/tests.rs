@@ -34,12 +34,11 @@ fn target_filter() {
 
 #[test]
 fn loopback_only() {
+    // 真实套接字只绑定回环地址，对外监听由 windows 模块用模拟表项验证。
     let local = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = local.local_addr().unwrap().port();
     assert!(windows::owns_port(port, process::id()).unwrap());
     assert!(!windows::owns_port(port, 0).unwrap());
-    let external = TcpListener::bind("0.0.0.0:0").unwrap();
-    assert!(!windows::owns_port(external.local_addr().unwrap().port(), process::id()).unwrap());
     drop(local);
     assert!(!windows::owns_port(port, process::id()).unwrap());
 }

@@ -164,7 +164,6 @@ fn listeners(family: u16) -> Result<Vec<u32>> {
 
 /// 必须存在目标进程的 IPv4 本机监听，且同一端口不允许该进程对外监听。
 pub fn owns_port(port: u16, pid: u32) -> Result<bool> {
-    let mut found = false;
     let v4 = listeners(AF_INET)?;
     let v6 = listeners(AF_INET6)?;
     // SAFETY: 两种表头均为一个 DWORD，行结构仅含字节和 DWORD，按实际分配容量限制行数。
@@ -185,20 +184,31 @@ pub fn owns_port(port: u16, pid: u32) -> Result<bool> {
             v6[0] as usize,
         )
     };
+    Ok(owns_loopback_port(port, pid, rows4, rows6))
+}
+
+// 独立判断监听表，测试非回环地址时无需打开外部端口。
+fn owns_loopback_port(
+    port: u16,
+    pid: u32,
+    rows4: &[MIB_TCPROW_OWNER_PID],
+    rows6: &[MIB_TCP6ROW_OWNER_PID],
+) -> bool {
+    let mut found = false;
     for row in rows4 {
         if row.dwOwningPid == pid && u16::from_be(row.dwLocalPort as u16) == port {
             if row.dwLocalAddr.to_ne_bytes() != Ipv4Addr::LOCALHOST.octets() {
-                return Ok(false);
+                return false;
             }
             found = true;
         }
     }
-    Ok(found
+    found
         && !rows6.iter().any(|r| {
             r.dwOwningPid == pid
                 && u16::from_be(r.dwLocalPort as u16) == port
                 && r.ucLocalAddr != Ipv6Addr::LOCALHOST.octets()
-        }))
+        })
 }
 
 /// 通过进程句柄检测退出，避免 PID 被系统复用后误连其他应用。
@@ -383,6 +393,33 @@ pub(crate) fn find_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_only_rejects_external_listeners() {
+        let port = 42000u16;
+        let pid = 1234;
+        let local = MIB_TCPROW_OWNER_PID {
+            dwLocalAddr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+            dwLocalPort: port.to_be().into(),
+            dwOwningPid: pid,
+            ..Default::default()
+        };
+        let wildcard = MIB_TCPROW_OWNER_PID {
+            dwLocalAddr: 0,
+            ..local
+        };
+        let wildcard6 = MIB_TCP6ROW_OWNER_PID {
+            ucLocalAddr: Ipv6Addr::UNSPECIFIED.octets(),
+            dwLocalPort: local.dwLocalPort,
+            dwOwningPid: pid,
+            ..Default::default()
+        };
+        assert!(owns_loopback_port(port, pid, &[local], &[]));
+        assert!(!owns_loopback_port(port, pid, &[wildcard], &[]));
+        // 即使已经找到回环监听，同进程同端口的对外监听也必须拒绝。
+        assert!(!owns_loopback_port(port, pid, &[local, wildcard], &[]));
+        assert!(!owns_loopback_port(port, pid, &[local], &[wildcard6]));
+    }
 
     #[test]
     fn legacy_client_path() {
