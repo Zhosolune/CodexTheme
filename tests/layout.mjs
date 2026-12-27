@@ -43,7 +43,11 @@ export async function checkFileIcons(page){
     button{padding:0;border:0;background:white;color:inherit}
     svg{display:block;width:16px;height:16px}
     main{display:flex;align-items:flex-start}
-  </style><main></main>`);
+    section{zoom:2;width:180px;font:14px/24px Georgia}
+    section button{display:flex;font:14px/24px Consolas}
+    section svg{display:inline-block}
+    section [data-file-reference] svg{margin-right:7px}
+  </style><main></main><section></section>`);
   await page.evaluate(`(()=>{
     const labels=(${createFileLabels})({panel:true}),preview=(${createFileLabels})();
     const sheet=new CSSStyleSheet();
@@ -69,11 +73,62 @@ export async function checkFileIcons(page){
       }
       main.append(column);
     }
+    const list=document.querySelector('section');
+    for(const name of ['Cargo.toml','tests.rs','README.md','CodexTheme.txt','run.sh']){
+      const row=document.createElement('div');
+      row.className='group/turn-diff-file-row';
+      row.innerHTML='<button><span data-codex-theme-file-icon><span class="text-default">'+name+'</span></span></button>';
+      list.append(row);
+    }
+    labels.sync(document);
+    const link=document.createElement('span');
+    link.dataset.fileReference='true';
+    link.dataset.promptLinkHref='/src/service.rs:371';
+    link.innerHTML='<span data-underline-on-hover><span><svg viewBox="0 0 16 16" data-user-message-file-icon="workspace"></svg></span><span>service.rs (line 371)</span></span>';
+    labels.reference(link.querySelector('svg'),true);
+    list.append(link);
   })()`);
   const slice=y=>page.screenshot({clip:{x:0,y,width:80,height:16}});
   const original=await slice(0);
   assert.ok(!original.equals(await slice(64)),'文件图标为空');
   for(const y of [16,32,48])assert.ok(original.equals(await slice(y)),'文件图标不一致，位置 '+y);
+  // 外框对齐时字形仍可能偏移。用两倍缩放下的可见像素核对图标列和文字中线。
+  const list=page.locator('section');
+  const pixels=await list.screenshot();
+  const offsets=await list.evaluate(async(root,src)=>{
+    const image=new Image();
+    image.src=src;
+    await image.decode();
+    const canvas=document.createElement('canvas');
+    canvas.width=image.width;
+    canvas.height=image.height;
+    const ctx=canvas.getContext('2d');
+    ctx.drawImage(image,0,0);
+    const height=image.height/root.childElementCount;
+    function center(x,y,width){
+      const {data}=ctx.getImageData(x,y,width,height);
+      let left=width,right=-1,top=height,bottom=-1;
+      for(let i=0;i<data.length;i+=4){
+        if(Math.min(data[i],data[i+1],data[i+2])>205)continue;
+        const col=i/4%width,row=Math.floor(i/4/width);
+        left=Math.min(left,col);right=Math.max(right,col);
+        top=Math.min(top,row);bottom=Math.max(bottom,row);
+      }
+      if(right<0)throw Error('缺少可见图标或文字');
+      return [(left+right+1)/2,(top+bottom+1)/2];
+    }
+    return [...root.children].map((row,i)=>{
+      const {width,top}=row.querySelector('svg').getBoundingClientRect();
+      const [x,y]=center(0,i*height,width);
+      const [,textY]=center(width,i*height,image.width-width);
+      const iconY=top-root.getBoundingClientRect().top-i*height+width/2;
+      return {name:row.textContent,dx:x-width/2,dy:y-iconY,text:y-textY};
+    });
+  },'data:image/png;base64,'+pixels.toString('base64'));
+  for(const {name,dx,dy,text} of offsets){
+    assert.ok(Math.abs(dx)<=1&&Math.abs(dy)<=1.5,name+' 图标偏移 '+[dx,dy]);
+    assert.ok(Math.abs(text)<=3,name+' 图标与文字中线偏差 '+text);
+  }
 }
 
 /** 用独立预览作参照，比较局部更新后的几何、外边距及选择器权重。 */

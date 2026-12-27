@@ -1,7 +1,7 @@
 /** 变更卡片与正文文件引用共用本地图标，不访问文件系统或加载外部资源。 */
 export function createFileLabels({panel=false}={}){
   const rowSelector='[class~="group/turn-diff-file-row"]';
-  // 等宽徽标以扩展名分组，特殊文件名优先于扩展名。
+  // 文件图标以扩展名分组，特殊文件名优先于扩展名。
   const glyphs=new Map();
   for(const [names,mark,color] of [
     ['md mdx markdown','M↓','#5798f6'],['js mjs cjs jsx','JS','#c18a12'],['ts mts cts tsx','TS','#3987d8'],
@@ -21,11 +21,31 @@ export function createFileLabels({panel=false}={}){
   }
 
   const paths={
-    file:'M5 2h6l5 5v11H5z M11 2v5h5M8 11h5M8 14h4',
+    file:'M4.5 3h6l5 5v9h-11z M10.5 3v5h5M7 11h6M7 14h4',
     lock:'M4 9h12v9H4z M6 9V6a4 4 0 0 1 8 0v3M10 12v3',
     image:'M2 3h16v14H2z M2 14l5-5 4 4 3-3 4 4 M13 6h1v1h-1z'
   };
   const node=(doc,name)=>doc.createElementNS('http://www.w3.org/2000/svg',name);
+  const family='"Segoe UI", sans-serif';
+  let measure;
+  // 用大字号测量实际笔画，避开小字号取整。按可见边界居中，给宽字符和下伸笔画留白。
+  function centerMark(text,mark){
+    if(!measure){
+      measure=text.ownerDocument.createElement('canvas').getContext('2d');
+      measure.font='700 100px '+family;
+      measure.direction='ltr';
+    }
+    const {actualBoundingBoxLeft:left,actualBoundingBoxRight:right,
+      actualBoundingBoxAscent:top,actualBoundingBoxDescent:bottom}=measure.measureText(mark);
+    // 在 20 × 20 的坐标系中限制字号为 17，笔画范围不超过 18 × 13。
+    const scale=Math.min(17/100,18/(left+right),13/(top+bottom));
+    text.setAttribute('x',10+(left-right)*scale/2);
+    text.setAttribute('y',10+(top-bottom)*scale/2);
+    text.setAttribute('text-rendering','geometricPrecision');
+    text.style.font='700 '+(100*scale)+'px '+family;
+    text.style.direction='ltr';
+    text.style.letterSpacing='normal';
+  }
   // 仅构造固定的本地 SVG。文件名本身不会拼入标记或样式。
   function draw(svg,mark,color){
     const doc=svg.ownerDocument;
@@ -38,12 +58,9 @@ export function createFileLabels({panel=false}={}){
       svg.append(p);
     }else{
       const text=node(doc,'text');
-      text.setAttribute('x','10');
-      text.setAttribute('y','14.5');
-      text.setAttribute('text-anchor','middle');
+      centerMark(text,mark);
       text.setAttribute('fill',color);
       text.setAttribute('stroke','none');
-      text.style.font='700 '+(mark.length===1?16:mark.length===2?13:11)+'px "Segoe UI", sans-serif';
       text.textContent=mark;
       svg.append(text);
     }
@@ -197,6 +214,7 @@ export function createFileLabels({panel=false}={}){
   // 装饰节点独立于原始路径，退出主题时直接移除，保留客户端原有文本。
   const withIcon=panel?'[data-codex-theme-file-icon]':':has(> [data-studio-file-icon])';
   const css=(panel?`
+    [data-codex-theme-reference]{vertical-align:middle!important}
     [data-codex-theme-reference] > :not([data-codex-theme-glyph]){display:none!important}
     [data-codex-theme-glyph]{pointer-events:none!important}
   `:'')+`
