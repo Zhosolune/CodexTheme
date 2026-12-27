@@ -21,6 +21,8 @@ export function createFileLabels({panel=false}={}){
   }
 
   const paths={
+    // Markdown 使用 18 × 8 的扁宽轮廓，避免字体回退改变箭头的高度和间距。
+    'M↓':'M1 14V6h2.5l2.2 3.2L7.9 6h2.5v8H8V9.7L5.7 13 3.4 9.7V14z M14 6h2.5v4H19l-3.75 4-3.75-4H14z',
     file:'M4.5 3h6l5 5v9h-11z M10.5 3v5h5M7 11h6M7 14h4',
     lock:'M4 9h12v9H4z M6 9V6a4 4 0 0 1 8 0v3M10 12v3',
     image:'M2 3h16v14H2z M2 14l5-5 4 4 3-3 4 4 M13 6h1v1h-1z'
@@ -49,12 +51,15 @@ export function createFileLabels({panel=false}={}){
   // 仅构造固定的本地 SVG。文件名本身不会拼入标记或样式。
   function draw(svg,mark,color){
     const doc=svg.ownerDocument;
+    // 以 (10, 10) 为中心将视窗从 20 扩到 25，仅在图案定义处缩至 80%，保留宿主占位。
+    svg.setAttribute('viewBox','-2.5 -2.5 25 25');
     if(paths[mark]){
       const p=node(doc,'path');
       p.setAttribute('d',paths[mark]);
-      p.setAttribute('fill','none');
-      p.setAttribute('stroke',color);
-      p.setAttribute('stroke-width','1.6');
+      const solid=mark==='M↓';
+      p.setAttribute('fill',solid?color:'none');
+      p.setAttribute('stroke',solid?'none':color);
+      if(!solid)p.setAttribute('stroke-width','1.6');
       svg.append(p);
     }else{
       const text=node(doc,'text');
@@ -80,7 +85,6 @@ export function createFileLabels({panel=false}={}){
       doc.body.append(library);
     }
     const symbol=node(doc,'symbol');
-    symbol.setAttribute('viewBox','0 0 20 20');
     draw(symbol,mark,color);
     let index=symbols.size;
     do{symbol.id='codex-theme-file-'+index++}while(doc.getElementById(symbol.id));
@@ -92,10 +96,10 @@ export function createFileLabels({panel=false}={}){
   // 常驻版两处共用图案。独立预览保留可单独复制的完整 SVG。
   function makeIcon(doc,mark,color,href){
     const svg=node(doc,'svg');
-    svg.setAttribute('viewBox','0 0 20 20');
     svg.setAttribute('aria-hidden','true');
     svg.setAttribute('data-studio-file-icon',mark);
     if(panel){
+      svg.setAttribute('viewBox','0 0 20 20');
       const use=node(doc,'use');
       use.setAttribute('href',href);
       svg.append(use);

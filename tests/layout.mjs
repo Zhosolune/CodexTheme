@@ -115,17 +115,22 @@ export async function checkFileIcons(page){
         top=Math.min(top,row);bottom=Math.max(bottom,row);
       }
       if(right<0)throw Error('缺少可见图标或文字');
-      return [(left+right+1)/2,(top+bottom+1)/2];
+      return [(left+right+1)/2,(top+bottom+1)/2,right-left+1,bottom-top+1];
     }
     return [...root.children].map((row,i)=>{
       const {width,top}=row.querySelector('svg').getBoundingClientRect();
-      const [x,y]=center(0,i*height,width);
+      const [x,y,w,h]=center(0,i*height,width);
       const [,textY]=center(width,i*height,image.width-width);
       const iconY=top-root.getBoundingClientRect().top-i*height+width/2;
-      return {name:row.textContent,dx:x-width/2,dy:y-iconY,text:y-textY};
+      return {name:row.textContent,dx:x-width/2,dy:y-iconY,text:y-textY,width,w,h};
     });
   },'data:image/png;base64,'+pixels.toString('base64'));
-  for(const {name,dx,dy,text} of offsets){
+  for(const {name,dx,dy,text,width,w,h} of offsets){
+    assert.equal(width,32,name+' 应保留 16px 占位');
+    // 32 像素的视口对应 25 个 SVG 单位，允许抗锯齿边缘有一像素的取整差异。
+    if(name==='README.md')assert.ok(Math.abs(w-23)<=1&&Math.abs(h-10)<=1,'Markdown 比例 '+[w,h]);
+    if(name==='CodexTheme.txt')assert.ok(Math.abs(h-20)<=1,'文档图标高度 '+h);
+    if(name==='tests.rs')assert.ok(Math.abs(h-15)<=1,'字符图标高度 '+h);
     assert.ok(Math.abs(dx)<=1&&Math.abs(dy)<=1.5,name+' 图标偏移 '+[dx,dy]);
     assert.ok(Math.abs(text)<=3,name+' 图标与文字中线偏差 '+text);
   }
