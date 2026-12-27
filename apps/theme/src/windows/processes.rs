@@ -138,7 +138,10 @@ pub(super) fn capture(shell: Option<u32>) -> Result<Snapshot> {
                     .all(|(&a, b)| a <= 127 && (a as u8).eq_ignore_ascii_case(&b))
         };
         let app = named("ChatGPT.exe") || named("Codex.exe");
-        if (app || shell.is_some_and(|id| id == pid || named("StartMenuExperienceHost.exe")))
+        if (app
+            || shell.is_some_and(|id| {
+                id == pid || named("StartMenuExperienceHost.exe") || named("SearchHost.exe")
+            }))
             && session(pid) == Some(current)
         {
             let h = open(pid, 0);
@@ -147,13 +150,17 @@ pub(super) fn capture(shell: Option<u32>) -> Result<Snapshot> {
                 .as_ref()
                 .filter(|_| app && path.as_deref().is_some_and(official_path))
                 .and_then(|h| command_line(h.as_raw_handle()));
-            clients.push(Client {
-                process_id: pid,
-                parent_process_id: entry.th32ParentProcessID,
-                session_id: current,
-                executable_path: path.map(|p| p.to_string_lossy().into_owned()),
-                command_line: line,
-            });
+            // 无法查证的菜单或搜索宿主不能作为可信来源，也不应阻止其他入口。
+            // 客户端候选始终保留，无法核验其他实例时仍须跳过接管。
+            if app || shell == Some(pid) || path.is_some() {
+                clients.push(Client {
+                    process_id: pid,
+                    parent_process_id: entry.th32ParentProcessID,
+                    session_id: current,
+                    executable_path: path.map(|p| p.to_string_lossy().into_owned()),
+                    command_line: line,
+                });
+            }
         }
         more = unsafe { Process32NextW(handle.as_raw_handle(), &mut entry) };
     }

@@ -51,7 +51,7 @@ pub fn compatibility(host: &str) -> &'static str {
     classify(host, BLOCKED)
 }
 
-/// 安装、入口维护与连接前执行相同的保护。
+/// 安装、原版联动与连接前执行相同的保护。
 pub fn compatible(host: &str) -> Result<()> {
     guard(host, BLOCKED)
 }

@@ -21,16 +21,18 @@
 
 ### 安装与诊断
 
-- `cargo test --locked -p codex-theme --lib verify_suspended_alias -- --ignored --nocapture` 走正式联动的候选进程创建和核验流程，仅回收本轮挂起进程。另用 `cargo test --locked -p codex-theme --lib real_alias_shortcuts -- --ignored` 在临时目录验证指向真实商店版本的六个入口迁移、回滚与还原，不触及现有快捷方式。
+- `cargo test --locked -p codex-theme --lib verify_suspended_alias -- --ignored --nocapture` 走正式联动的候选进程创建和核验流程，仅回收本轮挂起进程。另用 `cargo test --locked -p codex-theme --lib real_alias_shortcuts -- --ignored` 在临时目录验证指向真实商店版本的六个旧入口、过期路径、AppsFolder 原件、回滚与还原，不触及现有快捷方式。
 - `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_updater -- --ignored --nocapture` 通过官方别名启动独立、未登录的联网实例，等待宿主的后台更新检查，最长 360 秒。只汇总本轮更新器事件和官方清单响应，临时网络日志随目录清理。该项不触发手动安装或重启。清单 HTTP 成功表示更新器已发出请求并收到响应，是否有可用更新以明确的检查结果为准。
-- `cargo test --locked -p codex-theme launch` 同时验证独立检测线程、快速退出重开、短时重开保护及入口巡检锁竞争。
+- `cargo test --locked -p codex-theme launch` 同时验证独立检测线程、含空格的无参数完整路径、快速退出重开、短时重开保护及安装锁竞争。
 - `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_port -- --ignored --nocapture` 通过官方别名启动三轮 Store 版测试实例。每轮使用不可见桌面、独立配置、临时 CODEX_HOME 和独立 Windows 作业。用正式逻辑核验包身份并按主进程发现动态端口，仅在测试中读取本轮 `DevToolsActivePort` 交叉比对。用正式服务应用内置主题，验证实际计算样式及 theme 模式后恢复。联网测试也会在更新检查期间保持并复核样式。无法创建独立桌面时停止，测试结束回收进程树和临时目录。
-- `cargo test --locked -p codex-theme --lib isolated_start_menu_handoff -- --ignored --nocapture` 占住旧端口，使用两个挂起的真实商店进程验证无参数启动发现、接力判定及动态参数、包身份。模拟外壳来源和父子关系，候选进程不恢复执行。实际开始菜单点击及默认配置的单实例行为仍按下方独立用户流程测试。
+- `cargo test --locked -p codex-theme --lib isolated_start_menu_handoff -- --ignored --nocapture` 占住旧端口，运行 30 轮，每轮只处理测试创建的两个挂起的真实商店进程，检查进程识别、模拟枚举中断、接力判定、动态参数和包身份。模拟外壳来源和父子关系，候选进程不恢复执行。实际开始菜单点击及默认配置的单实例行为仍按下方独立用户流程测试。
 - `cargo test --locked -p codex-theme --lib windows::launch` 检查无参数启动、旧实例、独立配置、渲染进程、来源、开关和端口。仅用测试进程自身启动的子进程验证退出和重开，禁止对日常客户端进行冷启动实验。
 - `cargo test --locked -p codex-theme --lib windows::` 还覆盖原生命令行读取、返回范围校验、快速重开、分段时限及最近判定。仅在明确需要诊断已有普通窗口时，执行 `cargo test --locked -p codex-theme --lib windows::launch::tests::measure_shell_snapshot -- --ignored --nocapture` 只读测量五轮进程树核验，预期因渲染或工作进程已存在而跳过。此项不连接调试端口，不执行重启。
-- 另在独立 Windows 测试用户下核对原版入口。安装后开启联动，确认开始菜单仅一个官方 ChatGPT 图标，完全退出后等待服务空闲，再点该图标并用独立终端执行 verify。核对 mode 为 theme、默认配置及单个主实例。依次验证已有窗口、关闭联动、修复、卸载与重装，不应自动补建图标。
+- 另在独立 Windows 测试用户下核对原版入口。新安装前后对比桌面、开始菜单、任务栏和启动文件夹的原有快捷方式、图标及文件时间，确认只增加本用户 Run 登录命令。新安装默认启用联动。完全退出后分别从开始菜单、原版桌面、任务栏和搜索打开，核对 `verify` 的 mode 为 theme、默认配置及单个主实例。记录每种入口的成功次数、最近冷启动判定与耗时。重点覆盖登录后立即打开、快速重开、高负载、托盘已有窗口和协议启动，已有会话不能被终止。
+- 独立用户升级测试同时覆盖完整安装器、旧更新器、旧版回退后再升级。确认旧版备份逐项还原，删除过的入口不再出现，已改动的入口保留，旧登录链接只在归属匹配时删除。关闭联动后修复，确认设置仍关闭。卸载后核对仅本安装的 Run 项移除，不影响其他程序。
 
-- `cargo test --locked -p codex-theme --lib` 在临时目录生成指向虚构商店版本的快捷方式，验证多位置发现、重名保护、用户自行替换、巡检、修复、回滚与卸载。保留依赖真实入口的手动测试为忽略项。
+- `cargo test --locked -p codex-theme --lib` 在临时目录验证旧固定端口和动态端口入口、专用链接、损坏备份、只读文件、用户改动、锁竞争、延后迁移和事务撤销。登录项命令长度及路径测试不写注册表。
+- `cargo test --locked -p codex-theme --lib volatile_login -- --ignored` 需要创建临时注册表键的权限。每个测试只使用 HKCU 软件分支下随机命名的易失测试键，验证实际注册表读写、冲突保护、修复、回滚、关闭设置和卸载，退出时删除测试键。不要使用真实 Run 项测试。
 - `cargo test --locked -p codex-theme --lib deployment::` 用微型安装包覆盖新装、旧版就地维护、注册失败、连续更新、修复、失败恢复、主动回退和个人文件保护。`cargo test --locked -p codex-theme --lib release::` 用内存中的 GitHub 响应和资产检查正式版筛选、宿主策略、下载失败、来源与摘要、路径白名单和字体复用。HTTP 跳转策略另见 `https::`。
 - 打包后执行 `cargo test --locked -p codex-theme verify_delivery -- --ignored`。检查实际 EXE 内嵌文件、备份与还原、在线分包的首次加载和字体复用，还在隔离目录调用发布版 JSON 命令，验证开关、参数错误、缺失备份和未配置源。测试不注册入口，不启动真实常驻服务，不访问 GitHub。
 - `node tests/ui.mjs --suite service` 在独立 Edge 中启动测试服务，由另一个测试进程运行正式的只读窗口探针。分别核对主题已应用、样式被禁用、移除主题后回到官方外观，另检查不匹配端口被拒绝。只在测试编译时允许显式指定该测试页与进程。

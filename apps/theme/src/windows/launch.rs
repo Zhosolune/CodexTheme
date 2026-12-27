@@ -1,12 +1,12 @@
-//! 仅在用户主动开启后识别商店图标冷启动。没有窗口操作、全局输入钩子或注册表改写。
+//! 原版入口冷启动监听。没有窗口操作、全局输入钩子或注册表改写。
 use super::{
-    Installation, arguments, identity, locate,
+    arguments, identity, locate, official_path,
     processes::{Client, capture, command_line, image, open},
 };
 use crate::{Result, links, release};
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
@@ -37,20 +37,29 @@ const BURST: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub struct StartMenu {
     previous: Option<HashSet<u32>>,
+    deferred: HashMap<u32, Instant>,
     launches: VecDeque<Instant>,
     failed: Option<Instant>,
 }
 
-// 枚举失败或数组不够时丢弃本轮，绝不将不完整的列表当作基线。
+// 列表装满时扩大缓冲区重新读取，绝不把截断结果作为基线。
 fn snapshot() -> Option<HashSet<u32>> {
-    let mut ids = [0u32; 4096];
-    let size = size_of_val(&ids) as u32;
-    let mut written = 0;
-    // SAFETY: 系统按字节数填充本地数组。
-    if unsafe { K32EnumProcesses(ids.as_mut_ptr(), size, &mut written) } == 0 || written >= size {
-        return None;
+    let mut ids = vec![0u32; 1024];
+    loop {
+        let size = (ids.len() * size_of::<u32>()) as u32;
+        let mut written = 0;
+        // SAFETY: 系统按字节数填充本地数组。
+        if unsafe { K32EnumProcesses(ids.as_mut_ptr(), size, &mut written) } == 0 || written == 0 {
+            return None;
+        }
+        if written < size {
+            return Some(ids[..written as usize / 4].iter().copied().collect());
+        }
+        if ids.len() >= 65536 {
+            return None;
+        }
+        ids.resize(ids.len() * 2, 0);
     }
-    Some(ids[..written as usize / 4].iter().copied().collect())
 }
 
 fn age(handle: HANDLE) -> Option<Duration> {
@@ -86,6 +95,16 @@ unsafe extern "system" fn check_window(hwnd: HWND, owner: LPARAM) -> i32 {
 
 type Check = std::result::Result<(), &'static str>;
 
+// 创建进程时可以单独指定程序路径。无引号的完整路径含空格时，按 argv 拆分会误判为带参数。
+fn bare(line: &str, exe: &Path) -> bool {
+    let line = line.trim();
+    let path = line
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(line);
+    path.eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
 // 只接管当前系统外壳启动的唯一无参数主程序。协议、自动化、已有主实例和工作进程均跳过。
 fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> Check {
     let app = all
@@ -97,7 +116,7 @@ fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> Check {
         .find(|p| p.process_id == shell)
         .ok_or("无法核对系统外壳")?;
     let matches = |path: &str| path.eq_ignore_ascii_case(&exe.to_string_lossy());
-    let from_start = all.iter().any(|p| {
+    let from_system_ui = all.iter().any(|p| {
         if p.process_id != app.parent_process_id || p.session_id != app.session_id {
             return false;
         }
@@ -105,26 +124,17 @@ fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> Check {
             return false;
         };
         path.eq_ignore_ascii_case(&format!(r"{windows}\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"))
+            || path.eq_ignore_ascii_case(&format!(r"{windows}\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"))
     });
 
     if shell == 0
-        || (app.parent_process_id != shell && !from_start)
+        || (app.parent_process_id != shell && !from_system_ui)
         || app.session_id != shell_process.session_id
     {
         return Err("启动来源不匹配");
     }
-    let line = app
-        .command_line
-        .as_deref()
-        .ok_or("无法核实启动参数")?
-        .trim();
-    if !app.executable_path.as_deref().is_some_and(matches)
-        || !(matches(line)
-            || line
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .is_some_and(matches))
-    {
+    let line = app.command_line.as_deref().ok_or("无法核实启动参数")?;
+    if !app.executable_path.as_deref().is_some_and(matches) || !bare(line, exe) {
         return Err("不是无参数启动");
     }
     for p in all
@@ -174,7 +184,7 @@ fn timing(detected: Duration, elapsed: Duration, current: Duration) -> Check {
     Ok(())
 }
 
-// 入口巡检也会短暂持有安装锁。只给短暂竞争让出时间，真正的安装占用仍保留普通启动。
+// 仅在核验时限内等待短暂锁竞争，真正的安装占用仍保留普通启动。
 fn maintenance_guard(dir: &Path, started: Instant) -> std::result::Result<fs::File, &'static str> {
     let lock = fs::File::options()
         .write(true)
@@ -298,7 +308,7 @@ impl Pending {
 fn validate(
     dir: &Path,
     installation: u16,
-    host: &Installation,
+    exe: &Path,
     pid: u32,
     detected: Duration,
     started: Instant,
@@ -316,19 +326,19 @@ fn validate(
     if !ready(dir, installation) {
         return Err("开关或安装标识已变更");
     }
-    if !locate().is_ok_and(|v| v.exe == host.exe) || release::compatible(&host.version).is_err() {
+    if !locate().is_ok_and(|v| v.exe == exe && release::compatible(&v.version).is_ok()) {
         return Err("客户端版本或路径已变更");
     }
     let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).ok_or("无法取得新进程句柄")?;
     let raw = handle.as_raw_handle();
-    if !identity::matches(raw, &host.exe) {
+    if !identity::matches(raw, exe) {
         return Err("应用标识或路径不匹配");
     }
-    let pending = Pending::create(&host.exe, installation)?;
+    let pending = Pending::create(exe, installation)?;
     let mut snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
     // 唯一豁免的是本轮保有句柄、尚未运行的候选进程。
     snapshot.clients.retain(|p| p.process_id != pending.pid);
-    eligible(&snapshot.clients, pid, shell, &host.exe)?;
+    eligible(&snapshot.clients, pid, shell, exe)?;
     // 快照只查询已知映像的命令行，其他直接子进程同样可能是已启动的工作进程。
     if snapshot.parents.iter().any(|(child, parent)| {
         *parent == pid && !snapshot.clients.iter().any(|p| p.process_id == *child)
@@ -370,18 +380,12 @@ pub fn last_launch(dir: &Path) -> Option<String> {
         .map(|v| v.chars().take(160).collect())
 }
 
-fn replace(
-    dir: &Path,
-    installation: u16,
-    host: &Installation,
-    pid: u32,
-    raw: HANDLE,
-) -> Result<bool> {
+fn replace(dir: &Path, installation: u16, exe: &Path, pid: u32, raw: HANDLE) -> Result<bool> {
     let started = Instant::now();
     let detected = age(raw);
     let result = detected
         .ok_or("无法核对创建时间")
-        .and_then(|age| validate(dir, installation, host, pid, age, started));
+        .and_then(|age| validate(dir, installation, exe, pid, age, started));
     let elapsed = started.elapsed();
     match result {
         Err(reason) => {
@@ -428,43 +432,88 @@ impl StartMenu {
         self.launches.len() >= 3 || self.failed.is_some_and(|t| now.duration_since(t) < BURST)
     }
 
-    // 先保留新基线，已检测或已有的实例都不再重试。
-    fn arrivals(&mut self, next: Option<HashSet<u32>>) -> Vec<u32> {
-        let old = std::mem::replace(&mut self.previous, next);
-        match (old, &self.previous) {
-            (Some(old), Some(now)) => now.difference(&old).copied().collect(),
-            _ => Vec::new(),
+    /// 创建线程前先取进程基线，线程调度期间发生的启动也能被发现。
+    pub fn begin() -> Self {
+        Self {
+            previous: snapshot(),
+            ..Self::default()
         }
     }
 
-    /// 检查新出现的进程。只有匹配官方程序时才执行完整核验。
-    pub fn poll(&mut self, dir: &Path, installation: u16, host: &Installation) -> Result<bool> {
-        for pid in self.arrivals(snapshot()) {
-            let Some(handle) = open(pid, 0) else { continue };
-            let raw = handle.as_raw_handle();
-            if image(raw).as_ref() != Some(&host.exe) {
-                continue;
-            }
-            // 不让子进程或带联动标记的重开进程覆盖最近一次主进程判定。
-            let Some(args) = command_line(raw).as_deref().and_then(arguments) else {
+    // 单次枚举失败保留上轮完整结果。只有从未成功采样时才建立基线。
+    fn arrivals(&mut self, next: Option<HashSet<u32>>) -> Vec<u32> {
+        let Some(next) = next else { return Vec::new() };
+        let mut new = self
+            .previous
+            .as_ref()
+            .map(|old| next.difference(old).copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        self.deferred.retain(|pid, _| next.contains(pid));
+        new.extend(self.deferred.keys().copied());
+        self.previous = Some(next);
+        new
+    }
+
+    // 创建初期可能暂时读不到映像或命令行。只重试只读发现，绝不重试已判定的接管。
+    fn defer(&mut self, pid: u32, first: Instant) -> bool {
+        if first.elapsed() >= Duration::from_millis(150) {
+            return false;
+        }
+        self.deferred.insert(pid, first);
+        true
+    }
+
+    // 仅将来源待核对的无参数主程序交给后续核验。保留句柄直到核验完毕，避免 PID 复用。
+    fn recognize(&mut self, dir: &Path, pid: u32) -> Option<(std::path::PathBuf, OwnedHandle)> {
+        let first = self.deferred.remove(&pid).unwrap_or_else(Instant::now);
+        let Some(handle) = open(pid, 0) else {
+            self.defer(pid, first);
+            return None;
+        };
+        let raw = handle.as_raw_handle();
+        let Some(exe) = image(raw) else {
+            self.defer(pid, first);
+            return None;
+        };
+        if !official_path(&exe) {
+            return None;
+        }
+        let Some(line) = command_line(raw).filter(|s| !s.trim().is_empty()) else {
+            if !self.defer(pid, first) {
                 record(dir, age(raw), Duration::ZERO, "跳过 · 无法读取启动参数");
+            }
+            return None;
+        };
+        if bare(&line, &exe) {
+            return Some((exe, handle));
+        }
+        // 不让子进程或带联动标记的重开进程覆盖最近一次主进程判定。
+        if !arguments(&line).is_some_and(|args| {
+            args.iter()
+                .any(|a| a.starts_with("--type=") || a == super::MAIN_MARKER)
+        }) {
+            record(
+                dir,
+                age(raw),
+                Duration::ZERO,
+                "跳过 · 带有自定义启动参数或路径不匹配",
+            );
+        }
+        None
+    }
+
+    /// 按新进程的实际映像识别候选。每次接管前独立检查当前商店路径及兼容性。
+    pub fn poll(&mut self, dir: &Path, installation: u16) -> Result<bool> {
+        for pid in self.arrivals(snapshot()) {
+            let Some((exe, handle)) = self.recognize(dir, pid) else {
                 continue;
             };
-            if args
-                .iter()
-                .any(|a| a.starts_with("--type=") || a == super::MAIN_MARKER)
-            {
-                continue;
-            }
-            if !args.is_empty() {
-                record(dir, age(raw), Duration::ZERO, "跳过 · 带有自定义启动参数");
-                continue;
-            }
+            let raw = handle.as_raw_handle();
             if self.limited(Instant::now()) {
                 record(dir, age(raw), Duration::ZERO, "跳过 · 短时重开保护");
                 continue;
             }
-            match replace(dir, installation, host, pid, raw) {
+            match replace(dir, installation, &exe, pid, raw) {
                 Ok(false) => continue,
                 Ok(true) => {
                     self.launches.push_back(Instant::now());
@@ -517,46 +566,68 @@ mod tests {
         // 故意占住旧端口，新联动不应尝试绑定它。
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let id = busy.local_addr().unwrap().port();
-        let mut menu = StartMenu::default();
-        menu.arrivals(snapshot());
-        let original = Pending::suspended(&host.exe, "").unwrap();
-        let handle = original.process.as_raw_handle();
-        let start = Instant::now();
-        assert!(menu.arrivals(snapshot()).contains(&original.pid));
-        let seen = age(handle).unwrap();
-        let pending = Pending::create(&host.exe, id).unwrap();
-        // 仅模拟系统外壳和父子关系。路径、参数、包身份与进程创建时间均取自真实句柄。
-        let shell = process::id();
-        let mut parent = client(shell, 0, "");
-        parent.executable_path = Some(r"C:\Windows\explorer.exe".into());
-        let app = Client {
-            process_id: original.pid,
-            parent_process_id: shell,
-            session_id: parent.session_id,
-            command_line: command_line(handle),
-            executable_path: image(handle).map(|p| p.display().to_string()),
-        };
-        eligible(&[parent, app], original.pid, shell, &host.exe).unwrap();
-        timing(seen, start.elapsed(), age(handle).unwrap()).unwrap();
-        assert!(
-            restart(&original.process, || {
-                let line = command_line(pending.process.as_raw_handle()).unwrap();
-                assert_eq!(
-                    super::super::managed_port(&line, crate::target::Target::Main, Path::new(""))
+        let temp = tempfile::tempdir().unwrap();
+        let mut samples = Vec::new();
+        let mut menu = StartMenu::begin();
+        for round in 0..30 {
+            let original = Pending::suspended(&host.exe, "").unwrap();
+            // 只对测试自己创建的挂起 PID 调用正式识别逻辑，模拟首轮采样失败和不同轮询相位。
+            if round % 3 == 0 {
+                assert!(menu.arrivals(None).is_empty());
+            }
+            std::thread::sleep(Duration::from_millis(round % 31));
+            assert!(menu.arrivals(snapshot()).contains(&original.pid));
+            let (exe, discovered) = menu.recognize(temp.path(), original.pid).unwrap();
+            assert_eq!(exe, host.exe);
+            let handle = discovered.as_raw_handle();
+            let start = Instant::now();
+            assert!(identity::matches(handle, &host.exe));
+            let seen = age(handle).unwrap();
+            let pending = Pending::create(&host.exe, id).unwrap();
+            // 仅模拟系统外壳和父子关系。路径、参数、包身份与进程创建时间均取自真实句柄。
+            let shell = process::id();
+            let mut parent = client(shell, 0, "");
+            parent.executable_path = Some(r"C:\Windows\explorer.exe".into());
+            let app = Client {
+                process_id: original.pid,
+                parent_process_id: shell,
+                session_id: parent.session_id,
+                command_line: command_line(handle),
+                executable_path: image(handle).map(|p| p.display().to_string()),
+            };
+            eligible(&[parent, app], original.pid, shell, &host.exe).unwrap();
+            timing(seen, start.elapsed(), age(handle).unwrap()).unwrap();
+            samples.push(age(handle).unwrap());
+            assert!(menu.arrivals(snapshot()).contains(&pending.pid));
+            assert!(menu.recognize(temp.path(), pending.pid).is_none());
+            assert!(
+                restart(&original.process, || {
+                    let line = command_line(pending.process.as_raw_handle()).unwrap();
+                    assert_eq!(
+                        super::super::managed_port(
+                            &line,
+                            crate::target::Target::Main,
+                            Path::new("")
+                        )
                         .unwrap(),
-                    Some(super::super::Endpoint::Dynamic(id))
-                );
-                assert!(identity::matches(
-                    pending.process.as_raw_handle(),
-                    &host.exe
-                ));
-                Ok(())
-            })
-            .unwrap()
-        );
+                        Some(super::super::Endpoint::Dynamic(id))
+                    );
+                    assert!(identity::matches(
+                        pending.process.as_raw_handle(),
+                        &host.exe
+                    ));
+                    Ok(())
+                })
+                .unwrap()
+            );
+        }
+        samples.sort();
         eprintln!(
-            "原版无参数进程接力至动态参数核验通过，耗时 {:?}",
-            start.elapsed()
+            "挂起接力 {} 轮，创建至核验完成 P50 {:?}，P95 {:?}，最大 {:?}",
+            samples.len(),
+            samples[14],
+            samples[28],
+            samples[29]
         );
     }
 
@@ -601,7 +672,23 @@ mod tests {
         assert_eq!(menu.arrivals(Some(HashSet::from([1, 43]))), [43]);
         assert!(menu.arrivals(Some(HashSet::from([1, 43]))).is_empty());
         assert!(menu.arrivals(None).is_empty());
+        assert_eq!(menu.arrivals(Some(HashSet::from([1, 44]))), [44]);
         assert!(menu.arrivals(Some(HashSet::from([1, 44]))).is_empty());
+    }
+
+    #[test]
+    fn discovery_retries_only_new_pids_and_stops_when_gone() {
+        let mut menu = StartMenu::default();
+        assert!(menu.arrivals(None).is_empty());
+        assert!(menu.arrivals(Some(HashSet::from([1, 2]))).is_empty());
+        assert_eq!(menu.arrivals(Some(HashSet::from([1, 2, 3]))), [3]);
+        assert!(menu.defer(3, Instant::now()));
+        assert!(menu.arrivals(None).is_empty());
+        assert_eq!(menu.arrivals(Some(HashSet::from([1, 2, 3]))), [3]);
+        assert!(menu.arrivals(Some(HashSet::from([1, 2]))).is_empty());
+        assert!(menu.deferred.is_empty());
+        assert!(!menu.defer(3, Instant::now() - Duration::from_secs(1)));
+        assert_eq!(menu.arrivals(Some(HashSet::from([1, 2, 3]))), [3]);
     }
 
     #[test]
@@ -640,6 +727,25 @@ mod tests {
     }
 
     #[test]
+    fn bare_path_with_spaces_requires_the_entire_command_line() {
+        let mut list = [client(1, 0, ""), client(42, 1, "")];
+        for (line, expected) in [
+            (EXE.to_owned(), true),
+            (format!(r#"  "{EXE}" "#), true),
+            (EXE.to_ascii_lowercase(), true),
+            (format!("{EXE} --open-skydive"), false),
+            (format!(r#""{EXE}" """#), false),
+            (format!(r#""{EXE}" "codex://new""#), false),
+            ("ChatGPT.exe".into(), false),
+            (format!("\"{EXE}"), false),
+        ] {
+            assert_eq!(bare(&line, Path::new(EXE)), expected);
+            list[1].command_line = Some(line);
+            assert_eq!(eligible(&list, 42, 1, Path::new(EXE)).is_ok(), expected);
+        }
+    }
+
+    #[test]
     fn only_bare_shell_launch_without_an_existing_main() {
         let check = |list: &[Client]| eligible(list, 42, 1, Path::new(EXE)).is_ok();
         let mut list = vec![client(1, 0, ""), client(42, 1, "")];
@@ -657,6 +763,16 @@ mod tests {
         }
         list[1] = client(42, 9, "");
         assert!(!check(&list));
+        let root = std::env::var("SystemRoot").unwrap();
+        let mut ui = client(9, 1, "");
+        ui.executable_path = Some(format!(
+            r"{root}\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"
+        ));
+        list.push(ui);
+        assert!(check(&list));
+        list[2].executable_path = Some(r"C:\other\SearchHost.exe".into());
+        assert!(!check(&list));
+        list.pop();
         list[1] = client(42, 1, "");
         list[1].session_id = 2;
         assert!(!check(&list));

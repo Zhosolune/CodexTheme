@@ -1,5 +1,5 @@
-//! 安装期间只记录实际写入的文件，失败时逆序撤销，保留并发的外部修改。
-use crate::{Result, storage};
+//! 安装期间只记录实际改动的文件和登录项，失败时逆序撤销，保留并发的外部修改。
+use crate::{Result, login::Login, storage};
 use std::{
     fs,
     io::Write,
@@ -7,13 +7,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Change {
+struct FileChange {
     path: PathBuf,
     before: Option<Vec<u8>>,
     after: Option<Vec<u8>>,
 }
 
-/// 单次安装或修复共享的文件变更记录。成功时直接释放快照。
+enum Change {
+    File(FileChange),
+    Login(Login),
+}
+
+/// 单次安装或修复共享的变更记录。成功时直接释放快照。
 #[derive(Default)]
 pub struct Changes(Vec<Change>);
 
@@ -59,27 +64,35 @@ impl Changes {
         self.update(path, read(path)?, None)
     }
 
-    /// 快捷方式仅允许从刚校验过的原始内容更新。
+    /// 仅为本次新建的登录项登记撤销操作。
+    pub(crate) fn register(&mut self, login: Login) -> Result<()> {
+        if login.ensure()? {
+            self.0.push(Change::Login(login));
+        }
+        Ok(())
+    }
+
+    /// 快捷方式和备份仅允许从刚校验过的原始内容更新或删除。
     pub(crate) fn checked(
         &mut self,
         path: &Path,
-        before: Option<Vec<u8>>,
-        bytes: &[u8],
+        before: Vec<u8>,
+        bytes: Option<&[u8]>,
     ) -> Result<()> {
-        if read(path)? != before {
+        if read(path)?.as_ref() != Some(&before) {
             return Err(CONFLICT.into());
         }
-        self.update(path, before, Some(bytes))
+        self.update(path, Some(before), bytes)
     }
 
     fn update(&mut self, path: &Path, before: Option<Vec<u8>>, bytes: Option<&[u8]>) -> Result<()> {
         if before.as_deref() != bytes {
             put(path, before.is_some(), bytes)?;
-            self.0.push(Change {
+            self.0.push(Change::File(FileChange {
                 path: path.to_owned(),
                 before,
                 after: bytes.map(Vec::from),
-            });
+            }));
         }
         Ok(())
     }
@@ -87,7 +100,16 @@ impl Changes {
     /// 单个文件被外部修改时继续恢复其余文件，并报告未完成的还原。
     pub fn rollback(self) -> Result<()> {
         let mut result = Ok(());
-        for change in self.0.into_iter().rev() {
+        for item in self.0.into_iter().rev() {
+            let change = match item {
+                Change::File(file) => file,
+                Change::Login(login) => {
+                    if login.remove().is_err() {
+                        result = Err("登录项已被修改或无法还原，请检查启动设置。".into());
+                    }
+                    continue;
+                }
+            };
             if read(&change.path).ok().as_ref() != Some(&change.after)
                 || put(
                     &change.path,

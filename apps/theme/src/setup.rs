@@ -70,7 +70,7 @@ fn execute(root: &Path, action: &str) -> Result<Value> {
                 fs::remove_file(path).map_err(|_| "清除维护文件失败。")?
             }
         }
-        return Ok(json!({"installedVersion":null}));
+        return Ok(json!({"installedVersion":null,"legacyPending":registration::pending(&dir)}));
     }
     if action == "install"
         && (installed || managed || FILES.iter().any(|name| root.join(name).exists()))
@@ -98,7 +98,7 @@ fn execute(root: &Path, action: &str) -> Result<Value> {
         _ => return Err("未知安装操作。".into()),
     };
     Ok(
-        json!({"previousVersion":old,"installedVersion":next.version(),"backup":folder.join(deployment::BACKUP).is_file()}),
+        json!({"previousVersion":old,"installedVersion":next.version(),"backup":folder.join(deployment::BACKUP).is_file(),"legacyPending":registration::pending(&dir)}),
     )
 }
 
@@ -111,7 +111,7 @@ fn run() -> Result<()> {
     let dir = folder.join("resident");
     let installed = dir.join("port").is_file() || folder.join("installed").is_file();
     let prompt=MessageDialog::new().set_title("Codex Theme").set_description(format!(
-        "安装位置  {}\n\n安装将添加当前用户登录启动项，备份并调整已有的 ChatGPT 或 Codex 官方快捷方式，不新增应用图标。启用联动会开启本机调试端口，其他本机程序也可能访问。仅在可信电脑上使用。不会重启当前客户端。\n\n卸载将还原入口并保留个人主题。",root.display()));
+        "安装位置  {}\n\n服务通过当前用户注册表 Run 登录启动，不接管客户端图标和快捷方式。升级时会还原旧版受管入口。\n\n新安装和首次迁移默认开启原版联动。服务会尝试在窗口出现前结束刚启动的无参数 ChatGPT，通过官方别名带本机调试参数重开一次。已有窗口保持原样。其他本机程序可能访问调试端口，请仅在可信电脑上安装。\n\n卸载将移除本服务登录项并保留个人主题。",root.display()));
     let action = prompt
         .set_buttons(MessageButtons::YesNoCancelCustom(
             if installed {
@@ -153,20 +153,19 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if command == "uninstall" {
-        message("已还原登录启动项和快捷方式。保留的用户主题可在重新安装后使用。");
+        message("已卸载本服务，保留个人主题和用户修改过的入口。");
         return Ok(());
     }
-    let choice = MessageDialog::new().set_title("Codex Theme · 原版图标")
-        .set_description("要从开始菜单的原版 ChatGPT 图标启动主题吗？开启后，服务会在识别到系统外壳刚启动的无参数客户端时，结束尚未显示窗口的新进程，带本机调试参数重新启动一次。已有会话保持原样。")
-        .set_buttons(MessageButtons::YesNoCancelCustom("开启".into(), "关闭".into(), "保持原设置".into())).show();
-    if let MessageDialogResult::Custom(v) = choice
-        && matches!(v.as_str(), "开启" | "关闭")
-    {
-        maintenance::set(&dir, "start-menu", v == "开启")?;
+    if registration::pending(&dir) {
+        message("部分旧快捷方式或备份已变化，已保留现场。请使用 doctor 查看提示。");
     }
-    message(
-        "Codex Theme 已启用。若当前窗口未连接，请在方便时完全退出 ChatGPT（含托盘），再从已启用联动的入口打开。前往设置 → 外观 → Codex Theme 导入主题。",
-    );
+    if dir.join("start-menu").is_file() {
+        message(
+            "原版联动已开启。请在方便时完全退出 ChatGPT（含托盘），再点原版图标。可在设置 → 外观 → Codex Theme 导入主题。使用 start-menu off 可关闭联动。",
+        );
+    } else {
+        message("已保留关闭原版联动的设置。普通启动不会加载主题，使用 start-menu on 可启用。");
+    }
     Ok(())
 }
 

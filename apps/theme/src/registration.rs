@@ -2,7 +2,8 @@
 use crate::{
     Result,
     changes::Changes,
-    links::{self, Locations, SERVICE},
+    links::{self, SERVICE},
+    login::Login,
     windows,
 };
 use serde_json::{Value, json};
@@ -37,8 +38,118 @@ pub fn status(folder: &Path) -> Value {
     json!({"enabled":installed,"running":running,"label":label,"recovery":dir.join("port").is_file()})
 }
 
-// 仅移除自己的自启入口。服务检测到标记消失，先清理样式，再主动退出。
-fn uninstall(dir: &Path, places: &Locations, service: &Path, installation: u16) -> Result<()> {
+// 迁移标记按安装标识隔离。只有旧版更新器启动新服务时才需要由服务补做迁移。
+const MIGRATED: &str = "native-startup";
+const PENDING: &str = "legacy-pending";
+
+/// 旧入口被用户修改时保留原件和备份，由诊断提示核对。
+pub fn pending(dir: &Path) -> bool {
+    dir.join(PENDING).is_file()
+}
+
+/// 标记与端口记录一样仅保存安装标识，不作为网络端口。
+pub fn migrated(dir: &Path, installation: u16) -> bool {
+    fs::read_to_string(dir.join(MIGRATED)).is_ok_and(|s| s == installation.to_string())
+}
+
+// 登录项和历史入口在同一个安装事务中迁移，确认没有冲突后才移除旧登录链接。
+fn configure_login(
+    dir: &Path,
+    installation: u16,
+    login: Login,
+    fresh: bool,
+    changes: &mut Changes,
+    restore: impl FnOnce(&mut Changes) -> Result<bool>,
+) -> Result<()> {
+    changes.register(login)?;
+    let first = fresh || !migrated(dir, installation);
+    if !fresh && (first || pending(dir)) {
+        if restore(changes)? {
+            changes.write(&dir.join(PENDING), b"1")?;
+        } else {
+            changes.remove(&dir.join(PENDING))?;
+        }
+    }
+    if first || dir.join("start-menu").is_file() {
+        // 旧版关闭时没有标记。首次迁移使用新的默认值，后续修复尊重用户的 off。
+        changes.write(&dir.join("start-menu"), b"1")?;
+        changes.write(&dir.join(MIGRATED), installation.to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+// 安装、显式修复和旧更新器的补迁移复用相同的归属校验。
+fn configure_native(
+    dir: &Path,
+    service: &Path,
+    installation: u16,
+    fresh: bool,
+    changes: &mut Changes,
+) -> Result<()> {
+    configure_login(
+        dir,
+        installation,
+        Login::new(service)?,
+        fresh,
+        changes,
+        |changes| links::migrate(dir, service, installation, changes),
+    )
+}
+
+/// 旧在线更新器在验活之后才释放安装锁。仅正式交付的本版服务可补迁移，锁忙时让出。
+pub fn complete_upgrade(folder: &Path, installation: u16) -> Result<bool> {
+    let dir = folder.join("resident");
+    let root = folder.parent().ok_or("无法定位安装目录。")?;
+    let service = root.join(SERVICE);
+    if std::env::current_exe().ok().as_ref() != Some(&service)
+        || crate::deployment::installed_version(root).as_deref() != Some(crate::release::CURRENT)
+    {
+        return Err("安装版本不匹配，请使用新版安装器修复登录项。".into());
+    }
+    finish_upgrade(&dir, installation, |changes| {
+        configure_native(&dir, &service, installation, false, changes)
+    })
+}
+
+// 旧更新器也按 setup、install 的顺序持锁。先验活，再等它提交，避免与其失败回滚交错。
+fn finish_upgrade(
+    dir: &Path,
+    installation: u16,
+    migrate: impl FnOnce(&mut Changes) -> Result<()>,
+) -> Result<bool> {
+    let mut guards = Vec::new();
+    for name in ["setup.lock", "install.lock"] {
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(name))
+            .map_err(|_| "无法打开迁移锁。")?;
+        match lock.try_lock() {
+            Ok(()) => guards.push(lock),
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(_) => return Err("无法锁定旧版启动配置。".into()),
+        }
+    }
+    if migrated(dir, installation) {
+        return Ok(true);
+    }
+    if !["port", "enabled"]
+        .iter()
+        .all(|name| fs::read_to_string(dir.join(name)).is_ok_and(|s| s == installation.to_string()))
+    {
+        return Err("安装标识已变化，已跳过旧入口迁移。".into());
+    }
+    let mut changes = Changes::default();
+    if let Err(err) = migrate(&mut changes) {
+        changes.rollback()?;
+        return Err(err);
+    }
+    Ok(true)
+}
+
+// 停服后只清理本安装的登录项。新装且无旧记录时无需访问 Shell。
+fn uninstall(dir: &Path, service: &Path, installation: u16, login: Login) -> Result<()> {
     let enabled = dir.join("enabled");
     if enabled.exists() {
         fs::remove_file(enabled).map_err(|_| "无法关闭常驻服务。")?
@@ -52,17 +163,32 @@ fn uninstall(dir: &Path, places: &Locations, service: &Path, installation: u16) 
     if service_running(dir) {
         return Err("服务正在清理样式，请稍后重试。".into());
     }
-    let startup = links::startup(dir, places, service, false, &mut Changes::default());
-    links::restore(dir, places, installation)?;
-    startup?;
-    // 卸载后再次安装时，需要用户重新选择是否允许冷启动联动。
-    match fs::remove_file(dir.join("start-menu")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("无法清除原版图标联动设置，请重试卸载。".into()),
+    let mut changes = Changes::default();
+    let result = (|| {
+        if !migrated(dir, installation) || pending(dir) {
+            if links::migrate(dir, service, installation, &mut changes)? {
+                changes.write(&dir.join(PENDING), b"1")?;
+            } else {
+                changes.remove(&dir.join(PENDING))?;
+            }
+        }
+        changes.remove(&dir.join("start-menu"))?;
+        changes.remove(&dir.join(MIGRATED))?;
+        changes.remove(&dir.join("port"))?;
+        if login.matches()? {
+            login.remove()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        changes.rollback()?;
     }
-    fs::remove_file(dir.join("port")).map_err(|_| "保留了还原记录，请重试。")?;
-    Ok(())
+    result
+}
+
+/// 只读核对当前用户 Run 项。
+pub fn login_matches(service: &Path) -> Result<bool> {
+    Login::new(service)?.matches()
 }
 
 /// 在安装器持有安装目录锁期间配置当前用户入口，失败由外层一起撤销文件和入口。
@@ -71,8 +197,6 @@ pub fn configure(
     changes: Option<&mut Changes>,
     version: Option<&str>,
 ) -> Result<()> {
-    let _com = links::Apartment::start()?;
-    let places = Locations::current()?;
     let service = folder.parent().ok_or("找不到安装目录")?.join(SERVICE);
     let dir = folder.join("resident");
     fs::create_dir_all(&dir).map_err(|_| "无法写入服务目录。")?;
@@ -99,16 +223,8 @@ pub fn configure(
             .ok_or("服务配置损坏，已保留备份。")?
     };
     let Some(changes) = changes else {
-        return uninstall(&dir, &places, &service, installation);
+        return uninstall(&dir, &service, installation, Login::new(&service)?);
     };
-    if fresh
-        && places
-            .startup
-            .try_exists()
-            .map_err(|_| "无法检查现有登录启动项。")?
-    {
-        return Err("已有同名登录启动项，请先核对所属程序。".into());
-    }
     if !service.is_file() {
         return Err("缺少 CodexThemeService.exe，请重新安装 Codex Theme。".into());
     }
@@ -117,16 +233,14 @@ pub fn configure(
     windows::checked_alias(&app.exe)?;
     let bytes = installation.to_string();
     changes.write(&record, bytes.as_bytes())?;
-    let mode = if version
+    configure_native(&dir, &service, installation, fresh, changes)?;
+    // 回退后的旧更新器可能再次接管入口，下次升级需重新迁移。
+    if version
         .and_then(crate::release::version)
-        .is_some_and(|v| v >= [0, 3, 0])
+        .is_none_or(|v| v < [0, 4, 0])
     {
-        links::Mode::Install
-    } else {
-        links::Mode::Fixed
-    };
-    links::configure(&dir, &places, &app.exe, installation, mode, changes)?;
-    links::startup(&dir, &places, &service, true, changes)?;
+        changes.remove(&dir.join(MIGRATED))?;
+    }
     changes.write(&dir.join("enabled"), bytes.as_bytes())?;
     launch(folder, true, version)
 }
@@ -185,4 +299,86 @@ fn launch(folder: &Path, require_owner: bool, version: Option<&str>) -> Result<(
         let _ = child.wait();
     }
     Err("常驻服务未通过版本与启动验活。".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::login::tests::TestKey;
+
+    #[test]
+    fn old_updater_waits_for_both_locks_rechecks_identity_and_rolls_back() -> Result<()> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let unexpected = |_: &mut Changes| -> Result<()> { panic!("不应迁移") };
+        for name in ["setup.lock", "install.lock"] {
+            let guard = fs::File::create(dir.join(name)).unwrap();
+            guard.lock().unwrap();
+            assert!(!finish_upgrade(dir, 18, unexpected)?);
+        }
+        fs::write(dir.join("port"), "18").unwrap();
+        fs::write(dir.join("enabled"), "19").unwrap();
+        assert!(finish_upgrade(dir, 18, unexpected).is_err());
+        fs::write(dir.join("enabled"), "18").unwrap();
+        let original = dir.join("desktop.original");
+        fs::write(&original, b"original").unwrap();
+        assert!(
+            finish_upgrade(dir, 18, |changes| {
+                changes.remove(&original)?;
+                changes.write(&dir.join(MIGRATED), b"18")?;
+                Err("模拟迁移中断".into())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        assert!(!migrated(dir, 18));
+        assert!(finish_upgrade(dir, 18, |changes| changes.write(&dir.join(MIGRATED), b"18"))?);
+        assert!(finish_upgrade(dir, 18, unexpected)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需允许创建随机易失测试键，不使用真实登录项和系统快捷方式"]
+    fn volatile_login_full_lifecycle() -> Result<()> {
+        let key = TestKey::create();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let service = dir.join(SERVICE);
+        let login = || key.login(&service);
+        let unexpected = |_: &mut Changes| -> Result<bool> { panic!("不应读写快捷方式") };
+        let active = dir.join("start-menu");
+        let profile = dir.join("choice");
+        fs::write(&profile, b"user").unwrap();
+        for name in ["enabled", "port"] {
+            fs::write(dir.join(name), b"18").unwrap();
+        }
+        let mut install = Changes::default();
+        configure_login(dir, 18, login(), true, &mut install, unexpected)?;
+        assert!(login().matches()? && migrated(dir, 18));
+        assert_eq!(fs::read(&active).unwrap(), b"1");
+        install.rollback()?;
+        assert!(!login().matches()? && !migrated(dir, 18) && !active.exists());
+        // 旧更新器留有冲突时只记录一次。修复成功后不再读取旧入口，保留显式关闭。
+        assert!(finish_upgrade(dir, 18, |changes| configure_login(
+            dir,
+            18,
+            login(),
+            false,
+            changes,
+            |_| Ok(true)
+        ))?);
+        assert!(pending(dir) && login().matches()? && migrated(dir, 18));
+        crate::maintenance::set(dir, "start-menu", false)?;
+        configure_login(dir, 18, login(), false, &mut Changes::default(), |_| {
+            Ok(false)
+        })?;
+        assert!(!pending(dir) && !active.exists());
+        configure_login(dir, 18, login(), false, &mut Changes::default(), unexpected)?;
+        assert!(!active.exists());
+        uninstall(dir, &service, 18, login())?;
+        assert!(!login().matches()? && !migrated(dir, 18));
+        assert!(!dir.join("enabled").exists() && !dir.join("port").exists());
+        assert_eq!(fs::read(profile).unwrap(), b"user");
+        Ok(())
+    }
 }

@@ -43,7 +43,7 @@ impl Report {
         }
     }
 
-    // 警告仅提示非受管入口等可选项，不使正常安装返回失败。
+    // 警告仅提示旧入口等可选项，不使正常安装返回失败。
     fn push(&mut self, id: &'static str, status: &'static str, detail: impl Into<String>) {
         self.ok &= status != "error";
         self.checks.push(Check {
@@ -85,7 +85,7 @@ pub(crate) fn probe(
     installation: u16,
 ) -> Result<(usize, &'static str)> {
     if !client.belongs_to(installation) {
-        return Err("启动标识与当前安装不一致，请从已配置的启动入口重新打开客户端。".into());
+        return Err("启动标识与当前安装不一致，请从原版图标重新打开客户端。".into());
     }
     let owner = fs::read_to_string(dir.join("owner"))
         .ok()
@@ -245,61 +245,42 @@ fn diagnose(root: &Path, verify: bool) -> Report {
     let Some(installation) = installation else {
         return report;
     };
-    // Shell 使用独立的 STA 线程。
-    let entries = thread::scope(|scope| {
-        scope
-            .spawn(|| -> Result<_> {
-                let _com = links::Apartment::start()?;
-                let places = links::Locations::current()?;
-                let (count, login, legacy) =
-                    links::check(&dir, &places, &root.join(links::SERVICE), installation);
-                Ok((count, login, legacy, links::pinned_warning(installation)))
-            })
-            .join()
-    });
-    match entries {
-        Ok(Ok((count, login, legacy, pinned))) => {
-            if legacy {
-                report.push(
-                    "legacyShortcut",
-                    "error",
-                    "发现旧版固定端口或直接启动 EXE 的入口，请运行安装器修复并重新固定入口。",
-                );
-            }
-            report.check(
-                "startup",
-                login,
-                "登录启动项指向本安装目录",
-                "登录启动项缺失或指向其他程序，请检查后修复。",
-            );
-            let menu = dir.join("start-menu").is_file();
-            report.push(
-                "startMenu",
-                "ok",
-                if menu {
-                    "已启用原版图标冷启动联动"
-                } else {
-                    "原版图标冷启动联动已关闭"
-                },
-            );
-            if count == 0 && !menu {
-                report.push(
-                    "shortcuts",
-                    "warn",
-                    "没有受管快捷方式，请开启原版图标冷启动联动或配置已有快捷方式。",
-                );
-            } else {
-                report.push("shortcuts", "ok", format!("已有受管快捷方式共 {count} 个"));
-            }
-            if pinned {
-                report.push(
-                    "taskbar",
-                    "warn",
-                    "任务栏入口可能沿用旧参数，请从受管入口启动并重新固定。",
-                );
-            }
-        }
-        _ => report.push("shortcuts", "error", "无法检查当前用户的启动入口。"),
+    report.check(
+        "startup",
+        registration::login_matches(&root.join(links::SERVICE)).unwrap_or(false),
+        "当前用户 Run 登录项指向本安装目录",
+        "无法确认当前用户 Run 登录项，请检查同名项和权限后修复。",
+    );
+    if !registration::migrated(&dir, installation) {
+        report.push(
+            "migration",
+            "error",
+            "启动配置迁移未完成，请使用新版安装器修复。",
+        );
+    }
+    if registration::pending(&dir) {
+        report.push(
+            "legacyShortcut",
+            "warn",
+            "部分旧入口或备份已变化，已保留现场。请核对后再修复。",
+        );
+    }
+    let menu = fs::read(dir.join("start-menu")).is_ok_and(|v| v == b"1");
+    report.push(
+        "startMenu",
+        if menu { "ok" } else { "warn" },
+        if menu {
+            "已启用原版图标冷启动联动"
+        } else {
+            "原版联动已关闭，普通启动不会加载主题。执行 start-menu on 可启用。"
+        },
+    );
+    if thread::spawn(links::pinned_warning).join().unwrap_or(false) {
+        report.push(
+            "taskbar",
+            "warn",
+            "任务栏固定入口仍带旧版联动参数，请从原版图标重新固定。",
+        );
     }
     if let Some(last) = windows::last_launch(&dir) {
         report.push("lastLaunch", "ok", format!("上次冷启动记录 · {last}"));
@@ -356,12 +337,12 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         Ok(Some(_)) => report.push(
             "connection",
             "error",
-            "启动标识不一致，请完全退出后从已配置的入口打开。",
+            "启动标识不一致，请完全退出后从原版图标打开。",
         ),
         Ok(None) => report.push(
             "connection",
             if verify { "error" } else { "warn" },
-            "客户端尚未运行，请从已配置的入口启动后执行 verify。",
+            "客户端尚未运行，请从原版图标启动后执行 verify。",
         ),
         Err(reason) if reason == windows::IDENTITY_ERROR => {
             report.push("connection", "error", "身份检查未通过，已跳过窗口连接。")

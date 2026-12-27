@@ -1,10 +1,10 @@
 use crate::{
-    Result, cdp, links, storage,
+    Result, cdp, storage,
     target::Target,
     windows::{self, Instance},
 };
 use crate::{catalog::Catalog, controls::Controls};
-use codex_theme::release;
+use codex_theme::{registration, release};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
@@ -341,23 +341,6 @@ fn clear(instance: &Instance, owner: &str) {
     }
 }
 
-fn repair(dir: &Path, installation: u16) -> Result<()> {
-    // Shell 使用独立 STA 线程，修复只触及安装时已备份的入口。
-    thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let _com = links::Apartment::start()?;
-                let places = links::Locations::current()?;
-                let app = windows::locate()?;
-                release::compatible(&app.version)?;
-                windows::checked_alias(&app.exe)?;
-                links::maintain(dir, &places, &app.exe, installation)
-            })
-            .join()
-            .map_err(|_| "检查入口失败")?
-    })
-}
-
 fn lock(dir: &Path, name: &str) -> Result<fs::File> {
     let file = fs::File::options()
         .create(true)
@@ -369,7 +352,7 @@ fn lock(dir: &Path, name: &str) -> Result<fs::File> {
     Ok(file)
 }
 
-// 服务主循环会等待 CDP、面板和入口维护。检测独立运行，退出前必须先停止并回收线程。
+// 服务主循环会等待 CDP、面板和主题库。检测独立运行，退出前必须先停止并回收线程。
 struct LaunchWatch {
     stop: mpsc::Sender<()>,
     events: mpsc::Receiver<Result<()>>,
@@ -377,11 +360,11 @@ struct LaunchWatch {
 }
 
 impl LaunchWatch {
-    // 只有明确开启且通过宿主兼容性检查时才创建。核验阶段仍实时读取开关、安装标识和路径。
-    fn start(dir: &Path, installation: u16, host: &windows::Installation) -> Result<Self> {
-        let (dir, host) = (dir.to_owned(), host.clone());
-        let mut menu = windows::StartMenu::default();
-        Self::spawn(move || menu.poll(&dir, installation, &host))
+    // 在读取主题库和首次连接之前建立基线，接管时再核对当前商店版本及安装标识。
+    fn start(dir: &Path, installation: u16) -> Result<Self> {
+        let dir = dir.to_owned();
+        let mut menu = windows::StartMenu::begin();
+        Self::spawn(move || menu.poll(&dir, installation))
     }
 
     // 无事件时只通知停止，不向主线程堆积轮询结果。
@@ -391,13 +374,20 @@ impl LaunchWatch {
         let worker = thread::Builder::new()
             .name("start-menu".into())
             .spawn(move || {
+                let warm = Instant::now() + Duration::from_secs(30);
                 loop {
+                    let now = Instant::now();
                     let result = poll();
                     if !matches!(result, Ok(false)) && tx.send(result.map(|_| ())).is_err() {
                         break;
                     }
+                    // 登录初期缩短采样间隔，稳定后降低开销。扣除枚举耗时，慢轮次仍给停机信号留机会。
+                    let period = Duration::from_millis(if now < warm { 15 } else { 30 });
+                    let wait = period
+                        .saturating_sub(now.elapsed())
+                        .max(Duration::from_millis(1));
                     if !matches!(
-                        shutdown.recv_timeout(Duration::from_millis(50)),
+                        shutdown.recv_timeout(wait),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
                         break;
@@ -422,7 +412,7 @@ impl Drop for LaunchWatch {
     }
 }
 
-/// 登录后等待主窗口。冷启动联动只在显式开启且主实例缺席时运行。
+/// 登录后先启动原版入口监听，已有窗口和日常连接由主循环单独处理。
 pub fn run(folder: &Path) -> Result<()> {
     let dir = folder.join("resident");
     let enabled = dir.join("enabled");
@@ -444,23 +434,25 @@ pub fn run(folder: &Path) -> Result<()> {
         .transpose()?;
     #[cfg(not(test))]
     let fixture: Option<Instance> = None;
+    let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
+    let mut upgrade = fixture.is_none() && !registration::migrated(&dir, installation);
+    let mut watch = if fixture.is_none() && !health && dir.join("start-menu").is_file() {
+        LaunchWatch::start(&dir, installation).ok()
+    } else {
+        None
+    };
     let owner = Uuid::new_v4().to_string();
     storage::atomic_write(&dir.join("owner"), owner.as_bytes())
         .map_err(|_| "无法写入本轮服务标记。")?;
     let mut target: Option<Instance> = None;
-    let mut host: Option<windows::Installation> = None;
-    let mut watch: Option<LaunchWatch> = None;
     let mut fast_until = Instant::now();
     let mut last = String::new();
-    let mut check = Instant::now() + Duration::from_secs(10);
-    let mut warning = false;
     let mut controls = Controls::new(&dir);
     let mut catalog = if controls.safe {
         Catalog::default()
     } else {
         Catalog::load(&dir)
     };
-    let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
     let ready = format!("{owner} {}", release::CURRENT);
     let mut next = Instant::now();
     while enabled.is_file() {
@@ -477,13 +469,6 @@ pub fn run(folder: &Path) -> Result<()> {
             catalog.revision = revision;
             controls.safe = safe;
             next = Instant::now();
-        }
-        if fixture.is_none() && Instant::now() >= check {
-            // 安装或还原期间让出入口文件，防止两个进程同时替换同一个快捷方式。
-            if let Ok(_install) = lock(&dir, "install.lock") {
-                warning = repair(&dir, installation).is_err();
-            }
-            check = Instant::now() + Duration::from_secs(60);
         }
         // 退出后尽快建立新基线，避免等待上一轮样式同步的三秒间隔。
         if target.as_ref().is_some_and(|client| !client.running()) {
@@ -503,18 +488,14 @@ pub fn run(folder: &Path) -> Result<()> {
                         }
                         Some(Instance::attach(edge.pid, installation)?)
                     } else {
-                        let previous = host.take();
                         let current = windows::locate()?;
                         controls.host.clone_from(&current.version);
                         release::compatible(&current.version)?;
-                        if previous.is_some_and(|old| old.exe != current.exe) {
-                            watch = None;
-                        }
-                        let current = host.insert(current);
                         let app = windows::existing(&current.exe, Target::Main)?;
                         if app.as_ref().is_some_and(|v| !v.belongs_to(installation)) {
                             return Err(
-                                "客户端属于其他主题服务安装，请从本次配置的入口重新打开。".into()
+                                "客户端属于其他主题服务安装，请完全退出后从原版图标重新打开。"
+                                    .into(),
                             );
                         }
                         app
@@ -559,30 +540,33 @@ pub fn run(folder: &Path) -> Result<()> {
                     .map_err(|_| "无法写入验活记录。")?;
                 health = false;
             }
-            let mut message = status.map(str::to_owned).unwrap_or_else(|e| {
+            let message = status.map(str::to_owned).unwrap_or_else(|e| {
                 if e == windows::MAIN_BUSY {
                     "等待普通启动的 ChatGPT 完全退出后重开".into()
                 } else {
                     e
                 }
             });
-            if warning {
-                message.push_str(" · 请检查启动入口")
-            }
             if message != last {
                 let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
                 last = message;
             }
             next = Instant::now() + Duration::from_secs(delay);
         }
-        // 连接加速和启动检测互不阻塞，刚重开后再次退出也不会丢弃新进程。
-        if let Some(host) = &host
-            && fixture.is_none()
-            && !health
-            && dir.join("start-menu").is_file()
-        {
+        // 旧更新器在验活后才释放安装锁。新安装已有迁移标记，不访问任何快捷方式。
+        if upgrade && !health {
+            match registration::complete_upgrade(folder, installation) {
+                Ok(done) => upgrade = !done,
+                Err(reason) => {
+                    upgrade = false;
+                    let _ = storage::atomic_write(&dir.join("status"), reason.as_bytes());
+                }
+            }
+        }
+        // 连接加速和启动检测互不阻塞。监听线程断开后重新启动，不受客户端版本切换影响。
+        if fixture.is_none() && !health && dir.join("start-menu").is_file() {
             if watch.is_none() {
-                match LaunchWatch::start(&dir, installation, host) {
+                match LaunchWatch::start(&dir, installation) {
                     Ok(active) => watch = Some(active),
                     Err(e) => {
                         let _ = storage::atomic_write(&dir.join("status"), e.as_bytes());

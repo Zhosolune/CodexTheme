@@ -19,7 +19,8 @@ use windows_sys::Win32::{
 const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
 const ALIAS_ERROR: &str =
     "官方 chatgpt-desktop.exe 别名缺失或不匹配，请检查 Windows 应用执行别名并修复商店应用。";
-pub const IDENTITY_ERROR: &str = "ChatGPT 进程缺少正确的商店包身份或主应用标识，已暂停联动。请完全退出后从原版图标或修复后的入口启动。";
+pub const IDENTITY_ERROR: &str =
+    "ChatGPT 进程缺少正确的商店包身份或主应用标识，已暂停联动。请完全退出后从原版图标启动。";
 
 /// 只使用指定包族的用户级别名，不从 PATH 搜索同名文件。
 pub fn alias_path() -> Result<PathBuf> {

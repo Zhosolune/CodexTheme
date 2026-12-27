@@ -49,7 +49,7 @@ pub fn report(command: &str, result: Result<Value>, json: bool) -> i32 {
     code
 }
 
-/// 维护开关默认关闭，独立于个人主题选择。
+/// 维护开关独立于个人主题选择，原版联动在首次安装时开启。
 pub fn set(dir: &Path, key: &str, on: bool) -> Result<()> {
     if !matches!(key, "safe-mode" | "auto-check" | "start-menu") || !dir.join("enabled").is_file() {
         return Err("请先安装或修复常驻服务。".into());
@@ -69,12 +69,13 @@ pub fn set(dir: &Path, key: &str, on: bool) -> Result<()> {
     .map_err(|_| "维护设置保存失败。".into())
 }
 
-/// 返回本地维护状态，不触发网络、入口修复或窗口探测。
+/// 返回本地维护状态，不触发网络、旧版迁移或窗口探测。
 pub fn status(root: &Path) -> Value {
     let folder = root.join(".local");
     let dir = folder.join("resident");
     json!({"installedVersion":deployment::installed_version(root),"safeMode":dir.join("safe-mode").is_file(),
-        "startMenu":dir.join("start-menu").is_file(),
+        "startMenu":fs::read(dir.join("start-menu")).is_ok_and(|v|v == b"1"),
+        "legacyPending":crate::registration::pending(&dir),
         "lastLaunch":crate::windows::last_launch(&dir),
         "autoCheck":dir.join("auto-check").is_file(),"configured":!release::REPOSITORY.is_empty(),
         "backup":folder.join(deployment::BACKUP).is_file(),"lastUpdate":last(&dir)})

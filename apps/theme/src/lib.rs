@@ -3,6 +3,7 @@ pub mod changes;
 pub mod deployment;
 mod https;
 pub mod links;
+mod login;
 pub mod maintenance;
 pub mod registration;
 pub mod release;
