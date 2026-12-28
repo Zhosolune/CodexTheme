@@ -172,9 +172,13 @@ pub(crate) mod sample {
     pub static HUB: AtomicU64 = AtomicU64::new(0);
     pub static SENT: AtomicU64 = AtomicU64::new(0);
     pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+    // 仅用于隔离服务采样，统计 API 的返回原因，与 ETW 线程就绪分别报告。
+    pub static LOCAL_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    pub static LOCAL_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
     pub fn snapshot() -> serde_json::Value {
         serde_json::json!({"lists": LISTS.load(Relaxed), "handshakes": HANDSHAKES.load(Relaxed),
-            "hub": HUB.load(Relaxed),"sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed)})
+            "hub": HUB.load(Relaxed),"sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed),
+            "localTimeouts":LOCAL_TIMEOUTS.load(Relaxed),"localSignals":LOCAL_SIGNALS.load(Relaxed)})
     }
 }

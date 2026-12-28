@@ -170,6 +170,41 @@ fn attached(hub: &mut Hub) -> Page {
 }
 
 #[test]
+fn service_wait_drains_coalesced_input_and_detects_disconnect() {
+    let (tx, rx) = mpsc::channel();
+    let (mut hub, worker) = connect(move |peer| {
+        peer.created("ok", "page", FIXTURE);
+        peer.attach("ok", "session");
+        rx.recv_timeout(WAIT).unwrap();
+    });
+    let end = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < end);
+        if let Some(Event::Attached(_)) = hub
+            .poll(
+                end.saturating_duration_since(Instant::now()),
+                |handles, timeout| crate::wake::wait(&handles, timeout),
+            )
+            .unwrap()
+        {
+            break;
+        }
+    }
+    tx.send(()).unwrap();
+    let start = Instant::now();
+    while hub
+        .poll(WAIT, |handles, timeout| {
+            crate::wake::wait(&handles, timeout)
+        })
+        .is_ok()
+    {
+        assert!(start.elapsed() < WAIT);
+    }
+    assert!(start.elapsed() < WAIT);
+    worker.join().unwrap();
+}
+
+#[test]
 fn discovery_filters_targets_and_matches_responses() {
     let (mut hub, server) = connect(|peer| {
         peer.created("0", "page", "about:blank");

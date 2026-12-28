@@ -2,8 +2,10 @@
 use super::bridge::{Operation, Packet, State};
 use super::*;
 use crate::cdp::hub::{Event, Hub, Page};
+use crate::wake::{self, Directory};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{HashMap, VecDeque};
+use std::os::windows::io::{AsHandle, BorrowedHandle};
 
 const WORLD: &str = "CodexTheme";
 const BLOCK: usize = 256 * 1024;
@@ -451,7 +453,8 @@ struct Driver<'a> {
     catalog: Catalog,
     state: State,
     view: Value,
-    next_check: Instant,
+    directory: Option<Directory>,
+    refresh_controls: bool,
     renew: Instant,
     healthy: bool,
 }
@@ -559,6 +562,7 @@ impl Session {
 
 impl<'a> Driver<'a> {
     fn new(dir: &'a Path, installation: u16) -> Result<Self> {
+        let directory = Directory::open(dir);
         let owners = handoff::Owners::begin(dir, installation)?;
         let controls = Controls::new(dir);
         let catalog = if controls.safe {
@@ -574,7 +578,8 @@ impl<'a> Driver<'a> {
             catalog,
             state,
             view: Value::Null,
-            next_check: Instant::now(),
+            directory,
+            refresh_controls: true,
             renew: Instant::now() + Duration::from_secs(6),
             healthy: false,
         })
@@ -799,9 +804,10 @@ impl<'a> Driver<'a> {
         if session.overflow {
             return Err("页面消息拥塞，重新同步。".into());
         }
-        if self.next_check <= Instant::now() {
+        // 到期续期顺带复核开关和每日检查，静默时不单独安排秒级维护任务。
+        if self.refresh_controls || self.renew <= Instant::now() {
+            self.refresh_controls = false;
             self.controls(session);
-            self.next_check = Instant::now() + Duration::from_secs(1);
         }
         if let Some(scope) = self.catalog.reap(|scope| {
             session
@@ -862,21 +868,81 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    fn cycle(&mut self, session: &mut Session, installation: u16) -> Result<()> {
-        let wait = if session.changed || !session.queue.is_empty() {
-            Duration::ZERO
-        } else if session.loading.is_some() {
-            Duration::from_millis(12)
-        } else if !session.fonts.is_empty() {
+    // 本机状态变化与 CDP 入站共用一次等待，线程退出由已有句柄通知，无需额外常驻线程。
+    fn wait(
+        &self,
+        watch: Option<&LaunchWatch>,
+        font: Option<&Loading>,
+        cdp: &[BorrowedHandle<'_>],
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut handles = Vec::with_capacity(7);
+        handles.extend(self.directory.as_ref().map(AsHandle::as_handle));
+        handles.extend(self.controls.task());
+        handles.extend(font.map(|task| task.worker.as_handle()));
+        if let Some(watch) = watch {
+            handles.push(watch.notice.as_handle());
+            handles.extend(watch.worker.as_ref().map(AsHandle::as_handle));
+        }
+        handles.extend_from_slice(cdp);
+        let timeout = if self.directory.is_some() {
+            timeout
+        } else {
+            // 目录不支持通知或重新布防失败时仍需及时停服。
+            timeout.min(Duration::from_millis(250))
+        };
+        wake::wait(&handles, timeout)
+    }
+
+    // 先重新布防，再按当前文件状态收敛。队列持续有数据时也不会饿死本机通知。
+    fn local_changes(&mut self) -> bool {
+        if let Some(dir) = &self.directory {
+            if !wake::signaled(dir.as_handle()) {
+                return self.controls.task().is_some_and(wake::signaled);
+            }
+            if !dir.rearm() {
+                self.directory = None;
+            }
+        } else {
+            self.directory = Directory::open(self.dir);
+        }
+        true
+    }
+
+    fn cycle(
+        &mut self,
+        session: &mut Session,
+        installation: u16,
+        watch: Option<&LaunchWatch>,
+        enabled: Option<&Path>,
+    ) -> Result<()> {
+        let wait = if self.refresh_controls
+            || session.changed
+            || !session.queue.is_empty()
+            || (session.loading.is_none() && !session.fonts.is_empty())
+        {
             Duration::ZERO
         } else {
-            self.next_check
-                .min(self.renew)
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(350))
+            let mut deadline = self.renew;
+            for earlier in [session.retry, self.catalog.expires()]
+                .into_iter()
+                .flatten()
+            {
+                deadline = deadline.min(earlier);
+            }
+            deadline.saturating_duration_since(Instant::now())
         };
-        if let Some(event) = session.hub.next(wait)? {
+        if let Some(event) = session.hub.poll(wait, |cdp, timeout| {
+            self.wait(watch, session.loading.as_ref(), &cdp, timeout)
+        })? {
             session.process(event)
+        }
+        if self.local_changes() {
+            // 停服优先于下一次挂载、自动检查和续期。独立挂载夹具不使用安装开关。
+            if enabled.is_some_and(|path| !path.is_file()) {
+                return Ok(());
+            }
+            self.refresh_controls = true;
         }
         if session.retry.is_some_and(|at| at <= Instant::now()) {
             session.retry = None;
@@ -966,6 +1032,7 @@ pub(super) fn run(
     let mut session = None::<Session>;
     let mut next = Instant::now();
     let mut fast_until = next;
+    let mut watch_retry = next;
     let mut failures = 0u32;
     let mut last = String::new();
     let mut uncertain = false;
@@ -973,7 +1040,8 @@ pub(super) fn run(
     while enabled.is_file() {
         let mut status = None;
         if let Some(current) = session.as_mut() {
-            if let Err(reason) = driver.cycle(current, installation) {
+            if let Err(reason) = driver.cycle(current, installation, watch.as_ref(), Some(&enabled))
+            {
                 uncertain = current.hub.host.running();
                 session = None;
                 driver.healthy = false;
@@ -1021,7 +1089,7 @@ pub(super) fn run(
                     Ok(s) => {
                         session = Some(s);
                         driver.healthy = false;
-                        driver.next_check = Instant::now();
+                        driver.refresh_controls = true;
                         continue;
                     }
                     Err(e) => {
@@ -1053,10 +1121,12 @@ pub(super) fn run(
             }
         }
         if edge.is_none() && !health && dir.join("start-menu").is_file() {
-            if watch.is_none() {
+            if watch.is_none() && Instant::now() >= watch_retry {
                 match LaunchWatch::start(dir, installation) {
                     Ok(active) => watch = Some(active),
                     Err(reason) => {
+                        // status 写入也会触发目录通知，限制失败重试以免自激。
+                        watch_retry = Instant::now() + Duration::from_secs(1);
                         let _ = storage::atomic_write(&dir.join("status"), reason.as_bytes());
                     }
                 }
@@ -1064,28 +1134,37 @@ pub(super) fn run(
         } else {
             watch = None
         }
-        let wait = if session.is_some() {
-            Duration::ZERO
-        } else {
-            next.saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(350))
-        };
-        if let Some(active) = watch.as_ref() {
-            match active.events.recv_timeout(wait) {
-                Ok(Ok(())) => {
-                    fast_until = Instant::now() + Duration::from_secs(10);
-                    next = Instant::now();
-                }
-                Ok(Err(message)) => {
-                    let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
-                    last = message;
-                    next = Instant::now() + Duration::from_secs(10);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => watch = None,
+        if session.is_none() {
+            driver.wait(
+                watch.as_ref(),
+                None,
+                &[],
+                next.saturating_duration_since(Instant::now()),
+            )?;
+            if driver.local_changes() && enabled.is_file() {
+                driver.controls.tick(dir);
             }
-        } else if !wait.is_zero() {
-            thread::sleep(wait)
+        }
+        if let Some(active) = watch.as_ref() {
+            // 通知可合并，按顺序处理已到达的全部启动结果。
+            loop {
+                match active.events.try_recv() {
+                    Ok(Ok(())) => {
+                        fast_until = Instant::now() + Duration::from_secs(10);
+                        next = Instant::now();
+                    }
+                    Ok(Err(message)) => {
+                        let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
+                        last = message;
+                        next = Instant::now() + Duration::from_secs(10);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        watch = None;
+                        break;
+                    }
+                }
+            }
         }
     }
     drop(watch);
@@ -1229,7 +1308,8 @@ impl<'a> Harness<'a> {
             catalog,
             state,
             view: Value::Null,
-            next_check: Instant::now(),
+            directory: Directory::open(dir),
+            refresh_controls: true,
             renew: Instant::now(),
             healthy: false,
         };
@@ -1251,7 +1331,8 @@ impl<'a> Harness<'a> {
         let limit = Instant::now() + Duration::from_secs(12);
         self.driver.renew = Instant::now();
         while Instant::now() < limit {
-            self.driver.cycle(&mut self.session, self.installation)?;
+            self.driver
+                .cycle(&mut self.session, self.installation, None, None)?;
             let pages = self.session.mounted();
             if pages.is_empty() {
                 continue;

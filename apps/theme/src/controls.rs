@@ -1,4 +1,4 @@
-//! 网络请求在独立线程执行，避免阻塞面板轮询和样式保活。
+//! 网络请求在独立线程执行，避免阻塞面板操作和样式保活。
 use crate::Result;
 use codex_theme::{
     maintenance,
@@ -6,6 +6,7 @@ use codex_theme::{
 };
 use serde_json::{Value, json};
 use std::{
+    os::windows::io::{AsHandle, BorrowedHandle},
     path::Path,
     process::Child,
     thread::{self, JoinHandle},
@@ -26,6 +27,14 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
+    /// 版本检查和更新互斥，直接等待当前工作线程或子进程结束。
+    pub(crate) fn task(&self) -> Option<BorrowedHandle<'_>> {
+        self.pending
+            .as_ref()
+            .map(AsHandle::as_handle)
+            .or_else(|| self.worker.as_ref().map(AsHandle::as_handle))
+    }
+
     pub(crate) fn report(&mut self, message: String) {
         self.message = message;
     }
@@ -141,11 +150,11 @@ fn manual_and_periodic_checks_respect_opt_out() {
     std::fs::write(dir.join("auto-check"), "1").unwrap();
     controls.tick(dir);
     assert!(controls.pending.is_some());
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while controls.pending.is_some() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-        controls.tick(dir)
-    }
+    let start = Instant::now();
+    crate::wake::wait(&[controls.task().unwrap()], Duration::from_secs(3)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    controls.tick(dir);
+    assert!(controls.task().is_none());
     assert_eq!(controls.message, "模拟离线");
     assert!(controls.next.unwrap() > Instant::now() + Duration::from_secs(86000));
     controls.request(dir, &json!({"maintenance":"auto-check","on":false}));
@@ -156,4 +165,26 @@ fn manual_and_periodic_checks_respect_opt_out() {
     assert!(controls.pending.take().unwrap().join().unwrap().is_err());
     controls.request(dir, &json!({"maintenance":"update","version":"9.9.9"}));
     assert!(controls.worker.is_none());
+}
+
+#[test]
+fn child_exit_notifies_without_update_or_network() {
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut controls = Controls {
+        worker: Some(child),
+        ..Controls::default()
+    };
+    let start = Instant::now();
+    crate::wake::wait(&[controls.task().unwrap()], Duration::from_secs(4)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    controls.tick(dir.path());
+    assert!(controls.task().is_none());
+    assert!(controls.message.contains("已退出"));
 }

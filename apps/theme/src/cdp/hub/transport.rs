@@ -1,7 +1,9 @@
 //! 独占浏览器连接的 I/O 线程。队列满时要求重同步，不静默丢失应答或生命周期事件。
 use super::*;
+use crate::wake::Notice;
 use std::{
     io::ErrorKind,
+    os::windows::io::{AsHandle, BorrowedHandle},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -146,6 +148,7 @@ pub(super) struct Transport {
     normal: SyncSender<Outgoing>,
     bytes: Arc<AtomicUsize>,
     replies: Receiver<Incoming>,
+    ready: Notice,
     signal: Arc<Signal>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -162,15 +165,18 @@ impl Transport {
         let (urgent, high) = mpsc::sync_channel(16);
         let (normal, low) = mpsc::sync_channel(CAPACITY);
         let (tx, replies) = mpsc::sync_channel(CAPACITY);
+        let ready = Notice::new()?;
+        let incoming = ready.clone();
         let worker = thread::Builder::new()
             .name("theme-cdp".into())
-            .spawn(move || pump(connection, high, low, tx))
+            .spawn(move || pump(connection, high, low, tx, incoming))
             .map_err(|_| CONNECT)?;
         Ok(Self {
             urgent,
             normal,
             bytes: Arc::default(),
             replies,
+            ready,
             signal,
             worker: Some(worker),
         })
@@ -205,6 +211,14 @@ impl Transport {
             Err(RecvTimeoutError::Disconnected) => Err(CONNECT.into()),
         }
     }
+
+    /// 主循环同时等待收件和线程退出，断连时无需用伪消息占用队列。
+    pub(super) fn handles(&self) -> [BorrowedHandle<'_>; 2] {
+        [
+            self.ready.as_handle(),
+            self.worker.as_ref().unwrap().as_handle(),
+        ]
+    }
 }
 
 impl Drop for Transport {
@@ -222,6 +236,7 @@ fn pump(
     high: Receiver<Outgoing>,
     low: Receiver<Outgoing>,
     tx: SyncSender<Incoming>,
+    ready: Notice,
 ) {
     let bytes = Arc::default();
     let mut idle = Instant::now();
@@ -286,7 +301,7 @@ fn pump(
                 let Ok(_quota) = Quota::reserve(&bytes, text.len()) else {
                     return;
                 };
-                if tx.try_send(Incoming { message, _quota }).is_err() {
+                if tx.try_send(Incoming { message, _quota }).is_err() || !ready.notify() {
                     return;
                 }
             }
@@ -369,7 +384,7 @@ mod tests {
                 .unwrap();
         }
         signal.notify().unwrap();
-        let worker = thread::spawn(move || pump(io, high, low, tx));
+        let worker = thread::spawn(move || pump(io, high, low, tx, Notice::new().unwrap()));
         for n in 2..35 {
             assert_eq!(peer.read().unwrap(), Message::text(n.to_string()));
         }

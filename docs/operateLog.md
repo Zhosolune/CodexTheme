@@ -1,5 +1,12 @@
 # 操作记录
 
+## 2026-12-29 04:54 · 重构 · 服务主循环事件化
+
+- `apps/theme/src/{wake,service,service_main,service/managed,controls,catalog}.rs` 增加目录、线程、进程和启动结果通知，按最近业务期限等待，消除固定 350 ms 上限及字体短轮询。目录通知不可用时以 250 ms 复核。
+- `apps/theme/src/{cdp,cdp/hub,cdp/hub/transport,cdp/hub/tests}.rs` 增加入站与退出提示，覆盖合并通知和断连。不改变传输读写、心跳及续期策略。
+- `tests/{service-wake,connection-baseline}.mjs`、`docs/testing.md`、`docs/plans/v0.8.0-服务主循环事件化验证.md` 增加外部控制测试、超时计数回归和三版对照。`Cargo.toml`、`Cargo.lock`、`docs/版本更新记录.md` 同步 v0.8.0。
+- 已测试。格式、Clippy、Rust 工作区、核心、全量 UI 和桌面检查通过。隔离服务空闲 120 秒 ETW 切入由 943 降至 113，就绪由 437 降至 82。跨窗 300 次无失败，外部控制、后台任务、失联重建、冻结恢复、导入过期及字体压力通过。未部署至日常客户端。
+
 ## 2026-12-29 04:17 · 重构 · v0.7.0 常驻传输调度
 
 - `apps/theme/src/cdp/hub/transport.rs`、`apps/theme/src/cdp/hub/transport/events.rs` 将发送通知、停止和网络事件纳入同一等待，消除静默读超时与活跃短读。保留主循环、队列限额、写入期限和失联策略，补充通知合并、写入受阻及退出测试。

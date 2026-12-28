@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, TcpStream},
+    os::windows::io::BorrowedHandle,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -445,27 +446,49 @@ impl Hub {
     pub(crate) fn next(&mut self, timeout: Duration) -> Result<Option<Event>> {
         let end = Instant::now() + timeout;
         loop {
-            if !self.host.running() {
-                return Err(CONNECT.into());
+            let event = self.step(end, transport::Transport::receive)?;
+            if event.is_some() || Instant::now() >= end {
+                return Ok(event);
             }
-            let mut until = end;
-            if let Some((&id, first)) = self.pending.iter().min_by_key(|(_, p)| p.deadline) {
-                if first.deadline <= Instant::now() {
-                    let p = self.pending.remove(&id).unwrap();
-                    return self.expired(p, id);
-                }
-                until = until.min(first.deadline);
+        }
+    }
+
+    /// 主循环一次最多路由一条消息。已入队的消息不依赖通知次数，本机事件也可提前返回。
+    pub(crate) fn poll(
+        &mut self,
+        timeout: Duration,
+        wait: impl FnOnce([BorrowedHandle<'_>; 2], Duration) -> Result<()>,
+    ) -> Result<Option<Event>> {
+        self.step(Instant::now() + timeout, |wire, remaining| {
+            let queued = wire.receive(Duration::ZERO)?;
+            if queued.is_some() || remaining.is_zero() {
+                return Ok(queued);
             }
-            if let Some(msg) = self
-                .wire
-                .receive(until.saturating_duration_since(Instant::now()))?
-                && let Some(event) = self.route(msg)?
-            {
-                return Ok(Some(event));
+            wait(wire.handles(), remaining)?;
+            wire.receive(Duration::ZERO)
+        })
+    }
+
+    // 同步命令与常驻调度复用同一套宿主、请求期限及路由检查。
+    fn step(
+        &mut self,
+        end: Instant,
+        receive: impl FnOnce(&transport::Transport, Duration) -> Result<Option<Value>>,
+    ) -> Result<Option<Event>> {
+        if !self.host.running() {
+            return Err(CONNECT.into());
+        }
+        let mut until = end;
+        if let Some((&id, first)) = self.pending.iter().min_by_key(|(_, p)| p.deadline) {
+            if first.deadline <= Instant::now() {
+                let p = self.pending.remove(&id).unwrap();
+                return self.expired(p, id);
             }
-            if Instant::now() >= end {
-                return Ok(None);
-            }
+            until = until.min(first.deadline);
+        }
+        match receive(&self.wire, until.saturating_duration_since(Instant::now()))? {
+            Some(msg) => self.route(msg),
+            None => Ok(None),
         }
     }
 }

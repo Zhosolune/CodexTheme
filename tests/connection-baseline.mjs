@@ -55,6 +55,9 @@ await withHost({edge:true,service:true,sampling:true},async host=>{
     const delta=Object.fromEntries(Object.keys(first).map(k=>[k,Math.round((last[k]-first[k])*100)/100]));
     assert.equal(first.hub,1,'未使用唯一持久连接');
     assert.deepEqual([delta.hub,delta.handshakes,delta.lists],[0,0,0]);
+    // 稳定单窗只有续期需要定时唤醒，留一次采样边界余量。信号返回单独记录。
+    assert.ok(delta.localTimeouts<=Math.ceil(delta.time/6000)+1,
+      mode+' 主循环出现额外定时等待 '+JSON.stringify(delta));
     assert.equal(await page.evaluate(()=>typeof window[Symbol.for('local.codex.theme.studio.sheet')]),'undefined');
     await client.verify('theme');
     console.log(JSON.stringify({mode,seconds,delta,workingSet:last.workingSet,privateBytes:last.privateBytes,memory}));

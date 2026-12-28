@@ -5,6 +5,7 @@ pub mod cdp;
 mod controls;
 mod diagnostics;
 mod tray;
+mod wake;
 use codex_theme::{links, target, windows};
 pub mod service;
 use theme_core::storage;

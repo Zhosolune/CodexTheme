@@ -92,6 +92,11 @@ impl Catalog {
         self.pending.as_ref().map(|p| p.page.as_str())
     }
 
+    /// 将确认期限纳入主循环等待，即使窗口静默也能按时解除占用。
+    pub(crate) fn expires(&self) -> Option<std::time::Instant> {
+        self.pending.as_ref().map(|p| p.expires)
+    }
+
     /// 主动回收超时或已离开文档的包，旧确认不得解锁下一轮导入。
     pub fn reap(&mut self, mounted: impl FnOnce(&str) -> bool) -> Option<String> {
         self.pending

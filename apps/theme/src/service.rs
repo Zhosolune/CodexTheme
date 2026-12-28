@@ -233,6 +233,7 @@ fn lock(dir: &Path, name: &str) -> Result<fs::File> {
 
 // 服务主循环会等待 CDP、面板和主题库。检测独立运行，退出前必须先停止并回收线程。
 struct LaunchWatch {
+    notice: crate::wake::Notice,
     stop: mpsc::Sender<()>,
     events: mpsc::Receiver<Result<()>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -250,6 +251,8 @@ impl LaunchWatch {
     fn spawn(mut poll: impl FnMut() -> Result<bool> + Send + 'static) -> Result<Self> {
         let (stop, shutdown) = mpsc::channel();
         let (tx, events) = mpsc::channel();
+        let notice = crate::wake::Notice::new()?;
+        let wake = notice.clone();
         let worker = thread::Builder::new()
             .name("start-menu".into())
             .spawn(move || {
@@ -257,7 +260,9 @@ impl LaunchWatch {
                 loop {
                     let now = Instant::now();
                     let result = poll();
-                    if !matches!(result, Ok(false)) && tx.send(result.map(|_| ())).is_err() {
+                    if !matches!(result, Ok(false))
+                        && (tx.send(result.map(|_| ())).is_err() || !wake.notify())
+                    {
                         break;
                     }
                     // 登录初期缩短采样间隔，稳定后降低开销。扣除枚举耗时，慢轮次仍给停机信号留机会。
@@ -275,6 +280,7 @@ impl LaunchWatch {
             })
             .map_err(|_| "无法启动原版图标检测线程。")?;
         Ok(Self {
+            notice,
             stop,
             events,
             worker: Some(worker),

@@ -73,6 +73,10 @@
 
 ## 持久 CDP 正式路径
 
+- `node tests/service-wake.mjs` 用单个隔离 Edge 顺序启动 5 次临时服务，各测 4 次外部自动检查标记、4 次安全模式变化和一次正常退出。开关从文件操作开始计时，以 5 ms 间隔读取面板状态或正式样式，停服计到进程退出，并验证样式撤销。测试服务不联网。对照旧版时将同一脚本复制到独立导出的旧版测试目录。
+- `connection-baseline.mjs` 的 `localTimeouts` 与 `localSignals` 是测试服务主循环的多对象等待超时与信号返回次数。稳定单窗按 6 秒续期加一次边界余量检查超时次数。已置位的事件可以立即返回，两列均不能替代内核 ReadyThread 统计。
+- `cargo test --locked --offline -p codex-theme --bin CodexThemeService -- cdp::hub controls:: wake:: launch_watch` 检查目录重新布防、后台线程和子进程退出、连接断开、收件通知及启动事件。确认期限另跑下方 `--expiry` 用例。
+
 - `node tests/window-import.mjs` 在两窗和后来打开的第三窗检查导入占用、用户取消、离开设置、关闭窗口、依次导入、更新、移除及重启后的状态。加 `--expiry` 等待正式的 120 秒确认有效期结束。
 - `cargo test --locked -p codex-theme --bin CodexThemeService silent_peer_timeout -- --ignored --nocapture` 通过独立回环对端只读 Ping、保持连接但不回复，等待服务关闭后重新建连。
 - `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_recovery -- --ignored --nocapture` 在本轮独立 Store 窗口中断开测试连接，分别测量旧表仍在与已自清时的重新接管。
