@@ -1,5 +1,12 @@
 # 操作记录
 
+## 2026-12-29 00:35 · 修复、新增 · v0.6.0 实机补验与 v0.6.1 单窗口导入
+
+- 原因与结果　双窗同时确认导入时连续两次只有一份落盘。按用户决定，`apps/theme/src/catalog.rs`、`apps/theme/src/service/`、`apps/theme/src/panel.mjs` 只允许一个窗口保有待确认包，其他窗口提示占用并暂时停用导入和移除。支持取消、离开设置、关窗、超时释放和过期令牌拒绝。
+- 已测试　`tests/window-import.mjs`、`apps/theme/src/tests/`、`apps/theme/src/tests.rs`、`apps/theme/src/cdp/hub/tests.rs`、`apps/theme/src/deployment.rs`、`apps/theme/src/integration.rs` 增加多窗、半开、真实 Store 重建和发行进程跨版测试。首轮 S3 暴露单会话夹具未执行外层重连，接入完整常驻循环后第二轮通过。仅服务发行程序在临时目录实测升级、回退、再升级和卸载，注册表使用易失键。三轮资源对照已补齐，空闲上下文切换增加。
+- 交付　`Cargo.toml`、`Cargo.lock`、`README.md`、`docs/CodexTheme.txt`、`docs/testing.md`、`docs/plans/` 和 `docs/版本更新记录.md` 已同步。修复版 Rust 64 项、核心 25 项、全量 UI 和桌面各 8 组、双窗 300 次、Clippy、格式与发行文件校验通过。原包保留在 `dist/v0.6.0/`，修复版在 `dist/`。
+- 待测试　独立用户真实登录、原版图标冷启动与完整升级链路、精确线程唤醒。详见[实机补验记录](plans/v0.6.0-阶段验证记录.md#实机补验与-v061-单窗口导入)。
+
 ## 2026-12-28 23:12 · 重构、修改、新增 · v0.6.0 正式切换与本地交付
 
 - 目标与变更　`apps/theme/src/service.rs`、`apps/theme/src/service/`、`apps/theme/src/cdp/`、`apps/theme/src/panel.mjs`、`apps/theme/src/sheet.mjs` 移除旧常驻轮询和开发选择开关，统一使用持久连接。保留启动监听、独立诊断和受限的目录补全，改进续期、交互调度与大字体读取，避免高频控制阻塞分块。

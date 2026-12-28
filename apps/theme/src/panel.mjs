@@ -162,19 +162,46 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   add.prepend(icon('M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4'));
   const library=el('div','','library'),feedback=el('div','','feedback');
   feedback.setAttribute('role','status');
-  let request=null;
-  const cancel=()=>{feedback.replaceChildren();add.disabled=false};
+  const busyHint=el('span','其他窗口正在导入主题');
+  const removalButtons=[];
+  busyHint.setAttribute('role','status');
+  busyHint.hidden=true;
+  let request=null,importBusy=false,libraryPending=false,token=null;
+  function syncImport(){
+    busyHint.hidden=!importBusy;
+    upload.disabled=add.disabled=importBusy||libraryPending||!!token;
+    for(const button of removalButtons)button.disabled=add.disabled;
+  }
+  function clearPrompt(){
+    token=null;
+    feedback.replaceChildren();
+    syncImport();
+  }
+  function cancel(){
+    if(token)post({type:'Library',op:{action:'cancel',token}});
+    clearPrompt();
+  }
   function send(op){
-    if(disposed)return;
+    if(disposed||importBusy||libraryPending)return;
+    libraryPending=true;
     post({type:'Library',op});
-    add.disabled=true;
+    syncImport();
     feedback.textContent='正在处理主题包…';
   }
   function confirmChange(label,text,op){
     feedback.replaceChildren(el('span',text),action(label,()=>send(op)),action('取消',cancel));
   }
   function respond(result){
-    if(result.error){cancel();feedback.textContent=result.error;return}
+    libraryPending=false;
+    if(result.cancelled){syncImport();return}
+    if(result.error){clearPrompt();feedback.textContent=result.error;return}
+    if(!host.isConnected){
+      post({type:'Library',op:{action:'cancel',token:result.token}});
+      clearPrompt();
+      return;
+    }
+    token=result.token;
+    syncImport();
     const {author,version,description,license}=result.meta;
     const msg=[result.name,author,'v'+version,description,license,
       result.previous?'更新「'+result.previous+'」并应用？':'导入并应用？','请只安装可信来源的主题。'].filter(Boolean).join(' · ');
@@ -183,14 +210,14 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   upload.onchange=()=>{
     const file=upload.files[0];
     upload.value='';
-    if(!file)return;
+    if(!file||add.disabled)return;
     if(!/\.cdtheme$/i.test(file.name)||file.size>512*1024){respond({error:'请选择不超过 512 KB 的 .cdtheme 文件。'});return}
     const reader=new FileReader();
     reader.onload=()=>send({action:'inspect',data:reader.result.split(',')[1]});
     reader.onerror=()=>respond({error:'主题包读取失败。'});
     reader.readAsDataURL(file);
   };
-  commands.append(gallery.trigger,add);
+  commands.append(gallery.trigger,add,busyHint);
   actions.append(list,commands);
   const imported=items.filter(v=>v.id.startsWith('user-'));
   const personal=[];
@@ -202,6 +229,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       const select=action(item.name,()=>choose(item.id));
       const remove=action('移除',()=>confirmChange('确认移除','移除「'+item.name+'」？原始主题包会保留。',{action:'remove',id:item.id}));
       remove.setAttribute('aria-label','移除 '+item.name);
+      removalButtons.push(remove);
       const meta=el('span',[item.meta.author,'v'+item.meta.version].filter(Boolean).join(' · '));
       meta.title=item.meta.description;
       row.append(select,meta,remove);
@@ -461,8 +489,21 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     if(kind)outstanding.delete(message.ack);
     if(kind==='Maintenance'){request=null;state=null}
     if(message.controls)showMaintenance(message.controls);
-    if(message.library)respond(message.library);
-    if(message.error)respond({error:message.error});
+    if(typeof message.importBusy==='boolean'){
+      importBusy=message.importBusy;
+      if(importBusy&&!libraryPending)clearPrompt();
+      else syncImport();
+    }
+    if(message.importExpired)respond({error:'导入确认已过期，请重新选择文件。'});
+    // 双窗同一时刻送达时，失败方已有实时占用提示，释放后不留下过期的错误文本。
+    if(message.library){
+      if(importBusy&&message.library.error){libraryPending=false;clearPrompt()}
+      else respond(message.library);
+    }
+    if(message.error){
+      if(token)cancel();
+      respond({error:message.error});
+    }
     if(message.selection&&/^\d{1,20}$/.test(message.version)&&BigInt(message.version)>=version){
       version=BigInt(message.version);
       confirmed=message.selection;
@@ -549,7 +590,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     if(group?.contains(anchor)&&group.contains(row)&&!title.matches('[data-settings-search-entry]')&&
        !title.querySelector('[data-settings-search-entry]'))anchor=group;
     const parent=anchor?.parentElement??document.querySelector('[data-settings-page="appearance"],[data-testid="appearance-settings"]');
-    if(!parent){host.remove();syncOfficial();return}
+    if(!parent){
+      if(token&&!libraryPending)cancel();
+      host.remove();syncOfficial();return;
+    }
     // 不移动 React 管理的原生节点，避免重渲染时丢失官方控件的状态。
     if(host.parentElement!==parent||anchor&&host.nextElementSibling!==anchor)parent.insertBefore(host,anchor??parent.firstChild);
     syncOfficial();

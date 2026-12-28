@@ -128,7 +128,7 @@ fn service_host() {
     if env::var("STUDIO_TEST_PACKAGE").as_deref() == Ok("1") {
         let file = root.join("Codex - 星夜.cdtheme");
         assert!(!file.exists());
-        let input = json!({
+        let mut input = json!({
             "name":"星夜", "partial":true, "colors":{"accent":"#ab3366"}, "css":"",
             "meta":{"id":"starry-night","version":"1.0.0","description":"隔离导入测试","author":"测试","license":"MIT"},
             "typography":{"ui":"google","body":"inter","code":"slab"},
@@ -137,6 +137,17 @@ fn service_host() {
         let rules = theme_core::theme::Rules::new().unwrap();
         fs::write(
             file,
+            theme_core::package::pack(&rules, &input, false).unwrap(),
+        )
+        .unwrap();
+        // 同时确认两份不同标识的主题，防止同名更新掩盖另一个窗口的丢单。
+        let other = root.join("Codex - 晨雾.cdtheme");
+        assert!(!other.exists());
+        input["name"] = json!("晨雾");
+        input["meta"]["id"] = json!("morning-mist");
+        input["colors"]["accent"] = json!("#398899");
+        fs::write(
+            other,
             theme_core::package::pack(&rules, &input, false).unwrap(),
         )
         .unwrap();

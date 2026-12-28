@@ -24,7 +24,7 @@ struct Pending {
 pub struct Catalog {
     dir: PathBuf,
     items: BTreeMap<String, Value>,
-    pending: BTreeMap<String, Pending>,
+    pending: Option<Pending>,
     pub revision: u64,
 }
 
@@ -87,10 +87,32 @@ impl Catalog {
         self.items.values().collect()
     }
 
+    /// 返回唯一待确认导入的挂载编号，只供服务计算每个面板的占用提示。
+    pub fn importing(&self) -> Option<&str> {
+        self.pending.as_ref().map(|p| p.page.as_str())
+    }
+
+    /// 主动回收超时或已离开文档的包，旧确认不得解锁下一轮导入。
+    pub fn reap(&mut self, mounted: impl FnOnce(&str) -> bool) -> Option<String> {
+        self.pending
+            .take_if(|p| p.expires <= std::time::Instant::now() || !mounted(&p.page))
+            .map(|p| p.page)
+    }
+
     /// 先校验并回显元数据，再由原页面确认写入。更新以清单标识为准，不根据显示名覆盖。
     pub fn request(&mut self, page: &str, op: &Value) -> Result<Value> {
-        let now = std::time::Instant::now();
-        self.pending.retain(|_, p| p.expires > now);
+        self.reap(|_| true);
+        // 先检查占用再解码。移除也会重挂所有面板，不能让它覆盖尚待确认的导入。
+        if let Some(p) = &self.pending
+            && matches!(op["action"].as_str(), Some("inspect" | "remove"))
+        {
+            return Err(if p.page == page {
+                "请先确认或取消当前导入。"
+            } else {
+                "其他窗口正在导入主题，请稍后再试。"
+            }
+            .into());
+        }
         match op["action"].as_str() {
             Some("inspect") => {
                 let encoded = op["data"]
@@ -106,31 +128,23 @@ impl Catalog {
                 }
                 let token = Uuid::new_v4().to_string();
                 let response = json!({"token":token,"name":item["name"],"meta":item["meta"],"previous":old.map(|v|&v["name"])});
-                self.pending.remove(page);
-                if self.pending.len() >= 8
-                    || self.pending.values().map(|p| p.data.len()).sum::<usize>() + data.len()
-                        > 2 * 1024 * 1024
-                {
-                    return Err("待确认主题包过多，请稍后重试。".into());
-                }
-                self.pending.insert(
-                    page.into(),
-                    Pending {
-                        token,
-                        page: page.into(),
-                        data,
-                        item,
-                        expires: now + std::time::Duration::from_secs(120),
-                    },
-                );
+                self.pending = Some(Pending {
+                    token,
+                    page: page.into(),
+                    data,
+                    item,
+                    expires: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                });
                 Ok(response)
             }
-            Some("install") => {
+            Some("install" | "cancel") => {
                 let pending = self
                     .pending
-                    .get(page)
-                    .filter(|p| p.page == page && op["token"] == p.token)
+                    .take_if(|p| p.page == page && op["token"] == p.token)
                     .ok_or("导入确认已过期，请重新选择文件。")?;
+                if op["action"] == "cancel" {
+                    return Ok(json!({"cancelled":true}));
+                }
                 let id = pending.item["id"].as_str().unwrap().to_owned();
                 if !self.contains(&id) && self.items.len() >= LIMIT {
                     return Err("已达到 64 套个人主题上限。".into());
@@ -143,9 +157,7 @@ impl Catalog {
                         )
                     })
                     .map_err(|_| "主题包写入失败，请检查目录权限。")?;
-                let item = self.pending.remove(page).unwrap().item;
-                self.items.insert(id.clone(), item);
-                self.pending.retain(|_, p| p.item["id"] != id);
+                self.items.insert(id.clone(), pending.item);
                 self.revision += 1;
                 Ok(json!({"installed":id}))
             }
@@ -157,7 +169,6 @@ impl Catalog {
                 let path = self.dir.join(format!("{id}.cdtheme"));
                 fs::remove_file(path).map_err(|_| "移除失败，请重试。")?;
                 self.items.remove(id);
-                self.pending.retain(|_, p| p.item["id"] != id);
                 self.revision += 1;
                 Ok(json!({"removed":id}))
             }
@@ -181,20 +192,29 @@ fn personal_library_survives_restart_and_cannot_remove_builtins() {
         )
         .unwrap();
     let install = json!({"action":"install","token":check["token"]});
-    let other = library
-        .request(
-            "B",
-            &json!({"action":"inspect","data":STANDARD.encode(&bytes)}),
-        )
-        .unwrap();
-    assert!(library.request("B", &install).is_err());
-    assert!(library.entries().is_empty());
-    library.request("A", &install).unwrap();
+    let inspect = json!({"action":"inspect","data":STANDARD.encode(&bytes)});
     assert!(
         library
-            .request("B", &json!({"action":"install","token":other["token"]}))
-            .is_err()
+            .request("B", &inspect)
+            .unwrap_err()
+            .contains("其他窗口")
     );
+    assert!(library.request("B", &install).is_err());
+    let cancel = json!({"action":"cancel","token":check["token"]});
+    assert!(library.request("B", &cancel).is_err());
+    assert!(library.entries().is_empty());
+    library.request("A", &cancel).unwrap();
+    library.request("B", &inspect).unwrap();
+    assert!(library.request("A", &cancel).is_err());
+    assert_eq!(library.importing(), Some("B"));
+    assert_eq!(library.reap(|_| false).as_deref(), Some("B"));
+    library.request("A", &inspect).unwrap();
+    library.pending.as_mut().unwrap().expires = std::time::Instant::now();
+    assert_eq!(library.reap(|_| true).as_deref(), Some("A"));
+    let other = library.request("A", &inspect).unwrap();
+    assert!(library.request("A", &install).is_err());
+    let install = json!({"action":"install","token":other["token"]});
+    library.request("A", &install).unwrap();
     assert!(library.request("A", &install).is_err());
     let mut loaded = Catalog::load(dir.path());
     assert!(loaded.contains("user-one"));

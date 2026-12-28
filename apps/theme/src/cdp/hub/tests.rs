@@ -12,6 +12,38 @@ const FIXTURE: &str = "file:///isolated/test.html?target=main";
 const WAIT: Duration = Duration::from_secs(3);
 
 #[test]
+#[ignore = "真实回环连接按正式心跳阈值等待，约 12 秒"]
+fn silent_peer_timeout() {
+    let (finish, stop) = mpsc::channel();
+    let (mut hub, worker) = connect(move |peer| {
+        // 保持 TCP 打开。直接读取客户端帧头，避免服务端 WebSocket 自动回复 Pong。
+        use std::io::Read;
+        let stream = peer.socket.get_mut();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(16)))
+            .unwrap();
+        let mut frame = [0; 6];
+        stream.read_exact(&mut frame).unwrap();
+        assert_eq!(frame[..2], [0x89, 0x80]);
+        stop.recv_timeout(Duration::from_secs(12)).unwrap();
+    });
+    let start = Instant::now();
+    assert!(hub.next(Duration::from_secs(18)).is_err());
+    let elapsed = start.elapsed();
+    finish.send(()).unwrap();
+    worker.join().unwrap();
+    assert!((Duration::from_secs(11)..Duration::from_secs(17)).contains(&elapsed));
+    eprintln!("对端保持连接且不回 Pong，失联检测耗时 {elapsed:?}");
+    drop(hub);
+    let (mut next, worker) = connect(|peer| {
+        peer.created("new", "page", FIXTURE);
+        peer.attach("new", "s");
+    });
+    assert_eq!(attached(&mut next).target, "new");
+    worker.join().unwrap();
+}
+
+#[test]
 fn reconnect_rediscovery_and_backoff() {
     let mut link = Link::default();
     let mut generation = None;

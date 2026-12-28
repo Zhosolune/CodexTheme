@@ -654,11 +654,11 @@ mod tests {
     }
 }
 #[cfg(test)]
-mod delivery {
+pub(crate) mod delivery {
     use super::*;
 
     // 只解析测试交付物的数据区，不执行旧安装器。
-    fn delivery(folder: &Path) -> Bundle {
+    pub(crate) fn delivery(folder: &Path) -> Bundle {
         let image =
             fs::read(folder.join(format!("CodexTheme-Setup-{}.exe", release::ARCH))).unwrap();
         let start = image

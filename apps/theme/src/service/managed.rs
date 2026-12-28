@@ -586,6 +586,25 @@ impl<'a> Driver<'a> {
         }
     }
 
+    // 只传播占用状态。确认凭据和主题包始终留在原窗口与服务之间。
+    fn import_state(&self, session: &mut Session, expired: Option<&str>) {
+        for page in session.mounted() {
+            let Some(doc) = session.docs.get(&page.target).filter(|d| d.page == page) else {
+                continue;
+            };
+            let busy = self
+                .catalog
+                .importing()
+                .is_some_and(|scope| scope != doc.scope);
+            let ended = expired == Some(doc.scope.as_str());
+            self.deliver(
+                session,
+                &page,
+                json!({"importBusy":busy,"importExpired":ended}),
+            );
+        }
+    }
+
     fn deliver(&self, session: &mut Session, page: &Page, message: Value) {
         if session.push(page, &self.owners.current, message).is_err() {
             session.reset(page)
@@ -651,6 +670,7 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 Operation::Library { op } => {
+                    let previous = self.catalog.importing().map(str::to_owned);
                     match self.catalog.request(&packet.scope, &json!(op)) {
                         Ok(response)
                             if response["installed"].is_string()
@@ -677,6 +697,11 @@ impl<'a> Driver<'a> {
                         Ok(response) => ack["library"] = response,
                         Err(e) => ack["library"] = json!({"error":e}),
                     }
+                    self.deliver(session, &page, ack);
+                    if previous.as_deref() != self.catalog.importing() {
+                        self.import_state(session, None);
+                    }
+                    return;
                 }
                 op => {
                     let saved = self.state.change(self.dir, &self.catalog, op);
@@ -763,7 +788,9 @@ impl<'a> Driver<'a> {
         if session.evaluate(page, &source, true)? != true {
             return Err(INVALID.into());
         }
-        session.push(page, owner, self.state.message())?;
+        let mut initial = self.state.message();
+        initial["importBusy"] = json!(self.catalog.importing().is_some());
+        session.push(page, owner, initial)?;
         session.docs.get_mut(&page.target).ok_or(INVALID)?.mounted = true;
         Ok(())
     }
@@ -775,6 +802,14 @@ impl<'a> Driver<'a> {
         if self.next_check <= Instant::now() {
             self.controls(session);
             self.next_check = Instant::now() + Duration::from_secs(1);
+        }
+        if let Some(scope) = self.catalog.reap(|scope| {
+            session
+                .docs
+                .values()
+                .any(|doc| doc.mounted && doc.scope == scope)
+        }) {
+            self.import_state(session, Some(&scope));
         }
         // 持续交互也必须给续期和分块传输让出执行机会。
         if let Some((page, packet)) = session.queue.pop_front() {
@@ -892,6 +927,12 @@ fn discover(
     if let Some(edge) = edge {
         if !edge.running() {
             return Err("测试窗口已退出。".into());
+        }
+        #[cfg(test)]
+        if edge.is_dynamic() {
+            // Store 恢复测试只重新发现启动器仍持有的那个进程。
+            let host = windows::locate()?;
+            return Instance::dynamic(edge.pid, installation, &host.exe).map(Some);
         }
         return Instance::attach(edge.pid, installation).map(Some);
     }
@@ -1060,6 +1101,109 @@ pub(super) fn run(
         }
     }
     Ok(())
+}
+
+/// 在本轮独立商店实例上驱动完整常驻循环，测试不执行任何电源操作。
+#[cfg(test)]
+pub(crate) fn observe_store(client: Instance, dir: &Path, installation: u16, seconds: u64) {
+    let enabled = dir.join("enabled");
+    fs::write(&enabled, installation.to_string()).unwrap();
+    let exe = windows::locate().unwrap().exe;
+    let monitor = Instance::dynamic(client.pid, installation, &exe).unwrap();
+    let count = || cdp::sample::HUB.load(std::sync::atomic::Ordering::Relaxed);
+    let initial = count();
+    thread::scope(|scope| {
+        let worker =
+            scope.spawn(move || run(Some(&client), dir.parent().unwrap(), dir, installation));
+        let result = std::panic::catch_unwind(|| {
+            let start = Instant::now();
+            let mut previous = std::time::SystemTime::now();
+            let mut last_check = Instant::now();
+            let mut gap_max = Duration::ZERO;
+            let mut success = 0;
+            let mut lost = None;
+            let mut post_resume = None;
+            let mut awaiting_probe = false;
+            let mut last_count = initial;
+            while start.elapsed() < Duration::from_secs(seconds)
+                || previous
+                    .elapsed()
+                    .is_ok_and(|d| d >= Duration::from_secs(2))
+                || lost.is_some()
+                || post_resume.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(14))
+            {
+                let now = std::time::SystemTime::now();
+                let gap = now.duration_since(previous).unwrap_or_default();
+                previous = now;
+                if gap > Duration::from_secs(2) {
+                    post_resume = Some(Instant::now());
+                    awaiting_probe = true;
+                    eprintln!("检测到调度间隔 {gap:?}");
+                    last_check = Instant::now();
+                }
+                gap_max = gap_max.max(gap);
+                let connections = count();
+                if connections != last_count {
+                    eprintln!(
+                        "持久连接序号 {}，观测已过 {:?}",
+                        connections - initial,
+                        start.elapsed()
+                    );
+                    last_count = connections;
+                    last_check = Instant::now();
+                }
+                if Instant::now() >= last_check {
+                    let ok = connections > initial
+                        && dir.join("ready").is_file()
+                        && crate::diagnostics::probe(&monitor, dir, installation)
+                            .is_ok_and(|(n, mode)| n == 1 && mode == "theme");
+                    if ok {
+                        if success == 0 {
+                            eprintln!("常驻循环及独立探针就绪，观测 {seconds} 秒")
+                        }
+                        success += 1;
+                        if awaiting_probe {
+                            eprintln!(
+                                "恢复调度后首次独立探针成功 {:?}",
+                                post_resume.unwrap().elapsed()
+                            );
+                            awaiting_probe = false;
+                        }
+                        if let Some(since) = lost.take() {
+                            eprintln!(
+                                "独立验活恢复耗时 {:?}",
+                                Instant::now().duration_since(since)
+                            );
+                        }
+                        last_check = Instant::now() + Duration::from_secs(2);
+                    } else {
+                        assert!(
+                            lost.get_or_insert_with(Instant::now).elapsed()
+                                < Duration::from_secs(15),
+                            "独立探针持续未就绪"
+                        );
+                        last_check = Instant::now() + Duration::from_millis(200);
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(success >= 3);
+            assert!(
+                crate::diagnostics::probe(&monitor, dir, installation)
+                    .is_ok_and(|(n, m)| n == 1 && m == "theme")
+            );
+            eprintln!(
+                "持续验活 {success} 次，最大调度间隔 {gap_max:?}，总握手 {}",
+                count() - initial
+            );
+        });
+        fs::remove_file(&enabled).unwrap();
+        worker.join().unwrap().unwrap();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        assert!(crate::diagnostics::probe(&monitor, dir, installation).is_err());
+    });
 }
 
 /// 独立宿主验证持有同一条 Hub 连接，只有验活读取使用短连接。

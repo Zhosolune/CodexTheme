@@ -43,6 +43,7 @@ pub(super) enum Operation {
 pub(super) enum Library {
     Inspect { data: String },
     Install { token: String },
+    Cancel { token: String },
     Remove { id: String },
 }
 

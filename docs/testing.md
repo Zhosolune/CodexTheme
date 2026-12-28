@@ -73,6 +73,11 @@
 
 ## 持久 CDP 正式路径
 
+- `node tests/window-import.mjs` 在两窗和后来打开的第三窗检查导入占用、用户取消、离开设置、关闭窗口、依次导入、更新、移除及重启后的状态。加 `--expiry` 等待正式的 120 秒确认有效期结束。
+- `cargo test --locked -p codex-theme --bin CodexThemeService silent_peer_timeout -- --ignored --nocapture` 通过独立回环对端只读 Ping、保持连接但不回复，等待服务关闭后重新建连。
+- `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_recovery -- --ignored --nocapture` 在本轮独立 Store 窗口中断开测试连接，分别测量旧表仍在与已自清时的重新接管。
+- `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_watch -- --ignored --nocapture` 驱动完整常驻循环，每两秒另用独立探针检查。仅连接本轮已核验动态端口的测试进程。环境变量 `THEME_STORE_OBSERVE_SECONDS` 接受 10～240，默认 15。用例自身不触发睡眠。实测整机睡眠前须取得授权并安排唤醒，确认探针就绪后再睡眠。结合 Windows 系统事件 42、107 和电源故障排除事件 1 核对电源状态与调度间隔。
+- `cargo test --locked -p codex-theme --lib volatile_delivery_services -- --ignored --nocapture` 需要 `dist/v0.6.0/` 和当前 `dist/` 的已核验 x64 发行文件。使用临时目录与易失用户键执行仅服务安装、真实进程启动、升级、回退、再升级与卸载。测试副本关闭原版联动，检查启动命令、持锁与状态，不执行注销登录。
 - `node tests/session-churn.mjs` 反复新建和关闭 20 个受管窗口，检查导航离开、返回与单页冻结后恢复。只冻结测试页，整机休眠另行验证。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService cdp::hub` 验证回环模拟服务器。测试需要查询本机监听表的权限。
 - Edge 和 Store 均走同一条持久连接。依次运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 和 `node tests/connection-baseline.mjs --quick`。采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。正式对照去掉 `--quick`。旧路径基线见提交 `4558db8`。

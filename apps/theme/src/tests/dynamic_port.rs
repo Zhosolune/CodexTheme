@@ -74,6 +74,8 @@ enum Scenario {
     Updater,
     StageZero,
     Hub,
+    Recovery,
+    Watch,
 }
 
 // 子进程加入独立作业前保持挂起，测试异常时关闭作业句柄也会回收本轮的进程树。
@@ -232,6 +234,43 @@ fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
         crate::service::managed::Harness::new(client, &dir, &owner, INSTALLATION).unwrap();
     harness.verify_theme().unwrap();
     eprintln!("正式样式验证通过 · {pages} 个应用窗口 · theme");
+    if scenario == Scenario::Recovery {
+        for expire in [false, true] {
+            let port = harness.host().port;
+            // 不发送撤销指令，制造控制连接丢失。仅重连本轮持有的作业主进程。
+            drop(harness);
+            let start = Instant::now();
+            let client =
+                windows::Instance::dynamic(info.dwProcessId, INSTALLATION, &host.exe).unwrap();
+            assert_eq!(port, client.port);
+            let ids = crate::service::pages(&client).unwrap();
+            assert_eq!(ids.len(), 1);
+            let state = || {
+                let script = "(()=>{const c=getComputedStyle(document.documentElement);return ['--codex-theme-ready','--codex-theme-mode','--codex-theme-owner'].map(k=>c.getPropertyValue(k).trim())})()";
+                cdp::send(&client, &ids, script.into(), true)
+                    .unwrap()
+                    .remove(0)
+                    .unwrap()
+            };
+            assert_eq!(state()[1], "theme");
+            if expire {
+                while state()[0] == "1" && start.elapsed() < Duration::from_secs(70) {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                assert_eq!(state(), serde_json::json!(["", "", ""]));
+                assert!(crate::diagnostics::probe(&client, &dir, INSTALLATION).is_err());
+                eprintln!("断连自清与独立拒绝验活通过，耗时 {:?}", start.elapsed());
+            }
+            let reconnect = Instant::now();
+            harness =
+                crate::service::managed::Harness::new(client, &dir, &owner, INSTALLATION).unwrap();
+            harness.verify_theme().unwrap();
+            eprintln!(
+                "重建持久连接通过，过期 {expire}，耗时 {:?}",
+                reconnect.elapsed()
+            );
+        }
+    }
     if scenario == Scenario::StageZero {
         test_worlds(&mut harness, &owner, &host.version);
     }
@@ -274,6 +313,15 @@ fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
     assert!(harness.host().packaged(&host.exe));
     harness.verify_theme().unwrap();
     harness.close().unwrap();
+    if scenario == Scenario::Watch {
+        let seconds = env::var("THEME_STORE_OBSERVE_SECONDS")
+            .ok()
+            .map(|v| v.parse::<u64>().unwrap())
+            .unwrap_or(15);
+        assert!((10..=240).contains(&seconds));
+        let client = windows::Instance::dynamic(info.dwProcessId, INSTALLATION, &host.exe).unwrap();
+        crate::service::managed::observe_store(client, &dir, INSTALLATION, seconds);
+    }
     drop(job);
     // SAFETY: 等待本轮进程释放临时目录，禁止按进程名清理。
     unsafe {
@@ -302,6 +350,18 @@ fn isolated_store_stage_zero() {
 #[ignore = "仅在离线独立桌面通过 Rust Hub 挂载与撤销正式主题"]
 fn isolated_store_hub() {
     isolated(Scenario::Hub);
+}
+
+#[test]
+#[ignore = "仅观测离线独立 Store 实例，测试自身不触发系统睡眠"]
+fn isolated_store_watch() {
+    isolated(Scenario::Watch);
+}
+
+#[test]
+#[ignore = "独立 Store 实例的主动断开与过期回收"]
+fn isolated_store_recovery() {
+    isolated(Scenario::Recovery);
 }
 
 // 只把本轮核验过的端口、目标与归属经匿名管道交给测试驱动。长时计量期间维持原服务续期。

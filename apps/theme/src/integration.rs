@@ -324,6 +324,132 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "仅在易失注册表和临时目录中启动两版实际服务，关闭入口联动"]
+    fn volatile_delivery_services() -> Result<()> {
+        use crate::{
+            deployment::{self, Mode::ServiceOnly, delivery::delivery},
+            installer::{Action, execute},
+            links::SERVICE,
+            registration,
+        };
+        use std::{
+            fs,
+            process::{Child, Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+        // 若断言提前失败，只回收自己启动且仍持有句柄的发行程序。
+        struct Owned(Child);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        let id = format!(r"Software\CodexThemeTest-{}", uuid::Uuid::new_v4());
+        let (user, disposition) = create(&RegKey::predef(HKEY_CURRENT_USER), &id)?;
+        assert_eq!(disposition, REG_CREATED_NEW_KEY);
+        let _scope = Scope(id.clone());
+        let tmp = tempfile::Builder::new()
+            .prefix("theme-upgrade-")
+            .tempdir()
+            .unwrap();
+        let root = tmp.path();
+        eprintln!("独立安装目录 {}", root.display());
+        test_host::bind(root, &id);
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+        let old = delivery(&dist.join("v0.6.0")).select(ServiceOnly)?;
+        let new = delivery(&dist).select(ServiceOnly)?;
+        assert_eq!(old.version(), Some("0.6.0"));
+        assert_eq!(new.version(), Some(crate::release::CURRENT));
+        let dir = root.join(".local/resident");
+        let exe = root.join(SERVICE);
+        let install = |bundle| {
+            let _lock = deployment::lock(root)?;
+            deployment::activate(root, bundle, false, false)
+        };
+        install(&old)?;
+        assert!(registration::login_matches(&exe)? && dir.join("start-menu").is_file());
+        // 本轮仅验证登录命令指向、发行服务启动与替换。试验副本不参与日常图标接力。
+        fs::remove_file(dir.join("start-menu")).unwrap();
+        fs::write(dir.join("choice"), b"fixture").unwrap();
+        let launch = |version: &str| -> Result<Owned> {
+            assert_eq!(
+                deployment::installed_version(root).as_deref(),
+                Some(version)
+            );
+            assert!(registration::login_matches(&exe)?);
+            let installation = fs::read_to_string(dir.join("port"))
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            assert!(registration::migrated(&dir, installation));
+            assert!(!dir.join("start-menu").exists() && !dir.join("auto-check").exists());
+            assert_eq!(deployment::Mode::read(root)?, Some(ServiceOnly));
+            let current = crate::windows::locate()?;
+            if let Ok(Some(client)) =
+                crate::windows::existing(&current.exe, crate::target::Target::Main)
+            {
+                assert!(!client.belongs_to(installation), "拒绝安装标识碰撞");
+            }
+            let start = Instant::now();
+            let mut child = Owned(
+                Command::new(&exe)
+                    .current_dir(root)
+                    .env_remove("CODEX_THEME_HEALTH")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            while start.elapsed() < Duration::from_secs(10) {
+                assert!(child.0.try_wait().unwrap().is_none());
+                if registration::service_running(&dir)
+                    && dir.join("owner").is_file()
+                    && dir.join("status").is_file()
+                {
+                    eprintln!(
+                        "发行服务 {version} 持锁、归属和状态就绪 {:?}",
+                        start.elapsed()
+                    );
+                    return Ok(child);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err("独立服务未就绪".into())
+        };
+        let stopped = |mut child: Owned| {
+            let limit = Instant::now() + Duration::from_secs(4);
+            while child.0.try_wait().unwrap().is_none() && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(40));
+            }
+            assert!(child.0.try_wait().unwrap().is_some_and(|s| s.success()));
+            assert!(!registration::service_running(&dir));
+        };
+        let first = launch("0.6.0")?;
+        install(&new)?;
+        stopped(first);
+        let upgraded = launch(crate::release::CURRENT)?;
+        execute(root, Action::Rollback, None)?;
+        stopped(upgraded);
+        assert_eq!(fs::read(&exe).unwrap(), old.file(SERVICE).unwrap());
+        let restored = launch("0.6.0")?;
+        install(&new)?;
+        stopped(restored);
+        let final_run = launch(crate::release::CURRENT)?;
+        execute(root, Action::Uninstall, None)?;
+        stopped(final_run);
+        assert!(!exe.exists() && !registration::login_matches(&exe)?);
+        assert!(user.open_subkey(APPS).is_err());
+        assert_eq!(fs::read(dir.join("choice")).unwrap(), b"fixture");
+        tmp.close().unwrap();
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "在易失用户键和临时菜单连续安装、切换、修复与卸载，不执行模拟服务"]
     fn volatile_login_complete_lifecycle() -> Result<()> {
         use crate::{
