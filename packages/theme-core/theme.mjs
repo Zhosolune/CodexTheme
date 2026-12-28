@@ -639,6 +639,17 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
   if(c.scroll) rule('[data-app-action-sidebar-scroll], [data-app-action-timeline], .thread-scroll-container',set('scrollbar-color',c.scroll+' transparent'));
   rule(side+' '+row,paint('sideText','--color-text --color-text-emphasis color'));
   rule(side+' '+row+' svg',paint('sideIcon','color'));
+  // 更新入口从按钮切换为进度条时共用圆形色块，图标应遵循色块前景色，避免被侧栏通用规则覆盖。
+  if(c.sideIcon||c.accent){
+    const update=side+' .sidebar-item:is(button[aria-label],[role="progressbar"])';
+    const badge=' > span.rounded-full.bg-accent-solid.text-accent-solid';
+    rule(update+badge+' svg',set('color','inherit'));
+    if(c.accent){
+      const light=luminance(c.accent)>.179;
+      rule(update+badge,set('background-color',c.accent)+set('color',light?'#000000':'#ffffff'));
+      rule(update+':enabled:hover'+badge,set('background-color',blend(light?'#ffffff':'#000000',c.accent,.12)));
+    }
+  }
   if(c.focus) rule(side+' '+row+':focus-visible',set('outline','2px solid '+c.focus)+set('outline-offset','-2px'));
   rule(side+' '+row+':hover',paint('hover','background-color'));
   rule(side+' :is([data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-active="true"],[aria-current="page"],.sidebar-item[aria-selected="true"])',

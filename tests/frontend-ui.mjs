@@ -195,8 +195,38 @@ async function checkCodeActions(page){
   }
 }
 
+// 宿主更新入口从下载按钮切换为进度条时保留圆形色块，其他侧栏图标仍用侧栏色。
+async function checkSidebarUpdate(page){
+  const badge='<span class="size-6 rounded-full bg-accent-solid text-accent-solid"><svg></svg></span>';
+  await page.setContent(`<style>.bg-accent-solid{background:#234567}.text-accent-solid{color:white}</style>
+    <aside data-app-shell-leading-sidebar>
+      <button class="sidebar-item rounded-full" aria-label="更新" aria-busy="false">${badge}</button>
+      <span class="sidebar-item" role="progressbar">${badge}</span>
+      <button class="sidebar-item" aria-label="其他"><svg></svg></button>
+    </aside>`);
+  const update=page.locator('button').first();
+  const background=()=>update.locator('span').evaluate(el=>getComputedStyle(el).backgroundColor);
+  const rgb=hex=>'rgb('+hex.slice(1).match(/../g).map(v=>parseInt(v,16)).join(', ')+')';
+  for(const [id,ink] of [['4','#ffffff'],['0','#000000']]){
+    const theme=presets.find(p=>p.id===id);
+    const style=await page.addStyleTag({content:stylesheet({...theme,css:''},{panel:true})});
+    assert.deepEqual(await page.locator('svg').evaluateAll(nodes=>nodes.map(el=>getComputedStyle(el).color)),
+      [rgb(ink),rgb(ink),rgb(theme.colors.sideIcon)]);
+    assert.equal(await background(),rgb(theme.colors.accent));
+    await update.hover();
+    assert.notEqual(await background(),rgb(theme.colors.accent));
+    await page.mouse.move(0,0);
+    if(id==='4'){
+      await page.keyboard.press('Tab');
+      assert.equal(await update.evaluate(el=>getComputedStyle(el).outlineStyle),'solid');
+    }
+    await style.evaluate(el=>el.remove());
+  }
+}
+
 /** 使用空白文档测试 Markdown 和工具栏遮挡，无需工作室或原生服务。 */
 export async function testLayout(page){
+  await checkSidebarUpdate(page);
   await checkMarkdown(page);
   await checkReplyLayout(page);
   await checkAdjacentBlocks(page);
