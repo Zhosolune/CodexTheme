@@ -1,0 +1,50 @@
+// 仅在隔离测试服务内采样，不附加日常进程。默认各采样十分钟，--quick 用于验证入口。
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {setTimeout as delay} from 'node:timers/promises';
+import {parseArgs} from 'node:util';
+import {withHost} from './host.mjs';
+import {openClient} from './service-ui.mjs';
+
+const {values:{quick}}=parseArgs({options:{quick:{type:'boolean'}}});
+const seconds=quick?12:600;
+
+// 用测试子进程的匿名管道读取累计值，CPU 和内存由系统进程计数器提供。
+async function sample(child){
+  const wire=await new Promise((resolve,reject)=>{
+    let input='';
+    function finish(error,data){
+      clearTimeout(timer);
+      child.stderr.off('data',receive);
+      if(error)reject(error);else resolve(data);
+    }
+    function receive(chunk){
+      input+=chunk;
+      const found=input.match(/THEME_SAMPLE (\{[^\r\n]*\})\r?\n/);
+      if(found)finish(null,found[1]);
+    }
+    const timer=setTimeout(()=>finish(Error('测试服务计数超时')),4000);
+    child.stderr.on('data',receive);
+    child.stdin.write('sample\n');
+  });
+  const time=performance.now();
+  const {stdout}=await promisify(execFile)('pwsh',['-NoProfile','-Command',
+    '$p=Get-Process -Id '+child.pid+';[pscustomobject]@{cpuMs=$p.TotalProcessorTime.TotalMilliseconds;workingSet=$p.WorkingSet64;privateBytes=$p.PrivateMemorySize64}|ConvertTo-Json -Compress'
+  ],{windowsHide:true,timeout:5000});
+  return {...JSON.parse(wire),time,...JSON.parse(stdout)};
+}
+
+await withHost({edge:true,service:true,sampling:true},async host=>{
+  const client=await openClient(host,{service:false});
+  const page=await client.stageZero();
+  for(const mode of ['appearance','idle']){
+    if(mode==='idle')await page.locator('[data-settings-panel]').evaluate(el=>el.remove());
+    await delay(4000,null,{signal:host.signal});
+    const first=await sample(host.sampleProcess);
+    await delay(seconds*1000,null,{signal:host.signal});
+    const last=await sample(host.sampleProcess);
+    const delta=Object.fromEntries(Object.keys(first).map(k=>[k,Math.round((last[k]-first[k])*100)/100]));
+    console.log(JSON.stringify({mode,seconds,delta,workingSet:last.workingSet,privateBytes:last.privateBytes}));
+  }
+  await client.close();
+})

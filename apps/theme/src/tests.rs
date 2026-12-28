@@ -68,14 +68,29 @@ fn verify_host() {
     let expected = env::var("STUDIO_VERIFY_MODE").unwrap();
     if expected == "disabled" {
         assert!(result.unwrap_err().contains("缺少本轮面板"));
+    } else if expected == "mixed" {
+        assert!(result.unwrap_err().contains("多个窗口的外观尚未同步"));
     } else {
-        assert_eq!(result.unwrap(), (1, expected.as_str()));
+        let count = env::var("STUDIO_VERIFY_WINDOWS")
+            .map(|n| n.parse::<usize>().unwrap())
+            .unwrap_or(1);
+        assert_eq!(result.unwrap(), (count, expected.as_str()));
     }
 }
 
 #[test]
 #[ignore = "仅由独立 Edge 界面测试驱动"]
 fn service_host() {
+    if env::var_os("THEME_TEST_SAMPLE").is_some() {
+        // 只响应本轮测试父进程的取样请求，不引入计时器或额外的周期唤醒。
+        std::thread::spawn(|| {
+            for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
+                if line == "sample" {
+                    eprintln!("THEME_SAMPLE {}", cdp::sample::snapshot());
+                }
+            }
+        });
+    }
     let pid = env::var("STUDIO_EDGE_PID").unwrap().parse::<u32>().unwrap();
     let port = env::var("STUDIO_EDGE_PORT")
         .unwrap()

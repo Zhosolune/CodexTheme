@@ -68,8 +68,16 @@ fn environment(root: &Path, profile: &Path) -> Vec<u16> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Port,
+    Updater,
+    StageZero,
+}
+
 // 子进程加入独立作业前保持挂起，测试异常时关闭作业句柄也会回收本轮的进程树。
-fn probe(host: &windows::Installation, root: &Path, online: bool) {
+fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
+    let online = scenario == Scenario::Updater;
     let profile = root.join("profile");
     fs::create_dir(&profile).unwrap();
     fs::create_dir(root.join("home")).unwrap();
@@ -223,6 +231,9 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
         }
     }
     let client = active.expect("独立窗口未能通过正式主题验证");
+    if scenario == Scenario::StageZero {
+        test_worlds(&client, root, &owner, INSTALLATION, &host.version);
+    }
     if online {
         let mut previous = Vec::new();
         let mut renewal = Instant::now();
@@ -278,7 +289,70 @@ fn probe(host: &windows::Installation, root: &Path, online: bool) {
 #[test]
 #[ignore = "显式验证 Store 版的独立测试实例，不使用日常配置"]
 fn isolated_store_port() {
-    isolated(false);
+    isolated(Scenario::Port);
+}
+
+#[test]
+#[ignore = "仅在本轮离线独立 Store 文档复跑阶段 0 合成回放"]
+fn isolated_store_stage_zero() {
+    isolated(Scenario::StageZero);
+}
+
+// 只把本轮核验过的端口、目标与归属经匿名管道交给测试驱动。长时计量期间维持原服务续期。
+fn test_worlds(
+    client: &windows::Instance,
+    root: &Path,
+    owner: &str,
+    installation: u16,
+    version: &str,
+) {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let ids = crate::service::pages(client).unwrap();
+    assert_eq!(ids.len(), 1, "阶段 0 仅接受唯一的独立窗口");
+    let mut driver = Command::new("node");
+    driver
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["tests/stage-zero.mjs", "--store"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped());
+    if let Some(path) = env::var_os("THEME_STAGE_ZERO_REPORT") {
+        driver.arg("--timing").arg(path);
+    }
+    if let Some(path) = env::var_os("THEME_FONT_REPORT") {
+        driver.arg("--fonts").arg(path);
+    }
+    let mut child = driver.spawn().unwrap();
+    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let input = serde_json::json!({"port":client.port,"id":ids[0],"storeOwner":owner,"hostVersion":version});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let start = Instant::now();
+        let mut renewal = start;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "隔离世界检查失败");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(180), "测试驱动超时");
+            if renewal.elapsed() >= Duration::from_secs(3) {
+                crate::service::check_store_theme(client, root, owner, installation).unwrap();
+                renewal = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }));
+    if let Err(error) = status {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::panic::resume_unwind(error);
+    }
 }
 
 // 只检查本轮隔离目录中的官方更新器事件，不读取个人数据或输出日志原文。
@@ -368,11 +442,11 @@ fn manifest_response(root: &Path) -> bool {
 #[test]
 #[ignore = "显式联网核对独立实例的官方更新器，不调用安装或重启"]
 fn isolated_store_updater() {
-    isolated(true);
+    isolated(Scenario::Updater);
 }
 
 // 每轮都使用新配置，异常时同样清理。
-fn isolated(online: bool) {
+fn isolated(scenario: Scenario) {
     let host = windows::locate().unwrap();
     let root = tempfile::Builder::new()
         .prefix("theme-port-")
@@ -380,10 +454,10 @@ fn isolated(online: bool) {
         .unwrap();
     eprintln!("独立测试目录 {}", root.path().display());
     let result = std::panic::catch_unwind(|| {
-        for round in 1..=if online { 1 } else { 3 } {
+        for round in 1..=if scenario == Scenario::Port { 3 } else { 1 } {
             let dir = root.path().join(round.to_string());
             fs::create_dir(&dir).unwrap();
-            probe(&host, &dir, online);
+            probe(&host, &dir, scenario);
         }
     });
     root.close().unwrap();

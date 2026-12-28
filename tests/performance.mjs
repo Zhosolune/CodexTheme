@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {checkResidentCss} from './css-performance.mjs';
+import {probeBrowser} from './browser-probe.mjs';
 
 export const structureMarkers=['framed','rail','menubar','icon','tools','file-label','file-icon','changes','next','reference','glyph','symbols']
   .map(key=>'[data-codex-theme-'+key+']').join(',');
@@ -191,7 +192,13 @@ async function checkSurfaces(page){
 }
 
 /** 使用真实测试服务检查动态结构、长会话菜单交互和关闭设置时的样式重算。 */
-export async function checkPerformance(page){
+export async function checkPerformance(page,port){
+  const session=await page.context().newCDPSession(page);
+  try{
+    const {targetInfo}=await session.send('Target.getTargetInfo');
+    const {product}=await probeBrowser({port,id:targetInfo.targetId,fixture:page.url()});
+    console.log(product+' · 具名世界、样式、字体、重连、A～D 回放通过');
+  }finally{await session.detach()}
   const fixture=await page.evaluateHandle(()=>{
     const frame=document.querySelector('[data-app-shell-frame]');
     const thread=document.querySelector('.thread-scroll-container');

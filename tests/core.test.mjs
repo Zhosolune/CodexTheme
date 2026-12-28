@@ -5,6 +5,17 @@ import {createFileLabels} from '../packages/theme-core/file-labels.mjs';
 import {layoutDefaults,layoutGroups} from '../packages/theme-core/reply-layout.mjs';
 import {updateSheet} from '../apps/theme/src/sheet.mjs';
 import {checkResidentCss} from './css-performance.mjs';
+import {summarize} from './plan-replay.mjs';
+
+test('清单计时按同轮配对，保留失败、缺失、平局和批大小差异',()=>{
+  const input=[
+    ['D',0,2,4],['C',1,5,1],['D',1,10,4],['C',2,1,1],['D',2,2,2],
+    ['D',3,1,1,'超时'],['C',3,1,1]
+  ].map(([group,round,ms,n,error])=>({name:'small',group,round,ms,n,error}));
+  const s=summarize(input).small;
+  assert.deepEqual([s.wins,s.pairs,s.missing,s.ties,s.failures,s.winRate],[1,2,18,1,1,0.5]);
+  assert.deepEqual(s.D,{n:3,median:1000,p95:2500,max:2500});
+});
 
 const theme={colors:presets[0].colors,css:'.sidebar-item {color: pink}'};
 

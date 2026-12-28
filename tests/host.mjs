@@ -103,18 +103,23 @@ function launch(exe,test,folder,vars,stop,limit){
       if(child.pid&&child.exitCode===null&&!child.signalCode){child.kill();await exit}
     }
   }
-  return {child,close:()=>closing??=shutdown()};
+  // 只终止启动器持有的测试子进程，保留归属文件和页面以复现异常交接。
+  async function crash(){
+    assert.ok(child.exitCode===null&&!child.signalCode&&child.kill(),'未能终止本轮测试服务');
+    await exit;
+  }
+  return {child,close:()=>closing??=shutdown(),crash:()=>closing??=crash()};
 }
 
 /** 按需启动本项目测试进程。由同一作用域按逆序回收资源。 */
-export async function withHost({headed=false,service=false,edge=false},run){
+export async function withHost({headed=false,service=false,edge=false,sampling=false},run){
   if(!headed)delete process.env.PWDEBUG;
   const {chromium}=playwright();
   const controller=new AbortController(),{signal}=controller;
   const interrupt=()=>controller.abort(Error('UI 测试已中断'));
   const signals=['SIGINT','SIGTERM','SIGBREAK'];
   const cleanups=[],errors=[],ports=new Set();
-  let timer,folder,server,browser,worker,port;
+  let timer,folder,server,browser,worker,port,starts=0;
   for(const name of signals)process.on(name,interrupt);
   try{
     const exe=service?await build('CodexThemeService',signal):null;
@@ -141,25 +146,32 @@ export async function withHost({headed=false,service=false,edge=false},run){
       signal.throwIfAborted();
       assert.ok(service&&!worker,'本轮主题服务只能启动一次');
       const enabled=join(folder,'.local','resident','enabled');
+      starts++;
       worker=launch(exe,'service_host',folder,{
         STUDIO_EDGE_PID:String(server.process().pid),STUDIO_EDGE_PORT:String(port),STUDIO_TEST_PACKAGE:fixture?'1':'0',
-        CODEX_THEME_HEALTH:'1'
+        CODEX_THEME_HEALTH:'1',...sampling?{THEME_TEST_SAMPLE:'1'}:{}
       },()=>rm(enabled,{force:true}),8000);
       cleanups.push(worker.close);
       await ready(enabled,worker.child,signal);
       // 单独进程读取本轮服务标记，沿用正式版的只读窗口探针。
-      async function verify(mode){
+      async function verify(mode,expectedWindows=1){
         const env={...process.env,STUDIO_TEST_DIR:folder,STUDIO_EDGE_PID:String(server.process().pid),
-          STUDIO_EDGE_PORT:String(port),STUDIO_VERIFY_MODE:mode};
+          STUDIO_EDGE_PORT:String(port),STUDIO_VERIFY_MODE:mode,STUDIO_VERIFY_WINDOWS:String(expectedWindows)};
         await promisify(execFile)(exe,['--exact','tests::verify_host','--ignored','--nocapture'],
           {env,windowsHide:true,timeout:12000,signal});
       }
-      return {stop:worker.close,verify};
+      const current=worker;
+      async function stop(abrupt=false){
+        if(abrupt)await current.crash();else await current.close();
+        if(worker===current)worker=null;
+      }
+      return {stop:()=>stop(),crash:()=>stop(true),verify};
     }
     signal.throwIfAborted();
-    timer=setTimeout(()=>controller.abort(Error('UI 测试总耗时超限')),240000);
+    timer=setTimeout(()=>controller.abort(Error('UI 测试总耗时超限')),sampling?1500000:240000);
     const interrupted=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
-    await Promise.race([interrupted,run({folder,browser,startService})]);
+    await Promise.race([interrupted,run({folder,browser,startService,port,signal,
+      get sampleProcess(){return sampling?worker?.child:undefined}})]);
   }catch(error){errors.push(error)}
   finally{
     clearTimeout(timer);
@@ -174,7 +186,7 @@ export async function withHost({headed=false,service=false,edge=false},run){
       }catch(error){errors.push(error)}
     }
     for(const name of signals)process.off(name,interrupt);
-    console.log('启动次数 · Edge '+Number(!!server)+' · 主题服务 '+Number(!!worker));
+    console.log('启动次数 · Edge '+Number(!!server)+' · 主题服务 '+starts);
   }
   if(errors.length>1)throw new AggregateError(errors,errors.map(e=>e.message).join('\n'));
   if(errors.length)throw errors[0];

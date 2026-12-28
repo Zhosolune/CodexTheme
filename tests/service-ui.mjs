@@ -19,7 +19,7 @@ async function createControl(browser,folder){
 }
 
 /** 启动真实隔离服务。选择服务组时才需要主题包和对照页面。 */
-export async function openClient({folder,browser,startService},{service,hasPackage}){
+export async function openClient({folder,browser,startService,port},{service,hasPackage}){
   const dir=join(folder,'.local','resident');
   const control=service?await createControl(browser,folder):null;
   const daily=await browser.newPage();
@@ -496,7 +496,7 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     await select('草墨石砚','#386b4b');
     await widthPanel.getByRole('button',{name:'宽',exact:true}).click();
     await saved('4',s=>s.conversationWidth.mode==='wide');
-    await checkPerformance(daily);
+    await checkPerformance(daily,port);
     await select('切至 ChatGPT 基础主题','');
     assert.equal(await daily.locator(structureMarkers).count(),0);
     await select('启用 Codex Theme','#386b4b');
@@ -518,5 +518,11 @@ export async function openClient({folder,browser,startService},{service,hasPacka
     }
     await daily.close();
   }
-  return {width,appearance,fonts:fontsSuite,service:serviceSuite,performance:performanceSuite,close};
+  return {width,appearance,fonts:fontsSuite,service:serviceSuite,performance:performanceSuite,close,
+    verify,
+    async stageZero(){
+      await select('草墨石砚','#386b4b');
+      await saved('4');
+      return daily;
+    }};
 }

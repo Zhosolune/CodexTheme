@@ -14,6 +14,21 @@ const TIMEOUT: &str = "桌面窗口响应超时。";
 const CONNECT: &str = "无法连接桌面窗口。";
 const REJECTED: &str = "桌面端拒绝加载样式。";
 
+// 仅测试服务计数，独立探针属于其他进程。只统计应用载荷字节，不保存任何内容。
+#[cfg(test)]
+pub(crate) mod sample {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static LISTS: AtomicU64 = AtomicU64::new(0);
+    pub static HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+    pub static SENT: AtomicU64 = AtomicU64::new(0);
+    pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn snapshot() -> serde_json::Value {
+        serde_json::json!({"lists": LISTS.load(Relaxed), "handshakes": HANDSHAKES.load(Relaxed),
+            "sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed)})
+    }
+}
+
 /// 只接受 Codex 应用页和可以安全拼到固定 WebSocket 路径的目标 ID。
 pub fn target_allowed(target: &Value) -> bool {
     target["type"] == "page"
@@ -43,6 +58,8 @@ pub fn targets(instance: &Instance, #[cfg(test)] fixture: Option<&str>) -> Resul
         .max_redirects(0)
         .timeout_global(Some(Duration::from_millis(1800)))
         .build();
+    #[cfg(test)]
+    sample::LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut response = ureq::Agent::new_with_config(config)
         .get(format!("http://127.0.0.1:{}/json/list", instance.port))
         .call()
@@ -96,9 +113,13 @@ fn evaluate(port: u16, id: &str, request: &str) -> Result<Value> {
         .map_err(|_| CONNECT)?;
     let url = format!("ws://127.0.0.1:{port}/devtools/page/{id}");
     let (mut socket, _) = client(url, stream).map_err(|_| CONNECT)?;
+    #[cfg(test)]
+    sample::HANDSHAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     socket
         .send(Message::text(request.to_owned()))
         .map_err(|_| CONNECT)?;
+    #[cfg(test)]
+    sample::SENT.fetch_add(request.len() as u64, std::sync::atomic::Ordering::Relaxed);
     loop {
         let remaining = end.checked_duration_since(Instant::now()).ok_or(TIMEOUT)?;
         socket
@@ -107,6 +128,8 @@ fn evaluate(port: u16, id: &str, request: &str) -> Result<Value> {
             .map_err(|_| TIMEOUT)?;
         match socket.read().map_err(|_| "桌面连接已关闭或超时。")? {
             Message::Text(text) => {
+                #[cfg(test)]
+                sample::RECEIVED.fetch_add(text.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 let mut reply: Value = serde_json::from_str(&text).map_err(|_| REJECTED)?;
                 if reply["id"] != 1 {
                     continue;
