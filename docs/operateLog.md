@@ -1,5 +1,10 @@
 # 操作记录
 
+## 2026-12-28 22:25 · 新增、修改 · 阶段 4 首帧预注与撤销
+
+- **实现**　`apps/theme/src/preload.mjs`、`sheet.mjs`、`service/managed.rs`、`cdp/hub.rs` 和 `packages/theme-core/src/theme.rs` 维护按会话生效的最小配色脚本与单表接管，保留增量主题边界。
+- **已测试**　`tests/preload.mjs` 明暗各 20 次、退出和撤销、连续异常交接、全量 UI、Rust、核心与 Clippy 通过。下一步迁移正式路径，验证打包与安装。
+
 ## 2026-12-28 22:20 · 新增、修改 · 阶段 3 事件与交接
 
 - **实现**　`apps/theme/src/service/`、`catalog.rs`、`controls.rs`、`panel.mjs` 改用具名世界事件和完整快照，分开维护与配置操作，增加跨进程归属记录和缺失即重挂。

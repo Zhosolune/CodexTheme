@@ -34,6 +34,7 @@ struct Job {
 }
 
 struct Session {
+    registrations: HashMap<String, (String, String)>,
     retry: Option<Instant>,
     queue: VecDeque<(Page, Packet)>,
     overflow: bool,
@@ -52,6 +53,7 @@ impl Session {
             Some(fixture),
         )?;
         Ok(Self {
+            registrations: HashMap::new(),
             retry: None,
             queue: VecDeque::new(),
             overflow: false,
@@ -72,7 +74,10 @@ impl Session {
     // 各次调用均驱动事件循环，导航和销毁立即取消本页任务。
     fn process(&mut self, event: Event) {
         match event {
-            Event::Removed(page) => self.forget(&page),
+            Event::Removed(page) => {
+                self.registrations.remove(&page.target);
+                self.forget(&page)
+            }
             Event::Attached(page) | Event::Navigated(_, page) => {
                 if let Some(old) = self.docs.get(&page.target) {
                     self.forget(&old.page.clone());
@@ -163,7 +168,11 @@ impl Session {
     fn call(&mut self, page: &Page, method: &str, params: Value, priority: bool) -> Result<Value> {
         let id = self.hub.request(page, method, params, priority)?;
         let end = Instant::now() + Duration::from_secs(5);
-        while self.hub.current(page) {
+        let registration = matches!(
+            method,
+            "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument"
+        );
+        while self.hub.current(page) || (registration && self.hub.same_session(page)) {
             let Some(event) = self
                 .hub
                 .next(end.saturating_duration_since(Instant::now()))?
@@ -419,6 +428,36 @@ struct Driver<'a> {
 }
 
 impl Session {
+    fn register(&mut self, page: &Page, source: Option<String>) -> Result<()> {
+        if let Some((previous, id)) = self.registrations.get(&page.target) {
+            if source.as_ref() == Some(previous) {
+                return Ok(());
+            }
+            self.call(
+                page,
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier":id}),
+                true,
+            )?;
+            self.registrations.remove(&page.target);
+        }
+        if let Some(source) = source {
+            let result = self.call(
+                page,
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source":source,"worldName":WORLD}),
+                true,
+            )?;
+            let id = result["identifier"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(INVALID)?;
+            self.registrations
+                .insert(page.target.clone(), (source, id.into()));
+        }
+        Ok(())
+    }
+
     fn preflight(&mut self, page: &Page, owners: &handoff::Owners) -> Result<()> {
         if !self.hub.host.verified()? {
             return Err(INVALID.into());
@@ -563,6 +602,7 @@ impl<'a> Driver<'a> {
         }
         let mut ack = json!({"ack":packet.id});
         let mut broadcast = false;
+        let prior = self.state.selected.choice.clone();
         if packet.id <= doc.last {
             ack = self.state.message();
             ack["ack"] = json!(packet.id);
@@ -627,11 +667,52 @@ impl<'a> Driver<'a> {
                     self.deliver(session, &other, self.state.message());
                 }
             }
+            if prior != self.state.selected.choice {
+                let source = self.preload(session);
+                for p in session.mounted() {
+                    if session.register(&p, source.clone()).is_err() {
+                        session.reset(&p)
+                    }
+                }
+            }
         }
+    }
+
+    fn preload(&self, session: &Session) -> Option<String> {
+        if self.controls.safe || self.state.selected.choice == "native" {
+            return None;
+        }
+        static ENTRIES: LazyLock<Vec<Value>> =
+            LazyLock::new(|| serde_json::from_str(BUILTINS).expect("内置主题"));
+        let item = ENTRIES
+            .iter()
+            .chain(self.catalog.entries())
+            .find(|v| v["id"] == self.state.selected.choice)?;
+        let color = |key: &str| {
+            item["colors"][key].as_str().filter(|s| {
+                s.len() == 7
+                    && s.starts_with('#')
+                    && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+            })
+        };
+        let (bg, fg) = (color("chat"), color("text"));
+        if bg.is_none() && fg.is_none() {
+            return None;
+        }
+        let fixture = fixture_url(&session.hub.host);
+        Some(format!(
+            "({})({},{},{},{})",
+            include_str!("../preload.mjs"),
+            json!(self.owners.current),
+            json!(fixture),
+            json!(bg),
+            json!(fg)
+        ))
     }
 
     fn mount(&mut self, session: &mut Session, page: &Page) -> Result<()> {
         session.preflight(page, &self.owners)?;
+        session.register(page, self.preload(session))?;
         let owner = &self.owners.current;
         let ids = std::slice::from_ref(&page.target);
         // 注册上下文更换后重建本页控制器，避免沿用失效的请求编号和待确认操作。
@@ -738,6 +819,15 @@ pub(super) fn run(edge: &Instance, dir: &Path, installation: u16) -> Result<()> 
         driver.cycle(&mut session, installation)?;
     }
     let ids: Vec<_> = session.docs.keys().cloned().collect();
+    for page in session.mounted() {
+        session.register(&page, None)?;
+        session.call(
+            &page,
+            "Runtime.removeBinding",
+            json!({"name":"__codexThemeBridge"}),
+            true,
+        )?;
+    }
     for result in session.send(&ids, cdp::restore(&driver.owners.current))? {
         if result?["restored"] != true {
             return Err("未取得页面清理应答。".into());
@@ -763,6 +853,7 @@ pub(crate) fn verify_store(
     fs::write(dir.join("choice"), "4").map_err(|_| "写入测试主题失败")?;
     let hub = Hub::connect(|| Ok(client), installation, None)?;
     let mut session = Session {
+        registrations: HashMap::new(),
         retry: None,
         queue: VecDeque::new(),
         overflow: false,

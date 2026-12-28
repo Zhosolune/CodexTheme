@@ -90,6 +90,7 @@ pub(crate) enum Event {
 }
 
 enum Action {
+    Registration(Page),
     Discover,
     Attach(String),
     Detach,
@@ -168,7 +169,7 @@ impl Hub {
         let id = self.sequence();
         let mut body = json!({"id":id,"method":method});
         body["params"] = params;
-        if let Action::Request(page) = &action {
+        if let Action::Request(page) | Action::Registration(page) = &action {
             if !self.current(page) {
                 return Err(STALE.into());
             }
@@ -198,7 +199,15 @@ impl Hub {
         urgent: bool,
     ) -> Result<u64> {
         self.queue(
-            Action::Request(page.clone()),
+            if matches!(
+                method,
+                "Page.addScriptToEvaluateOnNewDocument"
+                    | "Page.removeScriptToEvaluateOnNewDocument"
+            ) {
+                Action::Registration(page.clone())
+            } else {
+                Action::Request(page.clone())
+            },
             method,
             params,
             urgent,
@@ -210,6 +219,15 @@ impl Hub {
         page.connection == self.generation
             && self.pages.get(&page.target) == Some(page)
             && self.host.running()
+    }
+
+    // 注册项归属会话，跨同一会话导航后仍需回收已发出的脚本编号。
+    pub(crate) fn same_session(&self, page: &Page) -> bool {
+        page.connection == self.generation
+            && self
+                .pages
+                .get(&page.target)
+                .is_some_and(|q| q.session == page.session)
     }
 
     // 统一发现列表和事件里的标识字段，复用生产白名单。
@@ -276,7 +294,7 @@ impl Hub {
             return Ok(None);
         };
         let expected = match &pending.action {
-            Action::Request(q) => Some(q.session.as_str()),
+            Action::Request(q) | Action::Registration(q) => Some(q.session.as_str()),
             _ => None,
         };
         if msg.get("sessionId").map(Value::as_str) != expected.map(Some) {
@@ -331,6 +349,9 @@ impl Hub {
                 self.pages.insert(target, page.clone());
                 Ok(Some(Event::Attached(page)))
             }
+            Action::Registration(page) => Ok(self
+                .same_session(&page)
+                .then_some(Event::Answer(page, id, result))),
             Action::Request(page) => Ok(self
                 .current(&page)
                 .then_some(Event::Answer(page, id, result))),

@@ -38,6 +38,7 @@ export function updateSheet(css,owner,custom,check) {
     window[key]=next;
   }
   clearTimeout(previous?.timer);
+  delete next.preview;
   next.timer=setTimeout(()=>remove(next),20000);
   return {active:true};
 }

@@ -18,7 +18,7 @@ globalThis.runRule = (action, text, panel) => {
       catalog: () => presets.map(p=>({...p,typography:typefaces.defaults(p),swatches:[p.colors.side,p.colors.selected,p.colors.accent],css:stylesheet({...p,css:''},{panel})})),
       entry: () => {
         const c={side:'#eceff4',selected:'#d4dff1',accent:'#2563bb',chat:'#fafbfd',...value.colors};
-        return {name:value.name,short:value.name,meta:value.meta,typography:value.typography,finish:value.finish,mode:luminance(c.chat)>.35?'light':'dark',
+        return {name:value.name,short:value.name,meta:value.meta,typography:value.typography,colors:value.colors,partial:value.partial,finish:value.finish,mode:luminance(c.chat)>.35?'light':'dark',
           swatches:[c.side,c.selected,c.accent],css:stylesheet(value,{panel})};
       }
     })[action]();
