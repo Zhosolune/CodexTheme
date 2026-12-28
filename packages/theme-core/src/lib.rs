@@ -5,9 +5,19 @@ pub mod theme;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const TYPOGRAPHY: &str = include_str!("../typography.mjs");
-/// 只加载随包发布的原始字体。路径、大小和摘要均由程序固定，页面只能请求编号。
+/// 保留旧版完整编码接口，数据仅取自已验证的随包字体。
 pub fn font_data(root: &Path, id: &str) -> Option<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
+    Some(STANDARD.encode(font_bytes(root, id)?))
+}
+
+/// 诊断只核实随包字体完整性，避免为检查构造整份编码字符串。
+pub fn check_font(root: &Path, id: &str) -> bool {
+    font_bytes(root, id).is_some()
+}
+
+/// 返回同一份已校验字节。路径、文件类型、长度和摘要由程序固定。
+pub fn font_bytes(root: &Path, id: &str) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let (name, len, hash) = match id {
         "googleCode" => (
@@ -51,5 +61,5 @@ pub fn font_data(root: &Path, id: &str) -> Option<String> {
     if actual != hash {
         return None;
     }
-    Some(STANDARD.encode(data))
+    Some(data)
 }

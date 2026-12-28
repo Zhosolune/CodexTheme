@@ -97,10 +97,9 @@ pub(crate) fn probe(
     }
     let query = format!(
         r#"(()=>{{
-        const s=window[Symbol.for('local.codex.theme.studio.sheet')];
-        if(!s || s.owner!=='{owner}' || !s.panel || s.disabled ||
-           !document.adoptedStyleSheets.includes(s) || !s.cssRules.length) return null;
         const style=getComputedStyle(document.documentElement);
+        if(style.getPropertyValue('--codex-theme-ready').trim()!=='1' ||
+           style.getPropertyValue('--codex-theme-owner').trim()!=='ct-{owner}') return null;
         const mode=style.getPropertyValue('--codex-theme-mode').trim();
         if(mode==='theme' && !style.getPropertyValue('--studio-accent').trim()) return null;
         return mode;
@@ -201,7 +200,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
     );
     let missing = ["sarasa", "slab", "inter", "google", "googleCode"]
         .into_iter()
-        .filter(|id| theme_core::font_data(root, id).is_none())
+        .filter(|id| !theme_core::check_font(root, id))
         .collect::<Vec<_>>();
     report.check(
         "fonts",

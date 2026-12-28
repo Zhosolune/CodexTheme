@@ -1,6 +1,6 @@
 /** 在外观页挂载主题与字体面板，保留官方控件的 DOM 和事件树。 */
 export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,createReplyTracker,revision) {
-  const fileLabels=createFileLabels({panel:true});
+  const fileLabels=createFileLabels({panel:true,directoryEvent:sheet.directoryEvent});
   let pending=null,current=null;
   const host=document.createElement('div');
   host.setAttribute('data-codex-theme-studio','appearance');
@@ -358,8 +358,9 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
 
   // 优先使用本机字体。便携字体仅加入当前文档，回到官方主题或移除面板时一并释放。
   const loaded=new Map(),waiting=new Set(),checked=new Set();
-  let disposed=false;
+  let disposed=false,transfer=null;
   function releaseFonts(){
+    transfer=null;
     for(const face of loaded.values())document.fonts.delete(face);
     loaded.clear();
     checked.clear();
@@ -380,13 +381,44 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     if(!waiting.delete(id)||!base64||disposed||current.choice==='native')return;
     try{
       const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(base64):Uint8Array.from(atob(base64),c=>c.charCodeAt(0));
-      const [,family,weight]=faces[id];
-      const face=new FontFace(family,bytes,{weight});
-      loaded.set(id,face);
-      face.load().then(()=>{
-        if(loaded.get(id)===face)document.fonts.add(face);
-      }).catch(()=>{if(loaded.get(id)===face)loaded.delete(id)});
+      loadFace(id,bytes);
     }catch{/* 缺失或不兼容时继续使用字体栈中的本机备选。 */}
+  }
+  function loadFace(id,bytes){
+    const [,family,weight]=faces[id];
+    const face=new FontFace(family,bytes,{weight});
+    loaded.set(id,face);
+    face.load().then(()=>{
+      if(loaded.get(id)===face)document.fonts.add(face);
+    }).catch(()=>{if(loaded.get(id)===face)loaded.delete(id)});
+  }
+  // 服务逐块投递同一份已校验字体。撤销后不允许旧编号影响下一轮传输。
+  function fontBlock(token,kind,id,offset,data){
+    if(disposed||current?.choice==='native'||!waiting.has(id))return false;
+    if(kind==='begin'){
+      const sizes={googleCode:126224,google:3910784,inter:876576,slab:25733364,sarasa:24049996};
+      if(!Object.hasOwn(sizes,id)||offset!==sizes[id])return false;
+      transfer={token,id,bytes:new Uint8Array(offset),next:0};
+      return true;
+    }
+    if(!transfer||transfer.token!==token||transfer.id!==id)return false;
+    const job=transfer;
+    transfer=null;
+    if(kind==='cancel')return true;
+    if(offset!==job.next)return false;
+    if(kind==='chunk'){
+      if(typeof data!=='string'||data.length>349528)return false;
+      const chunk=Uint8Array.fromBase64?Uint8Array.fromBase64(data):Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+      if(!chunk.length||chunk.length>262144||offset+chunk.length>job.bytes.length)return false;
+      job.bytes.set(chunk,offset);
+      job.next+=chunk.length;
+      transfer=job;
+      return true;
+    }
+    if(kind!=='finish'||offset!==job.bytes.length)return false;
+    waiting.delete(id);
+    loadFace(id,job.bytes);
+    return true;
   }
 
   const paths={
@@ -428,7 +460,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     if(enabled)stopTracking??=watchStructure(fileLabels,createReplyTracker(fileLabels));
     else {stopTracking?.();stopTracking=null}
     // 诊断读取实际层叠结果，区分主动切回官方外观和主题样式未加载。
-    const marker=':root{--codex-theme-mode:'+(enabled?'theme':'native')+'}';
+    const marker=':root{--codex-theme-mode:'+(enabled?'theme':'native')+'}'+(mountedOnce?readyMarker:'');
     sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):'')+marker);
     if(!enabled)fileLabels.clear(document);
     current=next;
@@ -448,13 +480,18 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     syncOfficial();
   }
   let mountedOnce=false;
+  const readyMarker=':root{--codex-theme-ready:1;--codex-theme-owner:ct-'+sheet.owner+'}';
   function refresh(selected,info){
     showMaintenance(info);
     const change={...pending,request};
     request=pending=null;
     if(!change.selection&&JSON.stringify(current)!==JSON.stringify(selected))apply(selected);
     // 首次连接可能已在外观页。后续挂载由设置节点变化驱动，保活不再扫描文档。
-    if(!mountedOnce){mount();mountedOnce=true}
+    if(!mountedOnce){
+      mount();
+      sheet.insertRule(readyMarker,sheet.cssRules.length);
+      mountedOnce=true;
+    }
     return {active:true,open:host.isConnected,font:waiting.values().next().value,...change};
   }
 
@@ -518,8 +555,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   observer.observe(document.body,{childList:true,subtree:true,attributeOldValue:true,attributeFilter:[
     'data-settings-panel','data-settings-page','data-settings-search-entry','data-testid'
   ]});
-  sheet.panel={refresh,receiveFont,revision,respond,dispose(){
+  sheet.panel={refresh,receiveFont,fontBlock,revision,respond,dispose(){
     disposed=true;
+    sheet.stopDirectory?.();
+    sheet.replaceSync('');
     stopTracking?.();
     releaseFonts();
     observer.disconnect();

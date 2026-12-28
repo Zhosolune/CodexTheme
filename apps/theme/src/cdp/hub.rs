@@ -75,7 +75,7 @@ impl Link {
 pub(crate) struct Page {
     connection: u64,
     document: u64,
-    target: String,
+    pub(crate) target: String,
     session: String,
 }
 
@@ -110,7 +110,7 @@ impl Pending {
 /// 仅接受上游按安装身份发现的当前实例。每次重连均要求调用方重新发现。
 pub(crate) struct Hub {
     wire: transport::Transport,
-    host: Instance,
+    pub(crate) host: Instance,
     generation: u64,
     serial: u64,
     pages: HashMap<String, Page>,
@@ -206,14 +206,14 @@ impl Hub {
         )
     }
 
-    fn current(&self, page: &Page) -> bool {
+    pub(crate) fn current(&self, page: &Page) -> bool {
         page.connection == self.generation
             && self.pages.get(&page.target) == Some(page)
             && self.host.running()
     }
 
     // 统一发现列表和事件里的标识字段，复用生产白名单。
-    fn allowed(&self, id: &str, kind: &Value, url: &Value) -> bool {
+    pub(crate) fn allowed(&self, id: &str, kind: &Value, url: &Value) -> bool {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
             return kind == "page" && url == fixture && valid_id(&json!(id));

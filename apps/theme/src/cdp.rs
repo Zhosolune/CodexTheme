@@ -171,11 +171,12 @@ pub(crate) mod sample {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     pub static LISTS: AtomicU64 = AtomicU64::new(0);
     pub static HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+    pub static HUB: AtomicU64 = AtomicU64::new(0);
     pub static SENT: AtomicU64 = AtomicU64::new(0);
     pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 
     pub fn snapshot() -> serde_json::Value {
         serde_json::json!({"lists": LISTS.load(Relaxed), "handshakes": HANDSHAKES.load(Relaxed),
-            "sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed)})
+            "hub": HUB.load(Relaxed),"sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed)})
     }
 }

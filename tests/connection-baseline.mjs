@@ -1,5 +1,6 @@
 // 仅在隔离测试服务内采样，不附加日常进程。默认各采样十分钟，--quick 用于验证入口。
 import {execFile} from 'node:child_process';
+import assert from 'node:assert/strict';
 import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
 import {parseArgs} from 'node:util';
@@ -44,7 +45,13 @@ await withHost({edge:true,service:true,sampling:true},async host=>{
     await delay(seconds*1000,null,{signal:host.signal});
     const last=await sample(host.sampleProcess);
     const delta=Object.fromEntries(Object.keys(first).map(k=>[k,Math.round((last[k]-first[k])*100)/100]));
+    if(process.env.THEME_TEST_HUB==='1'){
+      assert.equal(first.hub,1,'未使用唯一持久连接');
+      assert.deepEqual([delta.hub,delta.handshakes,delta.lists],[0,0,0]);
+      assert.equal(await page.evaluate(()=>typeof window[Symbol.for('local.codex.theme.studio.sheet')]),'undefined');
+      await client.verify('theme');
+    }
     console.log(JSON.stringify({mode,seconds,delta,workingSet:last.workingSet,privateBytes:last.privateBytes}));
   }
   await client.close();
-})
+});

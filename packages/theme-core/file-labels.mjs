@@ -1,5 +1,5 @@
 /** 变更卡片与正文文件引用共用本地图标，不访问文件系统或加载外部资源。 */
-export function createFileLabels({panel=false}={}){
+export function createFileLabels({panel=false,directoryEvent=''}={}){
   const rowSelector='[class~="group/turn-diff-file-row"]';
   const {names,extensions,languages,folders,images,file,folder}=catalog();
   const maxSuffix=Math.max(...Object.keys(extensions).map(key=>key.length));
@@ -95,6 +95,7 @@ export function createFileLabels({panel=false}={}){
     }
   }
 
+  // @directory-start
   // 目录只用于显示。保留 Windows 盘符、UNC 共享和远程 POSIX 根目录，不访问磁盘。
   const absolute=s=>typeof s==='string'&&/^(?:[a-z]:[\\/]|\/|\\\\[^\\])/i.test(s);
   function resolvePath(file,dir='',cwd='',full=''){
@@ -121,24 +122,43 @@ export function createFileLabels({panel=false}={}){
   }
 
   // 原生行没有路径属性的版本，只查该按钮的上层组件，取最近的 cwd 和匹配文件名的路径。
-  function metadata(button,file){
+  function metadata(button,file,component=true){
     let cwd=button.closest('[data-cwd]')?.getAttribute('data-cwd');
     let full=button.closest('[data-file-path]')?.getAttribute('data-file-path');
+    if(!component||absolute(cwd)||absolute(full))return {cwd,full};
+    // 仅读取数据属性，避免触发组件自定义访问器。
+    const own=(o,k)=>o&&Object.getOwnPropertyDescriptor(o,k)?.value;
+    const path=value=>typeof value==='string'&&value.length<=32768&&absolute(value);
     const key=Object.keys(button).find(k=>k.startsWith('__reactFiber$'));
-    let node=key&&button[key];
-    for(let depth=0;node&&depth<48;depth++,node=node.return){
-      const p=node.memoizedProps;
+    let node=key&&own(button,key);
+    for(let depth=0;node&&depth<48;depth++,node=own(node,'return')){
+      const p=own(node,'memoizedProps');
       if(!p)continue;
-      if(!absolute(cwd)&&absolute(p.cwd))cwd=p.cwd;
+      if(!absolute(cwd)&&path(own(p,'cwd')))cwd=own(p,'cwd');
       // 上层工作区可能包含其他文件的 path，只在文件行附近采信文件元数据。
       if(depth<8&&!absolute(full)){
-        full=[p.absolutePath,p.filePath,p.path,p.file?.path,p.change?.path]
-          .find(s=>absolute(s)&&s.split(/[\\/]/).pop()===file);
+        full=[own(p,'absolutePath'),own(p,'filePath'),own(p,'path'),own(own(p,'file'),'path'),own(own(p,'change'),'path')]
+          .find(s=>path(s)&&s.split(/[\\/]/).pop()===file);
       }
       if(absolute(full)||(depth>=7&&absolute(cwd)))break;
     }
     return {cwd,full};
   }
+  function showDirectory(file,original,info){
+    const old=file.parentElement.querySelector(':scope > span[data-studio-file-dir]');
+    if(!info){old?.remove();return}
+    if(old?.title===info.path&&old.textContent===info.directory)return;
+    const dir=old??file.ownerDocument.createElement('span');
+    dir.className='text-codex-description';
+    dir.setAttribute('data-studio-file-dir','');
+    dir.textContent=info.directory;
+    dir.title=info.path;
+    if(!old){
+      if(original)original.before(dir);
+      else file.after(dir);
+    }
+  }
+  // @directory-end
 
   // 只增删标记过的装饰节点，保留原始标签和客户端处理点击、复制的逻辑。
   const marker=':is([data-studio-file-icon],[data-studio-file-dir])';
@@ -163,20 +183,12 @@ export function createFileLabels({panel=false}={}){
         file.before(makeIcon(doc,mark,href));
       }
       const original=label.querySelector(':scope > .text-codex-description:not([data-studio-file-dir])');
-      const {cwd,full}=previewRoot?{cwd:previewRoot}:metadata(file.closest('button'),name);
+      const button=file.closest('button');
+      const {cwd,full}=previewRoot?{cwd:previewRoot}:metadata(button,name,!directoryEvent);
       const info=resolvePath(name,original?.textContent.trim(),cwd,full);
-      const old=label.querySelector(':scope > [data-studio-file-dir]');
-      if(!info){old?.remove();continue}
-      if(old?.title===info.path)continue;
-      const dir=old??doc.createElement('span');
-      dir.className='text-codex-description';
-      dir.setAttribute('data-studio-file-dir','');
-      dir.textContent=info.directory;
-      dir.title=info.path;
-      if(!old){
-        if(original)original.before(dir);
-        else file.after(dir);
-      }
+      if(!info&&directoryEvent&&!previewRoot){
+        button.dispatchEvent(new Event(directoryEvent,{bubbles:true}));
+      }else showDirectory(file,original,info);
     }
   }
   // 装饰节点独立于原始路径，退出主题时直接移除，保留客户端原有文本。

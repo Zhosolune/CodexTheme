@@ -7,6 +7,7 @@ import {checkMeadowFonts} from './layout.mjs';
 import {checkConversationWidth} from './width.mjs';
 import {checkPerformance,structureMarkers} from './performance.mjs';
 import {previewUrl} from './frontend-ui.mjs';
+import {panelEvaluate,preparePanel} from './panel-context.mjs';
 
 // 只使用带有测试标记的本地预览页面。未带标记的对照页面必须始终不受服务影响。
 async function createControl(browser,folder){
@@ -76,7 +77,12 @@ export async function openClient({folder,browser,startService,port},{service,has
     }
     assert.fail('未保存内置主题 '+key);
   };
-  const color=code=>daily.waitForFunction(value=>getComputedStyle(document.documentElement).getPropertyValue('--studio-accent').trim()===value,code,{timeout:9500});
+  const color=code=>daily.waitForFunction(value=>{
+    const style=getComputedStyle(document.documentElement);
+    return style.getPropertyValue('--studio-accent').trim()===value
+      &&style.getPropertyValue('--codex-theme-ready').trim()==='1'
+      &&style.getPropertyValue('--codex-theme-mode').trim()===(value?'theme':'native');
+  },code,{timeout:9500});
   await setup();
   const {stop,verify}=await startService({fixture:service&&!hasPackage});
   await panel.waitFor({state:'attached',timeout:10000});
@@ -298,21 +304,28 @@ export async function openClient({folder,browser,startService,port},{service,has
     await chooseFont(code,4);
     await saved('tokyo-night-day',s=>s.fonts['tokyo-night-day']?.code==='googleCode');
     // 仅在隔离页面模拟未安装字体，仍由浏览器实际解码和注册随包的五个文件。
-    await daily.addInitScript(()=>{
+    const removeProbe=await preparePanel(daily,()=>{
       window.FontFace=class extends FontFace{
         constructor(name,src,opts){
           super(name,name==='Studio Probe'?'local("Missing Studio Fixture Font")':src,opts);
         }
       };
     });
-    await daily.reload();
-    await color('#006a83');
+    try{
+      await daily.reload();
+      await color('#006a83');
+      assert.equal(await panelEvaluate(daily,()=>FontFace.toString().includes('Missing Studio Fixture Font')),true,
+        '缺字夹具未进入当前面板世界');
+    }finally{await removeProbe()}
     await setup();
     assert.equal(await code.inputValue(),'googleCode');
     assert.equal(await ui.inputValue(),'inter');
     assert.equal(await body.inputValue(),'google');
     await daily.waitForFunction(()=>[...document.fonts].filter(f=>
-      f.family.startsWith('Studio ')&&f.status==='loaded').length===5,null,{timeout:30000});
+      f.family.startsWith('Studio ')&&f.status==='loaded').length===5,null,{timeout:30000}).catch(async error=>{
+        console.log('字体测试进度',await panelEvaluate(daily,()=>[...document.fonts].filter(f=>f.family.startsWith('Studio ')).map(f=>[f.family,f.status])));
+        throw error;
+      });
     await select('切至 ChatGPT 基础主题','');
     assert.equal(await daily.evaluate(()=>[...document.fonts].some(f=>f.family.startsWith('Studio '))),false);
     await saved('native');
@@ -335,7 +348,7 @@ export async function openClient({folder,browser,startService,port},{service,has
     const version=(await panel.locator('.maintenance strong').innerText()).match(/当前 v([\d.]+)/)[1];
     assert.equal(await readFile(join(dir,'ready'),'utf8'),owner+' '+version);
     // 模拟外部禁用样式，服务和面板仍在时也必须识别实际失效。
-    const disabled=value=>daily.evaluate(flag=>{
+    const disabled=value=>panelEvaluate(daily,flag=>{
       window[Symbol.for('local.codex.theme.studio.sheet')].disabled=flag;
     },value);
     await disabled(true);
@@ -417,8 +430,28 @@ export async function openClient({folder,browser,startService,port},{service,has
     assert.equal(skin.label,'草墨石砚');
     assert.equal(skin.icon,'rgb(56, 107, 75)');
     assert.equal(await icons.count(),5);
-    assert.deepEqual(await dirs.allTextContents(),['C:\\Example\\public','D:\\Repo\\tests']);
-    assert.equal(await dirs.first().getAttribute('title'),'C:\\Example\\public\\app.mjs');
+    // 在同一时点记录路径，保留原断言到组尾，让导入、安全模式与移除也能独立暴露问题。
+    const directories=await dirs.allTextContents();
+    const firstTitle=await dirs.first().getAttribute('title');
+    const eventName=await panelEvaluate(daily,()=>window[Symbol.for('local.codex.theme.studio.sheet')].directoryEvent);
+    if(process.env.THEME_TEST_HUB==='1'){
+      assert.match(eventName,/^codex-theme-file-/);
+      assert.deepEqual(await daily.evaluate(name=>{
+        const row=document.querySelector('.change-files > div').cloneNode(true);
+        const button=row.querySelector('button');
+        let reads=0;
+        button.__reactFiber$example={memoizedProps:{get cwd(){reads++;return 'C:\\ignored'}}};
+        document.body.append(row);
+        try{
+          button.dispatchEvent(new Event(name,{bubbles:true}));
+          button.__reactFiber$example={memoizedProps:{cwd:'C:\\ignored'}};
+          button.dispatchEvent(new CustomEvent(name,{bubbles:true,detail:{path:'C:\\forged'}}));
+          row.removeAttribute('class');
+          button.dispatchEvent(new Event(name,{bubbles:true}));
+          return [reads,row.querySelectorAll('[data-studio-file-dir]').length,typeof window.__codexThemeBridge];
+        }finally{row.remove()}
+      },eventName),[0,0,'undefined']);
+    }
     if(!afterWidth)await prepareWidth();
     await select('切至 ChatGPT 基础主题','');
     assert.equal(await icons.count(),0);
@@ -447,7 +480,7 @@ export async function openClient({folder,browser,startService,port},{service,has
     assert.ok(await panel.getByRole('button',{name:'检查更新'}).isDisabled());
     assert.match(await panel.getByRole('group',{name:'版本与更新'}).innerText(),/未配置在线更新源/);
     // 只在当前同步帧展示模拟发行数据，不接入下载进程。说明中的标签必须保持纯文本。
-    const updateView=await daily.evaluate(selected=>{
+    const updateView=await panelEvaluate(daily,selected=>{
       const {panel}=window[Symbol.for('local.codex.theme.studio.sheet')];
       const root=document.querySelector('[data-codex-theme-studio]').shadowRoot;
       const data={current:'1.0.0',host:'99.0.0.0',compatibility:'unknown',configured:true,auto:true,
@@ -489,6 +522,18 @@ export async function openClient({folder,browser,startService,port},{service,has
     assert.equal(await readFile(catalog,'utf8'),before);
     await select('草墨石砚','#386b4b');
     assert.equal(await locked.count(),4);
+    if(eventName)assert.equal(await daily.evaluate(name=>{
+      const row=document.querySelector('.change-files > div').cloneNode(true);
+      const button=row.querySelector('button');
+      button.__reactFiber$example={memoizedProps:{cwd:'C:\\expired'}};
+      document.body.append(row);
+      try{
+        button.dispatchEvent(new Event(name,{bubbles:true}));
+        return row.querySelectorAll('[data-studio-file-dir]').length;
+      }finally{row.remove()}
+    },eventName),0);
+    assert.deepEqual(directories,['C:\\Example\\public','D:\\Repo\\tests']);
+    assert.equal(firstTitle,'C:\\Example\\public\\app.mjs');
   }
 
   // 既能单独启动，也能接续导入和重载后的会话。

@@ -10,6 +10,31 @@ pub fn folder() -> PathBuf {
 }
 
 #[test]
+fn verified_font_chunks() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for id in ["google", "googleCode", "inter", "sarasa", "slab"] {
+        let raw = theme_core::font_bytes(&root, id).unwrap();
+        let mut rebuilt = Vec::new();
+        for chunk in raw.chunks(256 * 1024) {
+            rebuilt.extend(STANDARD.decode(STANDARD.encode(chunk)).unwrap());
+        }
+        assert_eq!(raw.len(), rebuilt.len());
+        assert!(raw == rebuilt);
+        assert!(theme_core::font_data(&root, id).unwrap() == STANDARD.encode(&raw));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fonts = dir.path().join("assets/fonts");
+    fs::create_dir_all(&fonts).unwrap();
+    let mut bytes = theme_core::font_bytes(&root, "googleCode").unwrap();
+    bytes[0] ^= 1;
+    fs::write(fonts.join("GoogleSansCode.ttf"), bytes).unwrap();
+    assert!(!theme_core::check_font(dir.path(), "googleCode"));
+    assert!(!theme_core::check_font(&root, "../googleCode"));
+    dir.close().unwrap();
+}
+
+#[test]
 fn target_filter() {
     let target = json!({"type":"page","id":"Abc_-12","url":"app://-/index.html"});
     assert!(cdp::target_allowed(&target));

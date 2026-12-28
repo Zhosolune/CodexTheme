@@ -95,6 +95,8 @@ fn open(host: &Instance, installation: u16) -> Result<WebSocket<TcpStream>> {
         .get_ref()
         .set_write_timeout(Some(WRITE))
         .map_err(|_| CONNECT)?;
+    #[cfg(test)]
+    crate::cdp::sample::HUB.fetch_add(1, Ordering::Relaxed);
     Ok(socket)
 }
 
@@ -249,12 +251,18 @@ fn pump(
             if item.deadline <= Instant::now() || !item.live.load(Ordering::Acquire) {
                 continue;
             }
+            #[cfg(test)]
+            let size = item.text.len();
             if socket.send(Message::text(item.text)).is_err() {
                 return;
             }
+            #[cfg(test)]
+            crate::cdp::sample::SENT.fetch_add(size as u64, Ordering::Relaxed);
         }
         match socket.read() {
             Ok(Message::Text(text)) => {
+                #[cfg(test)]
+                crate::cdp::sample::RECEIVED.fetch_add(text.len() as u64, Ordering::Relaxed);
                 idle = Instant::now();
                 let Ok(message) = serde_json::from_str::<Value>(&text) else {
                     return;

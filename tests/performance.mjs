@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {checkResidentCss} from './css-performance.mjs';
 import {probeBrowser} from './browser-probe.mjs';
+import {panelEvaluate} from './panel-context.mjs';
 
 export const structureMarkers=['framed','rail','menubar','icon','tools','file-label','file-icon','changes','next','reference','glyph','symbols']
   .map(key=>'[data-codex-theme-'+key+']').join(',');
@@ -220,7 +221,7 @@ export async function checkPerformance(page,port){
   try{
     assert.ok(await page.locator('[data-codex-theme-changes] [data-codex-theme-file-icon]').count()>0);
     assert.ok(await page.locator('[data-codex-theme-file-label]').count()>0);
-    const selectors=await page.evaluate(()=>Array.from(window[Symbol.for('local.codex.theme.studio.sheet')].cssRules,r=>r.cssText).join('\n'));
+    const selectors=await panelEvaluate(page,()=>Array.from(window[Symbol.for('local.codex.theme.studio.sheet')].cssRules,r=>r.cssText).join('\n'));
     checkResidentCss(selectors);
     await checkReferences(page);
     await checkSurfaces(page);

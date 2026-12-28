@@ -14,6 +14,7 @@ export function updateSheet(css,owner,custom,check) {
     if(!sheet || window[key]!==sheet) return;
     clearTimeout(sheet.timer);
     sheet.panel?.dispose();
+    sheet.stopDirectory?.();
     document.adoptedStyleSheets=document.adoptedStyleSheets.filter(s=>s!==sheet);
     delete window[key];
   };
@@ -33,6 +34,7 @@ export function updateSheet(css,owner,custom,check) {
     next.owner=owner;
     document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(s=>s!==previous),next];
     previous?.panel?.dispose();
+    previous?.stopDirectory?.();
     window[key]=next;
   }
   clearTimeout(previous?.timer);

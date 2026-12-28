@@ -1,5 +1,17 @@
 # 操作记录
 
+## 2026-12-28 22:10 · 修改 · 持久 CDP 阶段 2 验收
+
+- **完成**　按确认的范围保留变更文件行的目录补全。`apps/theme/src/service/directory.mjs`、`service/managed.rs`、`panel.mjs`、`sheet.mjs` 与 `packages/theme-core/file-labels.mjs` 将兼容逻辑限制为主文档内按行显示，释放面板时撤销。目录不传入 Rust。
+- **已测试**　`tests/service-ui.mjs` 原失败组、新路径 8 组、离线 Store、Rust 62 项、核心 25 项和 Clippy 全部通过。阶段 2 与前述未提交工作合并为一个阶段提交。下一步迁移事件与交接。
+
+## 2026-12-28 22:00 · 新增、修改 · 持久 CDP 阶段 2 进行中
+
+- **目标**　用持久控制通道承载原有面板和状态交换，保留旧路径对照。
+- **进度**　`apps/theme/src/service/managed.rs`、`service.rs`、`cdp/`、`panel.mjs`、`diagnostics.rs`、`packages/theme-core/src/lib.rs` 接入具名世界、目录分片、字体分块与计算样式探针。测试入口见 `docs/testing.md`。阶段 0、1 已分别提交为 `4558db8`、`2dfca3a`。
+- **已测试**　常规 Rust 62 项、Clippy、Node 核心 25 项、旧路径无头 8 组、新路径 width / appearance / fonts / performance、短时连接计数、离线 Store 持久连接挂载与撤销通过。
+- **阻塞**　新路径 service 组保留原断言失败。隔离世界能读取明示路径，无法读取默认世界 React 组件的工作目录。保持当前改动未提交，待确定目录补全兼容策略。详见[阶段记录](plans/v0.6.0-阶段验证记录.md)。解决后复跑新路径服务组和全量回归，再推进阶段 3。
+
 ## 2026-12-28 21:44 · 新增、修改 · 持久 CDP 阶段 1
 
 - **目标**　建立可独立验证的浏览器 Hub，保持原常驻服务路径。

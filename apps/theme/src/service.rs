@@ -6,7 +6,6 @@ use crate::{
 use crate::{catalog::Catalog, controls::Controls};
 use codex_theme::{registration, release};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
 use serde_json::Value;
 use serde_json::json;
 use std::{
@@ -18,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[cfg(test)]
+pub(crate) mod managed;
 
 const PANEL: &str = include_str!("panel.mjs");
 const STRUCTURE: &str = include_str!("structure.mjs");
@@ -182,9 +184,38 @@ fn supply_font(instance: &Instance, id: &str, owner: &str, font: &str) {
     let _ = cdp::send(instance, &[id.to_string()], request, false);
 }
 
-// 空样式仅用于建立和续期独占的样式表。预设由页面就地切换，续期不重置当前样式。
+// 开发期两条路径复用相同的面板与状态交换，单次运行只选择一个实现。
+trait Channel {
+    fn catalog(&mut self, _ids: &[String], _owner: &str, entries: Vec<&Value>) -> Result<String> {
+        Ok(format!("{BUILTINS}.concat({})", json!(entries)))
+    }
+    fn send(&mut self, ids: &[String], expression: String) -> Result<Vec<Result<Value>>>;
+    fn font(&mut self, id: &str, owner: &str, font: &str);
+}
+
+impl Channel for &Instance {
+    fn send(&mut self, ids: &[String], expression: String) -> Result<Vec<Result<Value>>> {
+        cdp::send(self, ids, expression, false)
+    }
+    fn font(&mut self, id: &str, owner: &str, font: &str) {
+        supply_font(self, id, owner, font);
+    }
+}
+
 fn apply(
-    instance: &Instance,
+    mut instance: &Instance,
+    ids: &[String],
+    owner: &str,
+    dir: &Path,
+    catalog: &mut Catalog,
+    controls: &mut Controls,
+) -> Result<bool> {
+    exchange(&mut instance, ids, owner, dir, catalog, controls)
+}
+
+// 空样式仅用于建立和续期独占的样式表。预设由页面就地切换，续期不重置当前样式。
+fn exchange(
+    channel: &mut impl Channel,
     ids: &[String],
     owner: &str,
     dir: &Path,
@@ -212,7 +243,7 @@ fn apply(
         catalog.revision,
         json!(selected)
     );
-    let mut replies = cdp::send(instance, ids, request, false)?;
+    let mut replies = channel.send(ids, request)?;
     // 只为新窗口和重载后的页面发送完整主题，常规轮询不重复传输 CSS。
     let missing: Vec<_> = ids
         .iter()
@@ -227,17 +258,18 @@ fn apply(
         let reply_tracker = REPLIES.replacen("export function", "function", 1);
         let gallery = GALLERY.replacen("export function", "function", 1);
         let typography = theme_core::TYPOGRAPHY.replacen("export function", "function", 1);
+        let entries = channel.catalog(&missing, owner, catalog.entries())?;
         let install = format!(
             "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
             if(sheet?.owner!=={})return null;
-            if(!sheet.panel)({panel})(sheet,{BUILTINS}.concat({}),{gallery},{typography},{labels},{structure},{reply_tracker},{});
+            if(!sheet.panel)({panel})(sheet,{entries},{gallery},{typography},{labels},{structure},{reply_tracker},{});
+            delete sheet.catalogParts;
             return sheet.panel.refresh({},{settings});}})()",
             json!(owner),
-            json!(catalog.entries()),
             catalog.revision,
             json!(selected)
         );
-        replies.extend(cdp::send(instance, &missing, install, false)?);
+        replies.extend(channel.send(&missing, install)?);
     }
     let mut active = false;
     let mut opened = false;
@@ -298,7 +330,7 @@ fn apply(
                 json!(owner),
                 response
             );
-            let _ = cdp::send(instance, std::slice::from_ref(page), ack, false);
+            let _ = channel.send(std::slice::from_ref(page), ack);
         }
     }
     if choice != selected {
@@ -306,7 +338,7 @@ fn apply(
         storage::atomic_write(&dir.join("choice"), &bytes).map_err(|_| "保存主题选择失败")?;
     }
     for (page, font) in &fonts {
-        supply_font(instance, page, owner, font);
+        channel.font(page, owner, font);
     }
     if active {
         Ok(opened || changed || !fonts.is_empty())
@@ -318,7 +350,17 @@ fn apply(
 /// 仅列举本服务允许操作的窗口，诊断与注入共用筛选规则。
 pub(crate) fn pages(instance: &Instance) -> Result<Vec<String>> {
     #[cfg(test)]
-    let fixture = std::env::var("STUDIO_EDGE_PID")
+    let fixture = fixture_url(instance);
+    cdp::targets(
+        instance,
+        #[cfg(test)]
+        fixture.as_deref(),
+    )
+}
+
+#[cfg(test)]
+fn fixture_url(instance: &Instance) -> Option<String> {
+    std::env::var("STUDIO_EDGE_PID")
         .ok()
         .filter(|p| p == &instance.pid.to_string())
         .map(|_| {
@@ -327,12 +369,7 @@ pub(crate) fn pages(instance: &Instance) -> Result<Vec<String>> {
                 .canonicalize()
                 .unwrap();
             format!("{}?target=main", url::Url::from_file_path(path).unwrap())
-        });
-    cdp::targets(
-        instance,
-        #[cfg(test)]
-        fixture.as_deref(),
-    )
+        })
 }
 
 fn clear(instance: &Instance, owner: &str) {
@@ -435,6 +472,12 @@ pub fn run(folder: &Path) -> Result<()> {
     #[cfg(not(test))]
     let fixture: Option<Instance> = None;
     let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
+    #[cfg(test)]
+    if let Some(edge) = fixture.as_ref()
+        && std::env::var("THEME_TEST_HUB").as_deref() == Ok("1")
+    {
+        return managed::run(edge, &dir, installation);
+    }
     let mut upgrade = fixture.is_none() && !registration::migrated(&dir, installation);
     let mut watch = if fixture.is_none() && !health && dir.join("start-menu").is_file() {
         LaunchWatch::start(&dir, installation).ok()

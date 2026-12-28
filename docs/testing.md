@@ -71,6 +71,12 @@
 
 连接计数只覆盖测试服务的页面枚举和控制请求，字节数为 WebSocket 应用载荷，不含 HTTP、帧头、独立诊断进程及自动化。字体试验使用 Node 驱动，每批传输后模拟一次续期与颜色更新，抽样驱动工作集、渲染器 JS 堆和底层缓冲。服务 CPU、实际进程峰值和双窗控制延迟须在正式 Rust 路径另测。原生清单验证仅在有独立测试身份和固定无敏感任务时执行。
 
+## 持久 CDP 开发路径
+
+- 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService cdp::hub` 验证回环模拟服务器。测试需要查询本机监听表的权限。
+- Edge 默认沿用对照路径。将当前测试进程的 `THEME_TEST_HUB` 设为 `1` 后，分别运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 与 `node tests/connection-baseline.mjs --quick`。结束后恢复环境变量。仅测试构建和本次启动器创建的独立实例接受此选择。短时采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。
+- 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_hub -- --ignored --nocapture` 验证离线 Store。首次核实进程、包身份、监听和文档后，正式挂载和撤销均走 Hub，诊断使用独立只读连接。
+
 ## 环境与排查
 
 - 需要 Windows、Node.js 24 或更高版本、Playwright 和本机 Edge。优先读 `PLAYWRIGHT_PATH` 指向的 Playwright 模块，否则尝试项目依赖及 Codex 自带运行时。

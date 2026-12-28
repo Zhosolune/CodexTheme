@@ -73,6 +73,7 @@ enum Scenario {
     Port,
     Updater,
     StageZero,
+    Hub,
 }
 
 // 子进程加入独立作业前保持挂起，测试异常时关闭作业句柄也会回收本轮的进程树。
@@ -221,6 +222,10 @@ fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
         .filter(|v| matches!(v, Ok(serde_json::Value::Bool(true))))
         .count();
         if pages > 0 {
+            if scenario == Scenario::Hub {
+                active = Some(client);
+                break;
+            }
             // 首次导航后应用可能重载，按常驻服务的行为重取目标，直至实际样式生效。
             if crate::service::check_store_theme(&client, root, &owner, INSTALLATION).is_err() {
                 continue;
@@ -231,6 +236,16 @@ fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
         }
     }
     let client = active.expect("独立窗口未能通过正式主题验证");
+    if scenario == Scenario::Hub {
+        crate::service::managed::verify_store(client, root, &owner, INSTALLATION).unwrap();
+        drop(job);
+        // SAFETY: 只等待本轮作业内的独立进程。
+        unsafe {
+            WaitForSingleObject(process.as_raw_handle(), 3000);
+        }
+        assert!(verified && pages > 0);
+        return;
+    }
     if scenario == Scenario::StageZero {
         test_worlds(&client, root, &owner, INSTALLATION, &host.version);
     }
@@ -296,6 +311,12 @@ fn isolated_store_port() {
 #[ignore = "仅在本轮离线独立 Store 文档复跑阶段 0 合成回放"]
 fn isolated_store_stage_zero() {
     isolated(Scenario::StageZero);
+}
+
+#[test]
+#[ignore = "仅在离线独立桌面通过 Rust Hub 挂载与撤销正式主题"]
+fn isolated_store_hub() {
+    isolated(Scenario::Hub);
 }
 
 // 只把本轮核验过的端口、目标与归属经匿名管道交给测试驱动。长时计量期间维持原服务续期。
