@@ -1,5 +1,12 @@
 # 操作记录
 
+## 2026-12-28 23:12 · 重构、修改、新增 · v0.6.0 正式切换与本地交付
+
+- 目标与变更　`apps/theme/src/service.rs`、`apps/theme/src/service/`、`apps/theme/src/cdp/`、`apps/theme/src/panel.mjs`、`apps/theme/src/sheet.mjs` 移除旧常驻轮询和开发选择开关，统一使用持久连接。保留启动监听、独立诊断和受限的目录补全，改进续期、交互调度与大字体读取，避免高频控制阻塞分块。
+- 已测试　`apps/theme/src/tests/dynamic_port.rs`、`apps/theme/src/deployment.rs`、`tests/` 覆盖离线 Store、短连接诊断、双窗、冻结与回收、首帧、合成卡片、真实包升级、模拟验活超时、回退和离线修复。Rust 64 项、Node 25 项、Clippy、格式、全量及桌面各 8 组通过。外观与空闲各 10 分钟无周期枚举和重复握手。双窗曾有一次超时，补充失败采样后三轮共 300 次通过。
+- 交付　`Cargo.toml`、`Cargo.lock`、`README.md`、`docs/testing.md`、`docs/版本更新记录.md` 已同步。x64 交付文件位于 `dist/`，保留旧版于 `dist/v0.5.0/`。详见 [阶段验证记录](plans/v0.6.0-阶段验证记录.md)。
+- 待测试　暂缓对外发布。需在独立登录用户下验证联动与实际升级，补整机唤醒、半开连接、多轮资源对照与多窗导入。真实任务卡片链路缺独立测试身份，保持试验范围。
+
 ## 2026-12-28 22:25 · 新增、修改 · 阶段 4 首帧预注与撤销
 
 - **实现**　`apps/theme/src/preload.mjs`、`sheet.mjs`、`service/managed.rs`、`cdp/hub.rs` 和 `packages/theme-core/src/theme.rs` 维护按会话生效的最小配色脚本与单表接管，保留增量主题边界。

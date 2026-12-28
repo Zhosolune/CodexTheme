@@ -60,7 +60,15 @@ async function measure(host){
       await button.waitFor({state:'visible'});
       const start=performance.now();
       await button.click({timeout:5000});
-      const [a,b]=await Promise.all([color(accent),disk(id)]);
+      const [a,b]=await Promise.all([color(accent),disk(id)]).catch(async error=>{
+        const status=await Promise.all([first,second].map(p=>p.evaluate(()=>{
+          const css=getComputedStyle(document.documentElement);
+          return ['--codex-theme-ready','--codex-theme-mode','--studio-accent'].map(k=>css.getPropertyValue(k).trim());
+        })));
+        console.log('双窗采样失败',JSON.stringify({i,id,status,disk:JSON.parse(await readFile(path,'utf8')).choice,
+          saveError:await panel.getByText(/保存失败/).count()}));
+        throw error;
+      });
       if(i>=4){remote.push(a-start);saved.push(b-start)}
     }
     await client.verify('theme',2);

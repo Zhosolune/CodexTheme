@@ -14,7 +14,8 @@ use tungstenite::{
 };
 
 const HANDSHAKE: Duration = Duration::from_secs(2);
-const READ: Duration = Duration::from_millis(25);
+const READ: Duration = Duration::from_millis(100);
+const ACTIVE_READ: Duration = Duration::from_millis(2);
 const WRITE: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(8);
 const PONG: Duration = Duration::from_secs(4);
@@ -233,6 +234,7 @@ fn pump(
     let bytes = Arc::default();
     let mut idle = Instant::now();
     let mut ping = None::<Instant>;
+    let mut read = READ;
     while !stop.load(Ordering::Acquire) {
         // 无窗口时也保留发现连接。只在持续无入站消息时探测半开连接。
         if ping.is_some_and(|t| t.elapsed() >= PONG) {
@@ -258,6 +260,18 @@ fn pump(
             }
             #[cfg(test)]
             crate::cdp::sample::SENT.fetch_add(size as u64, Ordering::Relaxed);
+        }
+        // 连续应答间尽快接收服务线程的下一条指令。静默后延长等待，入站消息仍立即唤醒。
+        let timeout = if idle.elapsed() < Duration::from_millis(32) {
+            ACTIVE_READ
+        } else {
+            READ
+        };
+        if timeout != read {
+            if socket.get_ref().set_read_timeout(Some(timeout)).is_err() {
+                return;
+            }
+            read = timeout;
         }
         match socket.read() {
             Ok(Message::Text(text)) => {

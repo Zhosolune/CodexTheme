@@ -9,8 +9,6 @@ use tungstenite::{Message, client};
 
 use crate::{Result, windows::Instance};
 
-// 阶段 1 只在测试构建中验证持久通道，旧服务仍独立运行。
-#[cfg(test)]
 pub(crate) mod hub;
 
 const SHEET: &str = include_str!("sheet.mjs");

@@ -434,7 +434,7 @@ export async function openClient({folder,browser,startService,port},{service,has
     const directories=await dirs.allTextContents();
     const firstTitle=await dirs.first().getAttribute('title');
     const eventName=await panelEvaluate(daily,()=>window[Symbol.for('local.codex.theme.studio.sheet')].directoryEvent);
-    if(process.env.THEME_TEST_HUB==='1'){
+    {
       assert.match(eventName,/^codex-theme-file-/);
       assert.deepEqual(await daily.evaluate(name=>{
         const row=document.querySelector('.change-files > div').cloneNode(true);

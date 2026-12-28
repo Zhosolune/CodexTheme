@@ -14,6 +14,14 @@ fn valid(value: &str) -> bool {
 }
 
 impl Owners {
+    #[cfg(test)]
+    pub(super) fn test(installation: u16, current: &str) -> Self {
+        Self {
+            installation,
+            current: current.into(),
+            previous: vec![],
+        }
+    }
     pub fn begin(dir: &Path, installation: u16) -> Result<Self> {
         if installation == 0
             || fs::read_to_string(dir.join("enabled")).ok().as_deref()

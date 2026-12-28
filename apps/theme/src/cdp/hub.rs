@@ -24,6 +24,7 @@ const REQUEST: Duration = Duration::from_secs(4);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// 连接失败后回收旧线程并退避。每次重试重新调用实例发现，不缓存端口。
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Link {
     pub(crate) active: Option<Hub>,
@@ -31,6 +32,7 @@ pub(crate) struct Link {
     failures: u32,
 }
 
+#[cfg(test)]
 impl Link {
     pub(crate) fn poll(
         &mut self,

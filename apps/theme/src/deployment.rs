@@ -657,13 +657,10 @@ mod tests {
 mod delivery {
     use super::*;
 
-    // 用真实文件大小检验快照上限与同版修复，使用模拟注册器，不启动发行版程序。
-    #[test]
-    #[ignore = "需要先执行 scripts/package.ps1"]
-    fn verify_delivery_backup() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // 只解析测试交付物的数据区，不执行旧安装器。
+    fn delivery(folder: &Path) -> Bundle {
         let image =
-            fs::read(root.join(format!("dist/CodexTheme-Setup-{}.exe", release::ARCH))).unwrap();
+            fs::read(folder.join(format!("CodexTheme-Setup-{}.exe", release::ARCH))).unwrap();
         let start = image
             .windows(30 + SERVICE.len())
             .position(|v| v.starts_with(b"PK\x03\x04") && v.ends_with(SERVICE.as_bytes()))
@@ -674,7 +671,94 @@ mod delivery {
             .unwrap()
             + start
             + 22;
-        let bundle = Bundle::embedded(&image[start..end]).unwrap();
+        let mut bundle = Bundle::embedded(&image[start..end]).unwrap();
+        let mut archive = ZipArchive::new(
+            fs::File::open(folder.join(format!("CodexTheme-Update-{}.zip", release::ARCH)))
+                .unwrap(),
+        )
+        .unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+        for (name, bytes) in &bundle.files {
+            assert_eq!(
+                manifest["files"][name],
+                release::digest(bytes),
+                "{name} 摘要不匹配"
+            );
+        }
+        bundle.version = Some(manifest["version"].as_str().unwrap().to_owned());
+        bundle
+    }
+
+    // 在临时目录走真实快照、原子替换与回退，仅模拟最后的注册和超时。
+    #[test]
+    #[ignore = "需要 dist/v0.5.0 和 dist 下两套实际发行文件"]
+    fn isolated_delivery_upgrade() {
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+        let old = delivery(&dist.join("v0.5.0"));
+        let new = delivery(&dist);
+        assert_eq!(old.version(), Some("0.5.0"));
+        assert_eq!(new.version(), Some(release::CURRENT));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let guard = lock(root).unwrap();
+        let run = |b: &Bundle, rollback| install(root, b, false, rollback, |_, _| Ok(()));
+        run(&old, false).unwrap();
+        let personal = root.join(".local/resident/choice");
+        fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        fs::write(&personal, b"fixture").unwrap();
+        assert!(
+            install(root, &new, false, false, |_, _| Err("模拟验活超时".into()))
+                .unwrap_err()
+                .contains("模拟验活超时")
+        );
+        assert_eq!(installed_version(root), old.version);
+        assert_eq!(fs::read(root.join(SERVICE)).unwrap(), old.files[SERVICE]);
+        run(&new, false).unwrap();
+        let backup = previous(root, false).unwrap();
+        assert!(backup.files == old.files);
+        run(&backup, true).unwrap();
+        assert_eq!(installed_version(root), old.version);
+        assert!(previous(root, false).is_err());
+        for name in FILES {
+            assert!(fs::read(root.join(name)).unwrap() == old.files[name])
+        }
+        run(&new, false).unwrap();
+        fs::remove_file(root.join(".local").join(BACKUP)).unwrap();
+        fs::remove_file(root.join(SERVICE)).unwrap();
+        let repair = Bundle::local_repair(root).unwrap();
+        run(&repair, false).unwrap();
+        assert!(fs::read(root.join(SERVICE)).unwrap() == new.files[SERVICE]);
+        run(&new.select(Mode::ServiceOnly).unwrap(), false).unwrap();
+        assert_eq!(Mode::read(root).unwrap(), Some(Mode::ServiceOnly));
+        assert!(!root.join(MANAGER).exists());
+        run(&delivery(&dist), false).unwrap();
+        assert_eq!(Mode::read(root).unwrap(), Some(Mode::Full));
+        assert_eq!(fs::read(&personal).unwrap(), b"fixture");
+        drop(guard);
+        tmp.close().unwrap();
+    }
+
+    // 用真实文件大小检验快照上限与同版修复，使用模拟注册器，不启动发行版程序。
+    #[test]
+    #[ignore = "需要先执行 scripts/package.ps1"]
+    fn verify_delivery_backup() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+        let bundle = delivery(&root);
+        assert_eq!(bundle.version(), Some(release::CURRENT));
+        // 检查安装器内的发行服务，防止试验脚本或开发期开关随包交付。
+        let image = String::from_utf8_lossy(&bundle.files[SERVICE]);
+        assert!(image.contains("__codexThemeBridge"));
+        for marker in [
+            "turn/plan/updated",
+            "mcp-notification",
+            "CodexThemeReplay",
+            "__themePilot",
+            "THEME_TEST_HUB",
+            "THEME_TEST_SAMPLE",
+        ] {
+            assert!(!image.contains(marker), "发现试验标识 {marker}");
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let guard = lock(root).unwrap();

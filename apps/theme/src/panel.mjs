@@ -1,7 +1,7 @@
 /** 在外观页挂载主题与字体面板，保留官方控件的 DOM 和事件树。 */
 export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,createReplyTracker,revision) {
   const fileLabels=createFileLabels({panel:true,directoryEvent:sheet.directoryEvent});
-  let pending=null,current=null;
+  let current=null;
   const host=document.createElement('div');
   host.setAttribute('data-codex-theme-studio','appearance');
   host.style.cssText='display:block;width:100%;min-width:0;flex-shrink:0;grid-column:1/-1;container-type:inline-size;padding-block:4px 12px';
@@ -166,8 +166,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   const cancel=()=>{feedback.replaceChildren();add.disabled=false};
   function send(op){
     if(disposed)return;
-    if(sheet.channel)post({type:'Library',op});
-    else request=op;
+    post({type:'Library',op});
     add.disabled=true;
     feedback.textContent='正在处理主题包…';
   }
@@ -228,7 +227,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   function maintain(maintenance,values={}){
     if(request)return;
     request={maintenance,...values};
-    if(sheet.channel)post({type:'Maintenance',op:request});
+    post({type:'Maintenance',op:request});
     // 请求处理结束后状态可能与上次完全相同，避免留下过期的进度文案。
     if(maintenance==='update')notice.textContent='正在准备更新…';
   }
@@ -378,17 +377,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       new FontFace('Studio Probe','local("'+faces[id][0]+'")').load().catch(()=>{
         if(!disposed&&current?.choice!=='native'&&!loaded.has(id)){
           waiting.add(id);
-          if(sheet.channel)post({type:'Font',id});
+          post({type:'Font',id});
         }
       });
     }
-  }
-  function receiveFont(id,base64){
-    if(!waiting.delete(id)||!base64||disposed||current.choice==='native')return;
-    try{
-      const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(base64):Uint8Array.from(atob(base64),c=>c.charCodeAt(0));
-      loadFace(id,bytes);
-    }catch{/* 缺失或不兼容时继续使用字体栈中的本机备选。 */}
   }
   function loadFace(id,bytes){
     const [,family,weight]=faces[id];
@@ -460,8 +452,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   }
   function commit(next,op){
     apply(next);
-    if(sheet.channel)post(op);
-    else pending={selection:next,time:Date.now()};
+    post(op);
   }
   // 确认和快照相互独立。尚有后续预览时先记住最新权威值，避免旧确认造成闪回。
   function snapshot(message){
@@ -515,16 +506,13 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   const readyMarker=':root{--codex-theme-ready:1;--codex-theme-owner:ct-'+sheet.owner+'}';
   function refresh(selected,info){
     showMaintenance(info);
-    const change={...pending,request};
-    request=pending=null;
-    if(!change.selection&&JSON.stringify(current)!==JSON.stringify(selected))apply(selected);
+    if(JSON.stringify(current)!==JSON.stringify(selected))apply(selected);
     // 首次连接可能已在外观页。后续挂载由设置节点变化驱动，保活不再扫描文档。
     if(!mountedOnce){
       mount();
       sheet.insertRule(readyMarker,sheet.cssRules.length);
       mountedOnce=true;
     }
-    return {active:true,open:host.isConnected,font:waiting.values().next().value,...change};
   }
 
   // 只锁定当前外观页中会与主题冲突的行。inert 同时阻止鼠标和键盘操作，不修改宿主的配置值。
@@ -587,7 +575,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   observer.observe(document.body,{childList:true,subtree:true,attributeOldValue:true,attributeFilter:[
     'data-settings-panel','data-settings-page','data-settings-search-entry','data-testid'
   ]});
-  sheet.panel={refresh,receiveFont,fontBlock,revision,respond,snapshot,dispose(){
+  sheet.panel={refresh,fontBlock,revision,respond,snapshot,dispose(){
     disposed=true;
     outstanding.clear();
     sheet.stopDirectory?.();

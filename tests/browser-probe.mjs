@@ -222,7 +222,7 @@ export async function probeBrowser({port,id,fixture,benchmark=false,storeOwner,f
   try{
     if(!fixture){
       assert.match(storeOwner,/^[0-9a-f-]{36}$/);
-      assert.equal(await session.evaluate(`window[Symbol.for("local.codex.theme.studio.sheet")]?.owner===${JSON.stringify(storeOwner)}`,false),true,
+      assert.equal(await session.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--codex-theme-owner').trim()===${JSON.stringify('ct-'+storeOwner)}`,false),true,
         '未核实本轮独立 Store 实例的主题归属');
     }
     await verifyStyles(session,key);

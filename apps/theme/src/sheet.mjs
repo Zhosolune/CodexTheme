@@ -39,6 +39,12 @@ export function updateSheet(css,owner,custom,check) {
   }
   clearTimeout(previous?.timer);
   delete next.preview;
-  next.timer=setTimeout(()=>remove(next),20000);
+  next.renew=()=>{
+    if(window[key]!==next||next.disabled||!document.adoptedStyleSheets.includes(next))return false;
+    clearTimeout(next.timer);
+    next.timer=setTimeout(()=>remove(next),20000);
+    return true;
+  };
+  next.renew();
   return {active:true};
 }

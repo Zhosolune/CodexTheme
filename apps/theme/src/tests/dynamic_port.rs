@@ -222,39 +222,25 @@ fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
         .filter(|v| matches!(v, Ok(serde_json::Value::Bool(true))))
         .count();
         if pages > 0 {
-            if scenario == Scenario::Hub {
-                active = Some(client);
-                break;
-            }
-            // 首次导航后应用可能重载，按常驻服务的行为重取目标，直至实际样式生效。
-            if crate::service::check_store_theme(&client, root, &owner, INSTALLATION).is_err() {
-                continue;
-            }
-            eprintln!("正式样式验证通过 · {pages} 个应用窗口 · theme");
             active = Some(client);
             break;
         }
     }
-    let client = active.expect("独立窗口未能通过正式主题验证");
-    if scenario == Scenario::Hub {
-        crate::service::managed::verify_store(client, root, &owner, INSTALLATION).unwrap();
-        drop(job);
-        // SAFETY: 只等待本轮作业内的独立进程。
-        unsafe {
-            WaitForSingleObject(process.as_raw_handle(), 3000);
-        }
-        assert!(verified && pages > 0);
-        return;
-    }
+    let client = active.expect("独立窗口未就绪");
+    let dir = root.join("resident");
+    let mut harness =
+        crate::service::managed::Harness::new(client, &dir, &owner, INSTALLATION).unwrap();
+    harness.verify_theme().unwrap();
+    eprintln!("正式样式验证通过 · {pages} 个应用窗口 · theme");
     if scenario == Scenario::StageZero {
-        test_worlds(&client, root, &owner, INSTALLATION, &host.version);
+        test_worlds(&mut harness, &owner, &host.version);
     }
     if online {
         let mut previous = Vec::new();
         let mut renewal = Instant::now();
         loop {
             if renewal.elapsed() >= Duration::from_secs(3) {
-                crate::service::check_store_theme(&client, root, &owner, INSTALLATION).unwrap();
+                harness.verify_theme().unwrap();
                 renewal = Instant::now();
             }
             let mut events = Vec::new();
@@ -285,10 +271,9 @@ fn probe(host: &windows::Installation, root: &Path, scenario: Scenario) {
             );
         }
     }
-    assert!(client.packaged(&host.exe));
-    crate::service::check_store_theme(&client, root, &owner, INSTALLATION).unwrap();
-    let ids = crate::service::pages(&client).unwrap();
-    cdp::send(&client, &ids, cdp::restore(&owner), false).unwrap();
+    assert!(harness.host().packaged(&host.exe));
+    harness.verify_theme().unwrap();
+    harness.close().unwrap();
     drop(job);
     // SAFETY: 等待本轮进程释放临时目录，禁止按进程名清理。
     unsafe {
@@ -320,17 +305,13 @@ fn isolated_store_hub() {
 }
 
 // 只把本轮核验过的端口、目标与归属经匿名管道交给测试驱动。长时计量期间维持原服务续期。
-fn test_worlds(
-    client: &windows::Instance,
-    root: &Path,
-    owner: &str,
-    installation: u16,
-    version: &str,
-) {
+fn test_worlds(harness: &mut crate::service::managed::Harness<'_>, owner: &str, version: &str) {
     use std::io::Write;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let client = harness.host();
+    let port = client.port;
     let ids = crate::service::pages(client).unwrap();
     assert_eq!(ids.len(), 1, "阶段 0 仅接受唯一的独立窗口");
     let mut driver = Command::new("node");
@@ -347,7 +328,8 @@ fn test_worlds(
     }
     let mut child = driver.spawn().unwrap();
     let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let input = serde_json::json!({"port":client.port,"id":ids[0],"storeOwner":owner,"hostVersion":version});
+        let input =
+            serde_json::json!({"port":port,"id":ids[0],"storeOwner":owner,"hostVersion":version});
         child
             .stdin
             .take()
@@ -363,7 +345,7 @@ fn test_worlds(
             }
             assert!(start.elapsed() < Duration::from_secs(180), "测试驱动超时");
             if renewal.elapsed() >= Duration::from_secs(3) {
-                crate::service::check_store_theme(client, root, owner, installation).unwrap();
+                harness.verify_theme().unwrap();
                 renewal = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(100));

@@ -18,11 +18,8 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(test)]
 mod bridge;
-#[cfg(test)]
 mod handoff;
-#[cfg(test)]
 pub(crate) mod managed;
 
 const PANEL: &str = include_str!("panel.mjs");
@@ -167,191 +164,33 @@ fn selection(dir: &Path, catalog: &Catalog) -> Selection {
     }
 }
 
-fn font_data(id: &str) -> Option<String> {
-    #[cfg(test)]
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    #[cfg(not(test))]
-    let root = std::env::current_exe().ok()?.parent()?.to_owned();
-    theme_core::font_data(&root, id)
-}
-
-// 每次只向请求该字体的受管窗口发一份资源。本机字体可用时不传输任何字节。
-fn supply_font(instance: &Instance, id: &str, owner: &str, font: &str) {
-    let data = font_data(font);
-    let request = format!(
+// 仅首次挂载或目录变化时下发完整面板和主题。续期不读取配置。
+fn panel_source(
+    entries: &str,
+    owner: &str,
+    revision: u64,
+    selected: &Selection,
+    settings: &Value,
+) -> String {
+    let labels = FILE_LABELS.replacen("export function", "function", 1);
+    let panel = PANEL.replacen("export function", "function", 1);
+    let structure = STRUCTURE.replacen("export function", "function", 1);
+    let replies = REPLIES.replacen("export function", "function", 1);
+    let gallery = GALLERY.replacen("export function", "function", 1);
+    let typography = theme_core::TYPOGRAPHY.replacen("export function", "function", 1);
+    format!(
         "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
-        if(sheet?.owner==={})sheet.panel?.receiveFont({},{});}})()",
+        if(sheet?.owner!=={}||sheet.panel||!sheet.channel)return false;
+        ({panel})(sheet,{entries},{gallery},{typography},{labels},{structure},{replies},{revision});
+        delete sheet.catalogParts;
+        sheet.panel.refresh({},{settings});
+        return true;}})()",
         json!(owner),
-        json!(font),
-        json!(data)
-    );
-    let _ = cdp::send(instance, &[id.to_string()], request, false);
-}
-
-// 开发期两条路径复用相同的面板与状态交换，单次运行只选择一个实现。
-trait Channel {
-    fn catalog(&mut self, _ids: &[String], _owner: &str, entries: Vec<&Value>) -> Result<String> {
-        Ok(format!("{BUILTINS}.concat({})", json!(entries)))
-    }
-    fn send(&mut self, ids: &[String], expression: String) -> Result<Vec<Result<Value>>>;
-    fn font(&mut self, id: &str, owner: &str, font: &str);
-}
-
-impl Channel for &Instance {
-    fn send(&mut self, ids: &[String], expression: String) -> Result<Vec<Result<Value>>> {
-        cdp::send(self, ids, expression, false)
-    }
-    fn font(&mut self, id: &str, owner: &str, font: &str) {
-        supply_font(self, id, owner, font);
-    }
-}
-
-fn apply(
-    mut instance: &Instance,
-    ids: &[String],
-    owner: &str,
-    dir: &Path,
-    catalog: &mut Catalog,
-    controls: &mut Controls,
-) -> Result<bool> {
-    exchange(&mut instance, ids, owner, dir, catalog, controls)
-}
-
-// 空样式仅用于建立和续期独占的样式表。预设由页面就地切换，续期不重置当前样式。
-fn exchange(
-    channel: &mut impl Channel,
-    ids: &[String],
-    owner: &str,
-    dir: &Path,
-    catalog: &mut Catalog,
-    controls: &mut Controls,
-) -> Result<bool> {
-    // 安全模式绕过个人配置解析，始终展示未定制的官方外观。
-    let selected = if controls.safe {
-        Selection {
-            choice: "native".into(),
-            last: "4".into(),
-            fonts: BTreeMap::new(),
-            conversation_width: ConversationWidth::default(),
-        }
-    } else {
-        selection(dir, catalog)
-    };
-    let settings = controls.view(dir);
-    let update = cdp::expression(owner);
-    let request = format!(
-        "(()=>{{const result={update};if(!result?.active)return result;
-        const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
-        if(sheet.panel&&sheet.panel.revision!=={}){{sheet.panel.dispose();delete sheet.panel;}}
-        return sheet.panel?.refresh({},{settings})??{{missing:true}};}})()",
-        catalog.revision,
         json!(selected)
-    );
-    let mut replies = channel.send(ids, request)?;
-    // 只为新窗口和重载后的页面发送完整主题，常规轮询不重复传输 CSS。
-    let missing: Vec<_> = ids
-        .iter()
-        .zip(&replies)
-        .filter(|(_, item)| item.as_ref().is_ok_and(|v| v["missing"] == true))
-        .map(|(id, _)| id.clone())
-        .collect();
-    if !missing.is_empty() {
-        let labels = FILE_LABELS.replacen("export function", "function", 1);
-        let panel = PANEL.replacen("export function", "function", 1);
-        let structure = STRUCTURE.replacen("export function", "function", 1);
-        let reply_tracker = REPLIES.replacen("export function", "function", 1);
-        let gallery = GALLERY.replacen("export function", "function", 1);
-        let typography = theme_core::TYPOGRAPHY.replacen("export function", "function", 1);
-        let entries = channel.catalog(&missing, owner, catalog.entries())?;
-        let install = format!(
-            "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
-            if(sheet?.owner!=={})return null;
-            if(!sheet.panel)({panel})(sheet,{entries},{gallery},{typography},{labels},{structure},{reply_tracker},{});
-            delete sheet.catalogParts;
-            return sheet.panel.refresh({},{settings});}})()",
-            json!(owner),
-            catalog.revision,
-            json!(selected)
-        );
-        replies.extend(channel.send(&missing, install)?);
-    }
-    let mut active = false;
-    let mut opened = false;
-    let mut latest = None;
-    let mut fonts = vec![];
-    let mut requests = vec![];
-    for (page, result) in ids.iter().chain(&missing).zip(replies) {
-        let Ok(result) = result else { continue };
-        if result["request"].is_object() {
-            requests.push((page, result["request"].clone()))
-        }
-        active |= result["active"] == true;
-        if controls.safe {
-            continue;
-        }
-        if let Some(font) = result["font"].as_str().filter(|s| s.len() < 20) {
-            fonts.push((page, font.to_owned()));
-        }
-        opened |= result["open"] == true;
-        if let Some(value) = result.get("selection")
-            && let Ok(choice) = serde_json::from_value::<Selection>(value.clone())
-            && choice.valid(catalog)
-        {
-            let time = result["time"].as_u64().unwrap_or_default();
-            if latest.as_ref().is_none_or(|(last, _)| time > *last) {
-                latest = Some((time, choice));
-            }
-        }
-    }
-    let changed = latest.is_some() || !requests.is_empty();
-    let mut choice = latest
-        .map(|(_, choice)| choice)
-        .unwrap_or_else(|| selected.clone());
-    for (page, op) in requests {
-        if op.get("maintenance").is_some() {
-            controls.request(dir, &op);
-            continue;
-        }
-        if controls.safe {
-            continue;
-        }
-        let response = catalog
-            .request(page, &op)
-            .unwrap_or_else(|e| json!({"error":e}));
-        if let Some(id) = response["installed"].as_str() {
-            choice.choice = id.to_owned();
-            choice.last = id.to_owned();
-        } else if let Some(id) = response["removed"].as_str() {
-            choice.fonts.remove(id);
-            if choice.last == id {
-                choice.choice = "native".into();
-                choice.last = "4".into()
-            }
-        } else {
-            // 页面只拿到可读元数据及一次性确认编号。
-            let ack = format!(
-                "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(s?.owner==={})s.panel?.respond({});}})()",
-                json!(owner),
-                response
-            );
-            let _ = channel.send(std::slice::from_ref(page), ack);
-        }
-    }
-    if choice != selected {
-        let bytes = serde_json::to_vec(&choice).map_err(|_| "主题选项无效")?;
-        storage::atomic_write(&dir.join("choice"), &bytes).map_err(|_| "保存主题选择失败")?;
-    }
-    for (page, font) in &fonts {
-        channel.font(page, owner, font);
-    }
-    if active {
-        Ok(opened || changed || !fonts.is_empty())
-    } else {
-        Err("等待应用页面就绪".into())
-    }
+    )
 }
 
-/// 仅列举本服务允许操作的窗口，诊断与注入共用筛选规则。
+/// 独立诊断枚举当前受管窗口。常驻连接使用目标事件。
 pub(crate) fn pages(instance: &Instance) -> Result<Vec<String>> {
     #[cfg(test)]
     let fixture = fixture_url(instance);
@@ -376,10 +215,9 @@ fn fixture_url(instance: &Instance) -> Option<String> {
         })
 }
 
-fn clear(instance: &Instance, owner: &str) {
-    if let Ok(ids) = pages(instance) {
-        let _ = cdp::send(instance, &ids, cdp::restore(owner), false);
-    }
+#[cfg(not(test))]
+fn fixture_url(_: &Instance) -> Option<String> {
+    None
 }
 
 fn lock(dir: &Path, name: &str) -> Result<fs::File> {
@@ -475,190 +313,7 @@ pub fn run(folder: &Path) -> Result<()> {
         .transpose()?;
     #[cfg(not(test))]
     let fixture: Option<Instance> = None;
-    let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
-    #[cfg(test)]
-    if let Some(edge) = fixture.as_ref()
-        && std::env::var("THEME_TEST_HUB").as_deref() == Ok("1")
-    {
-        return managed::run(edge, &dir, installation);
-    }
-    let mut upgrade = fixture.is_none() && !registration::migrated(&dir, installation);
-    let mut watch = if fixture.is_none() && !health && dir.join("start-menu").is_file() {
-        LaunchWatch::start(&dir, installation).ok()
-    } else {
-        None
-    };
-    // 先建立启动监听再初始化托盘；测试实例和仅服务安装不创建窗口。
-    let _tray = (fixture.is_none() && !cfg!(test))
-        .then(|| folder.parent().and_then(crate::tray::Tray::start));
-    let owner = Uuid::new_v4().to_string();
-    storage::atomic_write(&dir.join("owner"), owner.as_bytes())
-        .map_err(|_| "无法写入本轮服务标记。")?;
-    let mut target: Option<Instance> = None;
-    let mut fast_until = Instant::now();
-    let mut last = String::new();
-    let mut controls = Controls::new(&dir);
-    let mut catalog = if controls.safe {
-        Catalog::default()
-    } else {
-        Catalog::load(&dir)
-    };
-    let ready = format!("{owner} {}", release::CURRENT);
-    let mut next = Instant::now();
-    while enabled.is_file() {
-        controls.tick(&dir);
-        let safe = dir.join("safe-mode").is_file();
-        if controls.safe != safe {
-            // 变更代次使所有窗口丢弃旧面板、待确认的导入及尚未提交的选择。
-            let revision = catalog.revision + 1;
-            catalog = if safe {
-                Catalog::default()
-            } else {
-                Catalog::load(&dir)
-            };
-            catalog.revision = revision;
-            controls.safe = safe;
-            next = Instant::now();
-        }
-        // 退出后尽快建立新基线，避免等待上一轮样式同步的三秒间隔。
-        if target.as_ref().is_some_and(|client| !client.running()) {
-            next = Instant::now();
-        }
-        if next <= Instant::now() {
-            let mut delay = 3;
-            let mut healthy = false;
-            let status = (|| -> Result<&str> {
-                if !target.as_ref().is_some_and(Instance::running) {
-                    target = None;
-                    // 刚重开时端口可能还没绑定，短暂加快连接检查，避免首屏等满五秒。
-                    delay = if Instant::now() < fast_until { 0 } else { 5 };
-                    target = if let Some(edge) = fixture.as_ref() {
-                        if !edge.running() {
-                            return Ok("等待测试窗口");
-                        }
-                        Some(Instance::attach(edge.pid, installation)?)
-                    } else {
-                        let current = windows::locate()?;
-                        controls.host.clone_from(&current.version);
-                        release::compatible(&current.version)?;
-                        let app = windows::existing(&current.exe, Target::Main)?;
-                        if app.as_ref().is_some_and(|v| !v.belongs_to(installation)) {
-                            return Err(
-                                "客户端属于其他主题服务安装，请完全退出后从原版图标重新打开。"
-                                    .into(),
-                            );
-                        }
-                        app
-                    };
-                }
-                let Some(client) = target.as_ref() else {
-                    healthy = true;
-                    return Ok("等待 ChatGPT 启动");
-                };
-                delay = if Instant::now() < fast_until { 0 } else { 3 };
-                let ids = pages(client)?;
-                if ids.is_empty() {
-                    return Ok("等待 ChatGPT 窗口");
-                }
-                // 面板打开时及时保存选择，关闭后恢复低频保活。
-                delay = if apply(client, &ids, &owner, &dir, &mut catalog, &mut controls)? {
-                    0
-                } else {
-                    3
-                };
-                if health {
-                    crate::diagnostics::probe(client, &dir, installation)?;
-                    healthy = true;
-                }
-                Ok("已连接 · 在 ChatGPT 设置的外观页切换主题")
-            })();
-            // 宿主仍在运行时监听也可能变化。失败后重新按进程发现，避免一直尝试旧端口。
-            if status.is_err() && target.as_ref().is_some_and(Instance::is_dynamic) {
-                target = None;
-            }
-            // 旧版无身份窗口和普通窗口均留待用户重开。安装器尚在父进程链上时也只验服务。
-            if health
-                && (healthy
-                    || status.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.as_str(),
-                            windows::MAIN_BUSY | windows::PARENT_BUSY | windows::IDENTITY_ERROR
-                        )
-                    }))
-            {
-                storage::atomic_write(&dir.join("ready"), ready.as_bytes())
-                    .map_err(|_| "无法写入验活记录。")?;
-                health = false;
-            }
-            let message = status.map(str::to_owned).unwrap_or_else(|e| {
-                if e == windows::MAIN_BUSY {
-                    "等待普通启动的 ChatGPT 完全退出后重开".into()
-                } else {
-                    e
-                }
-            });
-            if message != last {
-                let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
-                last = message;
-            }
-            next = Instant::now() + Duration::from_secs(delay);
-        }
-        // 旧更新器在验活后才释放安装锁。新安装已有迁移标记，不访问任何快捷方式。
-        if upgrade && !health {
-            match registration::complete_upgrade(folder, installation) {
-                Ok(done) => upgrade = !done,
-                Err(reason) => {
-                    upgrade = false;
-                    let _ = storage::atomic_write(&dir.join("status"), reason.as_bytes());
-                }
-            }
-        }
-        // 连接加速和启动检测互不阻塞。监听线程断开后重新启动，不受客户端版本切换影响。
-        if fixture.is_none() && !health && dir.join("start-menu").is_file() {
-            if watch.is_none() {
-                match LaunchWatch::start(&dir, installation) {
-                    Ok(active) => watch = Some(active),
-                    Err(e) => {
-                        let _ = storage::atomic_write(&dir.join("status"), e.as_bytes());
-                        thread::sleep(Duration::from_millis(350));
-                        continue;
-                    }
-                }
-            }
-        } else {
-            watch = None;
-        }
-        let wait = if Instant::now() < fast_until {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_millis(350)
-        };
-        if let Some(active) = &watch {
-            match active.events.recv_timeout(wait) {
-                Ok(Ok(())) => {
-                    fast_until = Instant::now() + Duration::from_secs(10);
-                    next = Instant::now();
-                }
-                Ok(Err(message)) => {
-                    let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
-                    last = message;
-                    next = Instant::now() + Duration::from_secs(10);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => watch = None,
-            }
-        } else {
-            thread::sleep(wait);
-        }
-    }
-    drop(watch);
-    if let Some(client) = target.as_ref() {
-        clear(client, &owner)
-    }
-    let _ = fs::remove_file(dir.join("status"));
-    let _ = fs::remove_file(dir.join("owner"));
-    let _ = fs::remove_file(dir.join("ready"));
-    Ok(())
+    managed::run(fixture.as_ref(), folder, &dir, installation)
 }
 
 #[test]
@@ -757,6 +412,8 @@ fn conversation_width_persists_across_themes_and_accepts_old_settings() {
 
 #[test]
 fn packaged_font_ids_only() {
+    let font_data =
+        |id: &str| theme_core::font_data(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."), id);
     for id in ["sarasa", "slab", "inter", "google", "googleCode"] {
         assert!(font_data(id).is_some(), "字体校验失败 {id}");
     }
@@ -813,38 +470,7 @@ fn launch_watch_keeps_sampling_during_slow_service_work() {
     assert!(rx.into_iter().last().unwrap() >= 4);
 }
 
-/// 在本轮隔离的官方窗口应用或续期正式主题，检查面板、样式表和计算样式。
-#[cfg(test)]
-pub(crate) fn check_store_theme(
-    client: &Instance,
-    root: &Path,
-    owner: &str,
-    installation: u16,
-) -> Result<()> {
-    let dir = root.join("resident");
-    if !dir.exists() {
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("owner"), owner).unwrap();
-        let mut selected = selection(&dir, &Catalog::default());
-        selected.choice = "4".into();
-        selected.last = "4".into();
-        fs::write(dir.join("choice"), json!(selected).to_string()).unwrap();
-    }
-    let ids = pages(client)?;
-    apply(
-        client,
-        &ids,
-        owner,
-        &dir,
-        &mut Catalog::default(),
-        &mut Controls::default(),
-    )?;
-    let (windows, mode) = crate::diagnostics::probe(client, &dir, installation)?;
-    if windows == 0 || mode != "theme" {
-        return Err("独立窗口主题未生效".into());
-    }
-    Ok(())
-}
+// 其余实机设置测试复用与正式实例相同的持久会话。
 
 /// 在测试指定的独立窗口验证面板定位和撤销。
 #[cfg(test)]
@@ -858,6 +484,12 @@ pub fn check_panel(client: &Instance, ids: &[String]) -> Result<()> {
         items.remove(0)
     };
     let original = probe()?;
+    let mut session = managed::Harness::new(
+        Instance::attach(client.pid, client.port)?,
+        &dir,
+        &owner,
+        client.port,
+    )?;
     let result = (|| -> Result<()> {
         for (key, name, mode, label) in [
             ("4", "草墨石砚", WidthMode::Default, Some("默认")),
@@ -871,14 +503,7 @@ pub fn check_panel(client: &Instance, ids: &[String]) -> Result<()> {
             selected.last = "4".into();
             selected.conversation_width.mode = mode;
             fs::write(dir.join("choice"), json!(selected).to_string()).unwrap();
-            apply(
-                client,
-                ids,
-                &owner,
-                &dir,
-                &mut Catalog::default(),
-                &mut Controls::default(),
-            )?;
+            session.apply(selected)?;
             let info = probe()?;
             eprintln!("设置面板 {info}");
             if info["total"].as_u64().unwrap_or_default() < 23
@@ -903,7 +528,7 @@ pub fn check_panel(client: &Instance, ids: &[String]) -> Result<()> {
         }
         Ok(())
     })();
-    clear(client, &owner);
+    session.close()?;
     let final_state = probe()?;
     assert_eq!(final_state["count"], 0);
     assert_eq!(final_state["original"], true);

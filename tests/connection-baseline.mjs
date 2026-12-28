@@ -42,16 +42,22 @@ await withHost({edge:true,service:true,sampling:true},async host=>{
     if(mode==='idle')await page.locator('[data-settings-panel]').evaluate(el=>el.remove());
     await delay(4000,null,{signal:host.signal});
     const first=await sample(host.sampleProcess);
-    await delay(seconds*1000,null,{signal:host.signal});
+    const memory=[];
+    // 按同一时钟确定采样终点，中间样本不累计 PowerShell 启动耗时。
+    const begin=performance.now();
+    if(!quick)for(let minute=1;minute<10;minute++){
+      await delay(begin+minute*60000-performance.now(),null,{signal:host.signal});
+      const {workingSet,privateBytes}=await sample(host.sampleProcess);
+      memory.push([workingSet,privateBytes]);
+    }
+    await delay(begin+seconds*1000-performance.now(),null,{signal:host.signal});
     const last=await sample(host.sampleProcess);
     const delta=Object.fromEntries(Object.keys(first).map(k=>[k,Math.round((last[k]-first[k])*100)/100]));
-    if(process.env.THEME_TEST_HUB==='1'){
-      assert.equal(first.hub,1,'未使用唯一持久连接');
-      assert.deepEqual([delta.hub,delta.handshakes,delta.lists],[0,0,0]);
-      assert.equal(await page.evaluate(()=>typeof window[Symbol.for('local.codex.theme.studio.sheet')]),'undefined');
-      await client.verify('theme');
-    }
-    console.log(JSON.stringify({mode,seconds,delta,workingSet:last.workingSet,privateBytes:last.privateBytes}));
+    assert.equal(first.hub,1,'未使用唯一持久连接');
+    assert.deepEqual([delta.hub,delta.handshakes,delta.lists],[0,0,0]);
+    assert.equal(await page.evaluate(()=>typeof window[Symbol.for('local.codex.theme.studio.sheet')]),'undefined');
+    await client.verify('theme');
+    console.log(JSON.stringify({mode,seconds,delta,workingSet:last.workingSet,privateBytes:last.privateBytes,memory}));
   }
   await client.close();
 });

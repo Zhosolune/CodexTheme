@@ -1,4 +1,4 @@
-//! 阶段 2 开发路径。只处理测试启动器创建的窗口，复用正式服务的面板、配置和维护逻辑。
+//! 常驻服务的持久会话、隔离文档与事件同步。
 use super::bridge::{Operation, Packet, State};
 use super::*;
 use crate::cdp::hub::{Event, Hub, Page};
@@ -33,7 +33,14 @@ struct Job {
     offset: usize,
 }
 
+// 同一时间只允许一份字体读取与校验，取消任务后也先等旧工作结束。
+struct Loading {
+    token: Uuid,
+    worker: thread::JoinHandle<Option<Vec<u8>>>,
+}
+
 struct Session {
+    loading: Option<Loading>,
     registrations: HashMap<String, (String, String)>,
     retry: Option<Instant>,
     queue: VecDeque<(Page, Packet)>,
@@ -45,14 +52,17 @@ struct Session {
 }
 
 impl Session {
-    fn open(edge: &Instance, installation: u16) -> Result<Self> {
-        let fixture = fixture_url(edge).ok_or(INVALID)?;
+    fn open(client: Instance, installation: u16) -> Result<Self> {
+        #[cfg(test)]
+        let fixture = fixture_url(&client);
         let hub = Hub::connect(
-            || Instance::attach(edge.pid, edge.port),
+            || Ok(client),
             installation,
-            Some(fixture),
+            #[cfg(test)]
+            fixture,
         )?;
         Ok(Self {
+            loading: None,
             registrations: HashMap::new(),
             retry: None,
             queue: VecDeque::new(),
@@ -78,7 +88,11 @@ impl Session {
                 self.registrations.remove(&page.target);
                 self.forget(&page)
             }
-            Event::Attached(page) | Event::Navigated(_, page) => {
+            Event::Navigated(previous, page) => {
+                self.forget(&previous);
+                self.process(Event::Attached(page));
+            }
+            Event::Attached(page) => {
                 if let Some(old) = self.docs.get(&page.target) {
                     self.forget(&old.page.clone());
                 }
@@ -190,7 +204,12 @@ impl Session {
     }
 
     fn world(&mut self, page: &Page) -> Result<String> {
-        if let Some(ctx) = self.docs[&page.target].world.as_ref() {
+        let doc = self
+            .docs
+            .get(&page.target)
+            .filter(|d| d.page == *page)
+            .ok_or(INVALID)?;
+        if let Some(ctx) = doc.world.as_ref() {
             return Ok(ctx.unique.clone());
         }
         self.call(page, "Page.enable", json!({}), true)?;
@@ -293,6 +312,19 @@ impl Session {
 
     // 每次最多投递一个块，等待确认后再释放额度。循环可在块间调度主题操作和退出。
     fn transfer(&mut self, owner: &str) -> Result<()> {
+        let loaded = if let Some(task) = &self.loading {
+            if !task.worker.is_finished() {
+                return Ok(());
+            }
+            let task = self.loading.take().unwrap();
+            let data = task.worker.join().unwrap_or_default();
+            if self.fonts.front().is_none_or(|job| job.token != task.token) {
+                return Ok(());
+            }
+            Some(data)
+        } else {
+            None
+        };
         let Some(mut job) = self.fonts.pop_front() else {
             return Ok(());
         };
@@ -308,16 +340,30 @@ impl Session {
                 job.offset = end;
                 ("chunk", start, Some(STANDARD.encode(&data[start..end])))
             }
-        } else {
-            let Some(data) = theme_core::font_bytes(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-                &job.font,
-            ) else {
-                return Ok(());
-            };
+        } else if let Some(data) = loaded {
+            let Some(data) = data else { return Ok(()) };
             let len = data.len();
             job.data = Some(data);
             ("begin", len, None)
+        } else {
+            #[cfg(test)]
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            #[cfg(not(test))]
+            let root = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_owned))
+                .ok_or("字体目录不可用。")?;
+            let font = job.font.clone();
+            let worker = thread::Builder::new()
+                .name("theme-font".into())
+                .spawn(move || theme_core::font_bytes(&root, &font))
+                .map_err(|_| "无法创建字体读取线程。")?;
+            self.loading = Some(Loading {
+                token: job.token,
+                worker,
+            });
+            self.fonts.push_front(job);
+            return Ok(());
         };
         let token = job.token.to_string();
         let script = |kind: &str, offset: usize, data: Option<String>| {
@@ -344,9 +390,9 @@ impl Session {
     }
 }
 
-impl Channel for Session {
+impl Session {
     // 内置目录已超过 2 MiB。按 UTF-8 边界拆分纯 JSON，不执行由片段拼接的脚本。
-    fn catalog(&mut self, ids: &[String], owner: &str, entries: Vec<&Value>) -> Result<String> {
+    fn catalog(&mut self, page: &Page, owner: &str, entries: Vec<&Value>) -> Result<String> {
         for (index, source) in [BUILTINS, &json!(entries).to_string()]
             .into_iter()
             .enumerate()
@@ -368,35 +414,18 @@ impl Channel for Session {
                     json!(owner),
                     json!(chunk)
                 );
-                for result in self.send(ids, request)? {
-                    if result? != true {
-                        return Err(INVALID.into());
-                    }
+                if self.evaluate(page, &request, true)? != true {
+                    return Err(INVALID.into());
                 }
                 part += 1;
                 rest = tail;
             }
         }
-        for id in ids {
-            let page = self.docs.get(id).ok_or(INVALID)?.page.clone();
-            self.directory(&page, owner)?;
-        }
+        self.directory(page, owner)?;
         Ok("sheet.catalogParts.flatMap(a=>JSON.parse(a.join('')))".into())
     }
-    fn send(&mut self, ids: &[String], expression: String) -> Result<Vec<Result<Value>>> {
-        let mut replies = Vec::new();
-        for id in ids {
-            let result = if let Some(doc) = self.docs.get(id) {
-                self.evaluate(&doc.page.clone(), &expression, true)
-            } else {
-                Err(INVALID.into())
-            };
-            replies.push(result);
-        }
-        Ok(replies)
-    }
 
-    fn font(&mut self, id: &str, _owner: &str, font: &str) {
+    fn font(&mut self, id: &str, font: &str) {
         if let Some(doc) = self.docs.get(id)
             && matches!(font, "google" | "inter" | "slab" | "sarasa" | "googleCode")
             && !self
@@ -618,7 +647,7 @@ impl<'a> Driver<'a> {
                     ack["error"] = json!("安全模式下不能修改主题。");
                 }
                 Operation::Font { id } => {
-                    session.font(&page.target, &self.owners.current, &id);
+                    session.font(&page.target, &id);
                     return;
                 }
                 Operation::Library { op } => {
@@ -714,21 +743,26 @@ impl<'a> Driver<'a> {
         session.preflight(page, &self.owners)?;
         session.register(page, self.preload(session))?;
         let owner = &self.owners.current;
-        let ids = std::slice::from_ref(&page.target);
         // 注册上下文更换后重建本页控制器，避免沿用失效的请求编号和待确认操作。
         let reset = format!(
-            "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(s?.owner==={}&&s.panel){{s.panel.dispose();delete s.panel;}}}})()",
+            "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(s?.owner==={}){{s.disabled=false;s.panel?.dispose();delete s.panel;}}}})()",
             json!(owner)
         );
         session.evaluate(page, &reset, true)?;
-        exchange(
-            session,
-            ids,
+        if session.evaluate(page, &cdp::expression(owner), true)?["active"] != true {
+            return Err(INVALID.into());
+        }
+        let entries = session.catalog(page, owner, self.catalog.entries())?;
+        let source = panel_source(
+            &entries,
             owner,
-            self.dir,
-            &mut self.catalog,
-            &mut self.controls,
-        )?;
+            self.catalog.revision,
+            &self.state.selected,
+            &self.controls.view(self.dir),
+        );
+        if session.evaluate(page, &source, true)? != true {
+            return Err(INVALID.into());
+        }
         session.push(page, owner, self.state.message())?;
         session.docs.get_mut(&page.target).ok_or(INVALID)?.mounted = true;
         Ok(())
@@ -740,18 +774,16 @@ impl<'a> Driver<'a> {
         }
         if self.next_check <= Instant::now() {
             self.controls(session);
-            self.next_check = Instant::now() + Duration::from_millis(350);
+            self.next_check = Instant::now() + Duration::from_secs(1);
         }
-        for _ in 0..16 {
-            let Some((page, packet)) = session.queue.pop_front() else {
-                break;
-            };
+        // 持续交互也必须给续期和分块传输让出执行机会。
+        if let Some((page, packet)) = session.queue.pop_front() {
             self.handle(session, page, packet);
         }
         if self.renew <= Instant::now() {
             let script = format!(
-                "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(!s?.panel?.snapshot||s.disabled||!document.adoptedStyleSheets.includes(s))return false;return ({})?.active===true}})()",
-                cdp::expression(&self.owners.current)
+                "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];return s?.owner==={}&&!!s.panel?.snapshot&&s.renew?.()===true}})()",
+                json!(self.owners.current)
             );
             for page in session.mounted() {
                 if session.evaluate(&page, &script, true) != Ok(Value::Bool(true)) {
@@ -786,6 +818,9 @@ impl<'a> Driver<'a> {
                 )
                 .map_err(|_| "无法写入验活记录。")?;
                 self.healthy = true;
+            } else if !self.healthy && !session.docs.is_empty() && session.retry.is_none() {
+                // 首次诊断与导航可能交错，未确认就绪时按限速重试。
+                session.retry = Some(Instant::now() + Duration::from_secs(1));
             }
         }
         session.transfer(&self.owners.current)?;
@@ -793,13 +828,17 @@ impl<'a> Driver<'a> {
     }
 
     fn cycle(&mut self, session: &mut Session, installation: u16) -> Result<()> {
-        let wait = if session.changed || !session.fonts.is_empty() || !session.queue.is_empty() {
+        let wait = if session.changed || !session.queue.is_empty() {
+            Duration::ZERO
+        } else if session.loading.is_some() {
+            Duration::from_millis(12)
+        } else if !session.fonts.is_empty() {
             Duration::ZERO
         } else {
             self.next_check
                 .min(self.renew)
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100))
+                .min(Duration::from_millis(350))
         };
         if let Some(event) = session.hub.next(wait)? {
             session.process(event)
@@ -812,93 +851,302 @@ impl<'a> Driver<'a> {
     }
 }
 
-pub(super) fn run(edge: &Instance, dir: &Path, installation: u16) -> Result<()> {
+impl Session {
+    // 清理完成前继续持有安装锁。失败时保留交接记录，其他窗口仍要尝试撤销。
+    fn shutdown(mut self, owner: &str) -> Result<()> {
+        let mut error = None;
+        let pages: Vec<_> = self.docs.values().map(|d| d.page.clone()).collect();
+        for page in pages {
+            if let Err(e) = self.register(&page, None) {
+                error = Some(e)
+            }
+            if self
+                .docs
+                .get(&page.target)
+                .is_some_and(|d| d.world.is_some())
+            {
+                let _ = self.call(
+                    &page,
+                    "Runtime.removeBinding",
+                    json!({"name":"__codexThemeBridge"}),
+                    true,
+                );
+            }
+            if !self
+                .evaluate(&page, &cdp::restore(owner), true)
+                .is_ok_and(|r| r["restored"] == true)
+            {
+                error = Some("未取得页面清理应答。".into());
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}
+
+// 每次重连重新核对客户端身份、安装归属与动态端口。测试只接收启动器明确创建的进程。
+fn discover(
+    edge: Option<&Instance>,
+    installation: u16,
+    controls: &mut Controls,
+) -> Result<Option<Instance>> {
+    if let Some(edge) = edge {
+        if !edge.running() {
+            return Err("测试窗口已退出。".into());
+        }
+        return Instance::attach(edge.pid, installation).map(Some);
+    }
+    let current = windows::locate()?;
+    controls.host.clone_from(&current.version);
+    release::compatible(&current.version)?;
+    let client = windows::existing(&current.exe, Target::Main)?;
+    if client.as_ref().is_some_and(|v| !v.belongs_to(installation)) {
+        return Err("客户端属于其他主题服务安装，请完全退出后从原版图标重新打开。".into());
+    }
+    Ok(client)
+}
+
+pub(super) fn run(
+    edge: Option<&Instance>,
+    folder: &Path,
+    dir: &Path,
+    installation: u16,
+) -> Result<()> {
+    let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
+    let mut upgrade = edge.is_none() && !registration::migrated(dir, installation);
+    // 登录启动时，托盘、主题库与浏览器发现均不得阻塞原版入口监听。
+    let mut watch = if edge.is_none() && !health && dir.join("start-menu").is_file() {
+        LaunchWatch::start(dir, installation).ok()
+    } else {
+        None
+    };
     let mut driver = Driver::new(dir, installation)?;
-    let mut session = Session::open(edge, installation)?;
-    while dir.join("enabled").is_file() {
-        driver.cycle(&mut session, installation)?;
-    }
-    let ids: Vec<_> = session.docs.keys().cloned().collect();
-    for page in session.mounted() {
-        session.register(&page, None)?;
-        session.call(
-            &page,
-            "Runtime.removeBinding",
-            json!({"name":"__codexThemeBridge"}),
-            true,
-        )?;
-    }
-    for result in session.send(&ids, cdp::restore(&driver.owners.current))? {
-        if result?["restored"] != true {
-            return Err("未取得页面清理应答。".into());
+    let _tray =
+        (edge.is_none() && !cfg!(test)).then(|| folder.parent().and_then(crate::tray::Tray::start));
+    let mut session = None::<Session>;
+    let mut next = Instant::now();
+    let mut fast_until = next;
+    let mut failures = 0u32;
+    let mut last = String::new();
+    let mut uncertain = false;
+    let enabled = dir.join("enabled");
+    while enabled.is_file() {
+        let mut status = None;
+        if let Some(current) = session.as_mut() {
+            if let Err(reason) = driver.cycle(current, installation) {
+                uncertain = current.hub.host.running();
+                session = None;
+                driver.healthy = false;
+                status = Some(reason);
+                next = Instant::now() + Duration::from_millis(200 << failures.min(4));
+                failures = failures.saturating_add(1);
+            } else if current.docs.is_empty() {
+                status = Some("等待 ChatGPT 窗口".to_string());
+            } else if current.docs.values().all(|doc| doc.mounted) {
+                failures = 0;
+                status = Some("已连接 · 在 ChatGPT 设置的外观页切换主题".into());
+                if driver.healthy {
+                    health = false;
+                    uncertain = false
+                }
+            } else {
+                status = Some("等待受管窗口就绪或释放旧主题".into())
+            }
+        } else if Instant::now() >= next {
+            driver.controls.tick(dir);
+            next = Instant::now()
+                + if Instant::now() < fast_until {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(5)
+                };
+            let found = discover(edge, installation, &mut driver.controls);
+            let ordinary = matches!(&found, Ok(None))
+                || found.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.as_str(),
+                        windows::MAIN_BUSY | windows::PARENT_BUSY | windows::IDENTITY_ERROR
+                    )
+                });
+            if health && ordinary && !uncertain {
+                storage::atomic_write(
+                    &dir.join("ready"),
+                    format!("{} {}", driver.owners.current, release::CURRENT).as_bytes(),
+                )
+                .map_err(|_| "无法写入验活记录。")?;
+                health = false;
+            }
+            match found {
+                Ok(Some(client)) => match Session::open(client, installation) {
+                    Ok(s) => {
+                        session = Some(s);
+                        driver.healthy = false;
+                        driver.next_check = Instant::now();
+                        continue;
+                    }
+                    Err(e) => {
+                        status = Some(e);
+                        next = Instant::now() + Duration::from_millis(200 << failures.min(4));
+                        failures = failures.saturating_add(1);
+                    }
+                },
+                Ok(None) => status = Some("等待 ChatGPT 启动".into()),
+                Err(e) if e == windows::MAIN_BUSY => {
+                    status = Some("等待普通启动的 ChatGPT 完全退出后重开".into())
+                }
+                Err(e) => status = Some(e),
+            }
+        }
+        if let Some(message) = status
+            && last != message
+        {
+            let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
+            last = message;
+        }
+        if upgrade && !health {
+            match registration::complete_upgrade(folder, installation) {
+                Ok(done) => upgrade = !done,
+                Err(reason) => {
+                    upgrade = false;
+                    let _ = storage::atomic_write(&dir.join("status"), reason.as_bytes());
+                }
+            }
+        }
+        if edge.is_none() && !health && dir.join("start-menu").is_file() {
+            if watch.is_none() {
+                match LaunchWatch::start(dir, installation) {
+                    Ok(active) => watch = Some(active),
+                    Err(reason) => {
+                        let _ = storage::atomic_write(&dir.join("status"), reason.as_bytes());
+                    }
+                }
+            }
+        } else {
+            watch = None
+        }
+        let wait = if session.is_some() {
+            Duration::ZERO
+        } else {
+            next.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(350))
+        };
+        if let Some(active) = watch.as_ref() {
+            match active.events.recv_timeout(wait) {
+                Ok(Ok(())) => {
+                    fast_until = Instant::now() + Duration::from_secs(10);
+                    next = Instant::now();
+                }
+                Ok(Err(message)) => {
+                    let _ = storage::atomic_write(&dir.join("status"), message.as_bytes());
+                    last = message;
+                    next = Instant::now() + Duration::from_secs(10);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => watch = None,
+            }
+        } else if !wait.is_zero() {
+            thread::sleep(wait)
         }
     }
-    drop(session);
-    for name in ["owner", "ready", "handoff.json"] {
+    drop(watch);
+    if let Some(active) = session {
+        active.shutdown(&driver.owners.current)?;
+    }
+    for name in ["ready", "status"] {
         let _ = fs::remove_file(dir.join(name));
+    }
+    if !uncertain && driver.owners.previous.is_empty() {
+        for name in ["owner", "handoff.json"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
     }
     Ok(())
 }
 
-/// 只接收隔离 Store 测试已经核实过的实例，验证连续两次挂载与默认世界只读诊断。
-pub(crate) fn verify_store(
-    client: Instance,
-    root: &Path,
-    owner: &str,
+/// 独立宿主验证持有同一条 Hub 连接，只有验活读取使用短连接。
+#[cfg(test)]
+pub(crate) struct Harness<'a> {
+    session: Session,
+    driver: Driver<'a>,
     installation: u16,
-) -> Result<()> {
-    let dir = root.join("resident");
-    fs::create_dir(&dir).map_err(|_| "独立配置目录已被占用")?;
-    fs::write(dir.join("owner"), owner).map_err(|_| "写入测试归属失败")?;
-    fs::write(dir.join("choice"), "4").map_err(|_| "写入测试主题失败")?;
-    let hub = Hub::connect(|| Ok(client), installation, None)?;
-    let mut session = Session {
-        registrations: HashMap::new(),
-        retry: None,
-        queue: VecDeque::new(),
-        overflow: false,
-        hub,
-        docs: HashMap::new(),
-        fonts: VecDeque::new(),
-        changed: false,
-    };
-    let mut catalog = Catalog::default();
-    let mut controls = Controls::default();
-    let end = Instant::now() + Duration::from_secs(15);
-    let mut ready = 0;
-    while ready < 2 {
-        if Instant::now() > end {
-            return Err("独立 Store 未完成持久连接验活".into());
-        }
-        if let Some(event) = session.hub.next(Duration::from_millis(120))? {
-            session.process(event)
-        }
-        let ids: Vec<_> = session.docs.keys().cloned().collect();
-        if ids.is_empty() {
-            continue;
-        }
-        if exchange(&mut session, &ids, owner, &dir, &mut catalog, &mut controls).is_ok()
-            && crate::diagnostics::probe(&session.hub.host, &dir, installation)
-                == Ok((ids.len(), "theme"))
-        {
-            ready += 1;
-        } else {
-            ready = 0
-        }
+}
+
+#[cfg(test)]
+impl<'a> Harness<'a> {
+    pub fn new(client: Instance, dir: &'a Path, owner: &str, installation: u16) -> Result<Self> {
+        fs::create_dir_all(dir).map_err(|_| "测试目录不可用")?;
+        fs::write(dir.join("owner"), owner).map_err(|_| "测试归属写入失败")?;
+        let session = Session::open(client, installation)?;
+        let catalog = Catalog::default();
+        let state = State::read(dir, &catalog, false);
+        let driver = Driver {
+            dir,
+            owners: handoff::Owners::test(installation, owner),
+            controls: Controls::default(),
+            catalog,
+            state,
+            view: Value::Null,
+            next_check: Instant::now(),
+            renew: Instant::now(),
+            healthy: false,
+        };
+        Ok(Self {
+            session,
+            driver,
+            installation,
+        })
     }
-    let ids: Vec<_> = session.docs.keys().cloned().collect();
-    let check =
-        "typeof window[Symbol.for('local.codex.theme.studio.sheet')]==='undefined'".to_string();
-    for result in cdp::send(&session.hub.host, &ids, check, true)? {
-        assert_eq!(result?, true);
+
+    pub fn host(&self) -> &Instance {
+        &self.session.hub.host
     }
-    for result in session.send(&ids, cdp::restore(owner))? {
-        assert_eq!(result?["restored"], true);
+
+    pub(super) fn apply(&mut self, selected: Selection) -> Result<()> {
+        self.driver
+            .state
+            .save(self.driver.dir, &self.driver.catalog, selected)?;
+        let limit = Instant::now() + Duration::from_secs(12);
+        self.driver.renew = Instant::now();
+        while Instant::now() < limit {
+            self.driver.cycle(&mut self.session, self.installation)?;
+            let pages = self.session.mounted();
+            if pages.is_empty() {
+                continue;
+            }
+            for p in pages {
+                self.session
+                    .push(&p, &self.driver.owners.current, self.driver.state.message())?;
+            }
+            if crate::diagnostics::probe(self.host(), self.driver.dir, self.installation).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("隔离窗口未通过持久会话验活。".into())
     }
-    assert!(
-        crate::diagnostics::probe(&session.hub.host, &dir, installation)
-            .unwrap_err()
-            .contains("缺少本轮面板")
-    );
-    Ok(())
+
+    /// 验证样式和默认世界的隔离边界。
+    pub fn verify_theme(&mut self) -> Result<()> {
+        let mut selected = self.driver.state.selected.clone();
+        selected.choice = "4".into();
+        selected.last = "4".into();
+        self.apply(selected)?;
+        let result = crate::diagnostics::probe(self.host(), self.driver.dir, self.installation)?;
+        if result.1 != "theme" {
+            return Err("独立窗口主题未生效。".into());
+        }
+        let ids = pages(self.host())?;
+        let check="typeof window[Symbol.for('local.codex.theme.studio.sheet')]==='undefined'&&typeof window.__codexThemeBridge==='undefined'".to_string();
+        for result in cdp::send(self.host(), &ids, check, true)? {
+            assert_eq!(result?, true);
+        }
+        Ok(())
+    }
+
+    /// 主动撤销后从独立连接复核标记清理。
+    pub fn close(self) -> Result<()> {
+        let client = Instance::attach(self.host().pid, self.host().port)?;
+        let ids = pages(&client)?;
+        self.session.shutdown(&self.driver.owners.current)?;
+        for result in cdp::send(&client,&ids,"getComputedStyle(document.documentElement).getPropertyValue('--codex-theme-ready').trim()".into(),true)?{assert_eq!(result?,"");}
+        Ok(())
+    }
 }

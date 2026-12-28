@@ -65,16 +65,20 @@
 | `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_stage_zero -- --ignored --nocapture` | 在独立桌面使用离线 Store 测试窗口。可通过环境变量 `THEME_STAGE_ZERO_REPORT`、`THEME_FONT_REPORT` 分别指定本轮全新报告的绝对路径。由 Rust 入口核实实例，再通过匿名管道指定文档 |
 | `node tests/connection-baseline.mjs` | 外观页和空闲各稳定 4 秒再测 600 秒。加 `--quick` 缩短为各 12 秒，仅用于验证入口 |
 | `node tests/window-latency.mjs` | 两窗预热 4 次，再交替点击 100 次。计时从自动化发起点击到另一窗口样式和磁盘记录分别可见，含点击调度与 10 ms 采样误差 |
-| `node tests/service-handoff.mjs` | 只终止驱动亲自启动的测试子进程。分开测量首次、正常退出、异常退出与精确撤销原型，检查连续异常和陌生归属 |
+| `node tests/service-handoff.mjs` | 只终止驱动亲自启动的测试子进程。分开测量首次、正常退出、异常退出与无推送恢复，检查连续异常和陌生归属 |
 
 回放使用专用随机事件名和合成数据，不向桌面业务入口注入消息。每个宿主分别预热并轮换顺序，按同场景、同轮配对。报告只含版本、窗口环境、场景、批次与汇总指标，遇到失败保留失败批次并使入口失败。使用本轮专属目录存放报告，结束后按需归档脱敏汇总，删除本轮临时文件并清理测试环境变量。
 
 连接计数只覆盖测试服务的页面枚举和控制请求，字节数为 WebSocket 应用载荷，不含 HTTP、帧头、独立诊断进程及自动化。字体试验使用 Node 驱动，每批传输后模拟一次续期与颜色更新，抽样驱动工作集、渲染器 JS 堆和底层缓冲。服务 CPU、实际进程峰值和双窗控制延迟须在正式 Rust 路径另测。原生清单验证仅在有独立测试身份和固定无敏感任务时执行。
 
-## 持久 CDP 开发路径
+## 持久 CDP 正式路径
 
+- `node tests/session-churn.mjs` 反复新建和关闭 20 个受管窗口，检查导航离开、返回与单页冻结后恢复。只冻结测试页，整机休眠另行验证。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService cdp::hub` 验证回环模拟服务器。测试需要查询本机监听表的权限。
-- Edge 默认沿用对照路径。将当前测试进程的 `THEME_TEST_HUB` 设为 `1` 后，分别运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 与 `node tests/connection-baseline.mjs --quick`。结束后恢复环境变量。仅测试构建和本次启动器创建的独立实例接受此选择。短时采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。
+- Edge 和 Store 均走同一条持久连接。依次运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 和 `node tests/connection-baseline.mjs --quick`。采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。正式对照去掉 `--quick`。旧路径基线见提交 `4558db8`。
+- 依次运行 `node tests/hub-events.mjs`、`node tests/window-latency.mjs` 和 `node tests/font-controls.mjs`。覆盖并发字段合并、写盘失败恢复、100 次双窗操作和两款更纱冷加载期间连续切换、进入安全模式、旧字体撤销。
+- 运行 `node tests/preload.mjs` 核对两种主题各 20 次首帧、同表接管和退出清理。清单渲染与两种续期试验只在 `node tests/card-pilot.mjs` 中启用。
+- 跨版验证需要先将 v0.5.0 的安装包及更新资源保存在 `dist/v0.5.0/`，再构建当前包。运行 `cargo test --locked -p codex-theme --lib isolated_delivery_upgrade -- --ignored`。临时目录使用实际发行文件，模拟最终注册和验活超时，不启动已安装的服务。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_hub -- --ignored --nocapture` 验证离线 Store。首次核实进程、包身份、监听和文档后，正式挂载和撤销均走 Hub，诊断使用独立只读连接。
 
 ## 环境与排查

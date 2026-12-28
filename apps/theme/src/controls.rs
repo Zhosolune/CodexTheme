@@ -26,7 +26,6 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
-    #[cfg(test)]
     pub(crate) fn report(&mut self, message: String) {
         self.message = message;
     }

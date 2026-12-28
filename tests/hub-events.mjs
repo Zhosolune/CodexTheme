@@ -8,7 +8,6 @@ import {openClient} from './service-ui.mjs';
 import {previewUrl} from './frontend-ui.mjs';
 import {panelEvaluate} from './panel-context.mjs';
 
-process.env.THEME_TEST_HUB='1';
 await withHost({edge:true,service:true},async host=>{
   const client=await openClient(host,{service:false});
   const a=await client.stageZero(),b=await host.browser.newPage();
