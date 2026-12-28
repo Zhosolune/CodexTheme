@@ -2,7 +2,6 @@
 use super::*;
 use std::{
     io::ErrorKind,
-    net::Shutdown,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -13,9 +12,10 @@ use tungstenite::{
     Error, Message, WebSocket, client::client_with_config, protocol::WebSocketConfig,
 };
 
+mod events;
+use events::{Connection, Signal};
+
 const HANDSHAKE: Duration = Duration::from_secs(2);
-const READ: Duration = Duration::from_millis(100);
-const ACTIVE_READ: Duration = Duration::from_millis(2);
 const WRITE: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(8);
 const PONG: Duration = Duration::from_secs(4);
@@ -88,14 +88,6 @@ fn open(host: &Instance, installation: u16) -> Result<WebSocket<TcpStream>> {
         .max_write_buffer_size(MESSAGE + 1024);
     let (socket, _) = client_with_config(url, stream, Some(limits)).map_err(|_| CONNECT)?;
     verify()?;
-    socket
-        .get_ref()
-        .set_read_timeout(Some(READ))
-        .map_err(|_| CONNECT)?;
-    socket
-        .get_ref()
-        .set_write_timeout(Some(WRITE))
-        .map_err(|_| CONNECT)?;
     #[cfg(test)]
     crate::cdp::sample::HUB.fetch_add(1, Ordering::Relaxed);
     Ok(socket)
@@ -154,32 +146,33 @@ pub(super) struct Transport {
     normal: SyncSender<Outgoing>,
     bytes: Arc<AtomicUsize>,
     replies: Receiver<Incoming>,
-    stream: TcpStream,
+    signal: Arc<Signal>,
     worker: Option<thread::JoinHandle<()>>,
-    stopping: Arc<AtomicBool>,
 }
 
 impl Transport {
     pub(super) fn connect(host: &Instance, installation: u16) -> Result<Self> {
-        let socket = open(host, installation)?;
-        let stream = socket.get_ref().try_clone().map_err(|_| CONNECT)?;
+        Self::start(open(host, installation)?)
+    }
+
+    // 只接收已完成握手的连接，测试可在同一入口使用独立回环对端。
+    fn start(socket: WebSocket<TcpStream>) -> Result<Self> {
+        let connection = Connection::new(socket)?;
+        let signal = connection.signal.clone();
         let (urgent, high) = mpsc::sync_channel(16);
         let (normal, low) = mpsc::sync_channel(CAPACITY);
         let (tx, replies) = mpsc::sync_channel(CAPACITY);
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop = stopping.clone();
         let worker = thread::Builder::new()
             .name("theme-cdp".into())
-            .spawn(move || pump(socket, high, low, tx, stop))
+            .spawn(move || pump(connection, high, low, tx))
             .map_err(|_| CONNECT)?;
         Ok(Self {
             urgent,
             normal,
             bytes: Arc::default(),
             replies,
-            stream,
+            signal,
             worker: Some(worker),
-            stopping,
         })
     }
 
@@ -199,9 +192,10 @@ impl Transport {
             _quota,
         })
         .map_err(|e| match e {
-            mpsc::TrySendError::Full(_) => BUSY.into(),
-            mpsc::TrySendError::Disconnected(_) => CONNECT.into(),
-        })
+            mpsc::TrySendError::Full(_) => BUSY,
+            mpsc::TrySendError::Disconnected(_) => CONNECT,
+        })?;
+        self.signal.notify()
     }
 
     pub(super) fn receive(&self, timeout: Duration) -> Result<Option<Value>> {
@@ -215,8 +209,7 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        let _ = self.stream.shutdown(Shutdown::Both);
+        self.signal.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -225,29 +218,30 @@ impl Drop for Transport {
 
 // 过滤无关日志和页面事件。每轮有界写入，再读一条，防止两个方向互相饿死。
 fn pump(
-    mut socket: WebSocket<TcpStream>,
+    mut io: Connection,
     high: Receiver<Outgoing>,
     low: Receiver<Outgoing>,
     tx: SyncSender<Incoming>,
-    stop: Arc<AtomicBool>,
 ) {
     let bytes = Arc::default();
     let mut idle = Instant::now();
     let mut ping = None::<Instant>;
-    let mut read = READ;
-    while !stop.load(Ordering::Acquire) {
+    while !io.signal.stopped() {
         // 无窗口时也保留发现连接。只在持续无入站消息时探测半开连接。
         if ping.is_some_and(|t| t.elapsed() >= PONG) {
             return;
         }
         if ping.is_none() && idle.elapsed() >= IDLE {
-            if socket.send(Message::Ping(Default::default())).is_err() {
+            if io.send(Message::Ping(Default::default())).is_err() {
                 return;
             }
             ping = Some(Instant::now());
         }
+        // 自动复位事件可能合并多次通知。用完本批预算时，读完一条就继续检查队列。
+        let mut full_batch = true;
         for _ in 0..8 {
             let Ok(item) = high.try_recv().or_else(|_| low.try_recv()) else {
+                full_batch = false;
                 break;
             };
             if item.deadline <= Instant::now() || !item.live.load(Ordering::Acquire) {
@@ -255,25 +249,14 @@ fn pump(
             }
             #[cfg(test)]
             let size = item.text.len();
-            if socket.send(Message::text(item.text)).is_err() {
+            if io.send(Message::text(item.text)).is_err() {
                 return;
             }
             #[cfg(test)]
             crate::cdp::sample::SENT.fetch_add(size as u64, Ordering::Relaxed);
         }
-        // 连续应答间尽快接收服务线程的下一条指令。静默后延长等待，入站消息仍立即唤醒。
-        let timeout = if idle.elapsed() < Duration::from_millis(32) {
-            ACTIVE_READ
-        } else {
-            READ
-        };
-        if timeout != read {
-            if socket.get_ref().set_read_timeout(Some(timeout)).is_err() {
-                return;
-            }
-            read = timeout;
-        }
-        match socket.read() {
+        // 先读尽 WebSocket 已缓存的消息，只有真正缺少数据时才等待网络通知。
+        match io.socket.read() {
             Ok(Message::Text(text)) => {
                 #[cfg(test)]
                 crate::cdp::sample::RECEIVED.fetch_add(text.len() as u64, Ordering::Relaxed);
@@ -307,13 +290,18 @@ fn pump(
                     return;
                 }
             }
-            Err(Error::Io(e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                let deadline = ping.map_or(idle + IDLE, |sent| sent + PONG);
+                if !full_batch && io.wait(deadline).is_err() {
+                    return;
+                }
+            }
             Ok(Message::Pong(_)) => {
                 idle = Instant::now();
                 ping = None;
             }
-            Ok(Message::Ping(_)) => {}
+            // tungstenite 已经排入 Pong，确保写阻塞时也遵守同一写入期限。
+            Ok(Message::Ping(_)) if io.flush().is_ok() => {}
             _ => return,
         }
     }
@@ -322,6 +310,107 @@ fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use tungstenite::protocol::Role;
+
+    // 不涉及浏览器发现。对端读取设上限，遗漏通知时测试及时失败。
+    fn pair() -> (WebSocket<TcpStream>, WebSocket<TcpStream>) {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let peer = server.accept().unwrap().0;
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        (
+            WebSocket::from_raw_socket(client, Role::Client, None),
+            WebSocket::from_raw_socket(peer, Role::Server, None),
+        )
+    }
+
+    #[test]
+    fn silent_socket_wakes_for_queue_ping_and_drop() {
+        let (socket, mut peer) = pair();
+        let wire = Transport::start(socket).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let end = Instant::now() + Duration::from_secs(3);
+        // 对端不主动发数据，发送端必须独立唤醒。连续入队跨过多个发送批次。
+        for urgent in [false, true] {
+            thread::sleep(Duration::from_millis(50));
+            for n in 0..16 {
+                wire.send(n.to_string(), urgent, end, live.clone()).unwrap();
+            }
+            for n in 0..16 {
+                assert_eq!(peer.read().unwrap(), Message::text(n.to_string()));
+            }
+        }
+        peer.send(Message::Ping(vec![7].into())).unwrap();
+        assert_eq!(peer.read().unwrap(), Message::Pong(vec![7].into()));
+        assert_eq!(wire.bytes.load(Ordering::Relaxed), 0);
+        let start = Instant::now();
+        drop(wire);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn one_notification_drains_multiple_batches_and_skips_stale_items() {
+        let (socket, mut peer) = pair();
+        let io = Connection::new(socket).unwrap();
+        let signal = io.signal.clone();
+        let (_urgent, high) = mpsc::sync_channel(16);
+        let (normal, low) = mpsc::sync_channel(CAPACITY);
+        let (tx, _rx) = mpsc::sync_channel(CAPACITY);
+        let bytes = Arc::default();
+        for n in 0..35 {
+            normal
+                .try_send(Outgoing {
+                    text: n.to_string(),
+                    deadline: Instant::now() + if n == 0 { Duration::ZERO } else { IDLE },
+                    live: Arc::new(AtomicBool::new(n != 1)),
+                    _quota: Quota::reserve(&bytes, 2).unwrap(),
+                })
+                .unwrap();
+        }
+        signal.notify().unwrap();
+        let worker = thread::spawn(move || pump(io, high, low, tx));
+        for n in 2..35 {
+            assert_eq!(peer.read().unwrap(), Message::text(n.to_string()));
+        }
+        signal.stop();
+        worker.join().unwrap();
+        assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn backpressure_preserves_frame_and_following_message() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SO_SNDBUF, SOL_SOCKET, setsockopt};
+        let (socket, mut peer) = pair();
+        let size = 4096i32.to_ne_bytes();
+        // SAFETY: 只缩小测试连接的发送缓冲区，指针和长度来自同一数组。
+        assert_eq!(
+            unsafe {
+                setsockopt(
+                    socket.get_ref().as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_SNDBUF,
+                    size.as_ptr(),
+                    size.len() as i32,
+                )
+            },
+            0
+        );
+        let mut io = Connection::new(socket).unwrap();
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            assert_eq!(
+                peer.read().unwrap(),
+                Message::Binary(vec![42; MESSAGE].into())
+            );
+            assert_eq!(peer.read().unwrap(), Message::text("end"));
+        });
+        io.send(Message::Binary(vec![42; MESSAGE].into())).unwrap();
+        io.send(Message::text("end")).unwrap();
+        reader.join().unwrap();
+    }
+
     #[test]
     fn exact_version_endpoint_only() {
         let addr = "ws://127.0.0.1:9832/devtools/browser/";
