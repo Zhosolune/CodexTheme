@@ -19,6 +19,10 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(test)]
+mod bridge;
+#[cfg(test)]
+mod handoff;
+#[cfg(test)]
 pub(crate) mod managed;
 
 const PANEL: &str = include_str!("panel.mjs");
@@ -281,13 +285,13 @@ fn exchange(
         if result["request"].is_object() {
             requests.push((page, result["request"].clone()))
         }
+        active |= result["active"] == true;
         if controls.safe {
             continue;
         }
         if let Some(font) = result["font"].as_str().filter(|s| s.len() < 20) {
             fonts.push((page, font.to_owned()));
         }
-        active |= result["active"] == true;
         opened |= result["open"] == true;
         if let Some(value) = result.get("selection")
             && let Ok(choice) = serde_json::from_value::<Selection>(value.clone())

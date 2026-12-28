@@ -26,6 +26,10 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
+    #[cfg(test)]
+    pub(crate) fn report(&mut self, message: String) {
+        self.message = message;
+    }
     // 测试服务始终使用隔离页面，不向发行仓库发送 HTTP 请求。
     pub fn new(dir: &Path) -> Self {
         Self {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 // 同一段测试代码分别在两个世界运行，不订阅真实 message，不将原始载荷带出页面。
-function receiver(group,main,channel){
+export function receiver(group,main,channel,render){
   const input=channel+'-input',summary=channel+'-summary',epoch=1;
   const cache=new Map(),seen=new Set(),ended=new Set(),listeners=[];
   const counts={read:0,forward:0,updates:0,ends:0,writes:0};
@@ -47,6 +47,7 @@ function receiver(group,main,channel){
       }
     }
     counts.writes++;
+    render?.(d,cache.get(k));
   }
   function listen(name,fn){
     const handle=e=>{try{fn(e)}catch{/* 单条异常载荷不得打断后续回放。 */}};
@@ -87,7 +88,7 @@ function receiver(group,main,channel){
 }
 
 // 仅在默认世界生成测试输入，批量基准复用预构造对象，计时包含新建事件和同步分发。
-function source(channel){
+export function source(channel){
   const send=data=>window.dispatchEvent(new MessageEvent(channel+'-input',{data,source:window,origin:location.origin}));
   const wrap=(params,method='turn/plan/updated')=>({type:'mcp-notification',hostId:'local',method,params});
   const plan=(n,done=0,threadId='a',turnId='1')=>wrap({threadId,turnId,plan:Array.from({length:n},(_,i)=>({

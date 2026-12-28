@@ -143,7 +143,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   const reset=action('',()=>{
     const fonts={...current.fonts};
     delete fonts[current.last];
-    commit({...current,fonts});
+    commit({...current,fonts},{type:'ResetFonts',theme:current.last});
   },'reset');
   reset.title='恢复默认字体';
   reset.setAttribute('aria-label',reset.title);
@@ -165,7 +165,9 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   let request=null;
   const cancel=()=>{feedback.replaceChildren();add.disabled=false};
   function send(op){
-    request=op;
+    if(disposed)return;
+    if(sheet.channel)post({type:'Library',op});
+    else request=op;
     add.disabled=true;
     feedback.textContent='正在处理主题包…';
   }
@@ -226,6 +228,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   function maintain(maintenance,values={}){
     if(request)return;
     request={maintenance,...values};
+    if(sheet.channel)post({type:'Maintenance',op:request});
     // 请求处理结束后状态可能与上次完全相同，避免留下过期的进度文案。
     if(maintenance==='update')notice.textContent='正在准备更新…';
   }
@@ -275,7 +278,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       if(!event.isTrusted||current.choice==='native'||!Object.hasOwn(choices,select.value))return;
       const id=current.choice;
       const next={...(current.fonts[id]??defaults(id)),[key]:select.value};
-      commit({...current,fonts:{...current.fonts,[id]:next}});
+      commit({...current,fonts:{...current.fonts,[id]:next}},{type:'SetFont',theme:id,slot:key,font:select.value});
     };
     inputs[key]=select;
     const picker=el('span','','picker');
@@ -298,7 +301,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   for(const [mode,label,hint] of widthModes){
     const option=action(label,()=>{
       const width=current.conversationWidth??defaultWidth;
-      if(mode!==width.mode)commit({...current,conversationWidth:{mode}});
+      if(mode!==width.mode)commit({...current,conversationWidth:{mode}},{type:'SetWidth',mode});
     });
     option.title=hint;
     modes.append(option);
@@ -373,7 +376,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       if(!Object.hasOwn(faces,id)||checked.has(id))continue;
       checked.add(id);
       new FontFace('Studio Probe','local("'+faces[id][0]+'")').load().catch(()=>{
-        if(!disposed&&current?.choice!=='native'&&!loaded.has(id))waiting.add(id);
+        if(!disposed&&current?.choice!=='native'&&!loaded.has(id)){
+          waiting.add(id);
+          if(sheet.channel)post({type:'Font',id});
+        }
       });
     }
   }
@@ -442,11 +448,37 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
 
   function choose(id){
     if(current.choice===id)return;
-    commit({...current,choice:id,last:id==='native'?current.last:id});
+    commit({...current,choice:id,last:id==='native'?current.last:id},{type:'SetTheme',id});
   }
-  function commit(next){
+  const outstanding=new Map();
+  let sequence=0,version=0n,confirmed;
+  function post(op){
+    if(disposed||!sheet.channel)return;
+    const id=++sequence;
+    if(op.type!=='Font')outstanding.set(id,op.type);
+    window.__codexThemeBridge(JSON.stringify({owner:sheet.owner,scope:sheet.channel,id,op}));
+  }
+  function commit(next,op){
     apply(next);
-    pending={selection:next,time:Date.now()};
+    if(sheet.channel)post(op);
+    else pending={selection:next,time:Date.now()};
+  }
+  // 确认和快照相互独立。尚有后续预览时先记住最新权威值，避免旧确认造成闪回。
+  function snapshot(message){
+    if(disposed||message.owner!==sheet.owner||message.scope!==sheet.channel)return false;
+    const kind=outstanding.get(message.ack);
+    if(kind)outstanding.delete(message.ack);
+    if(kind==='Maintenance'){request=null;state=null}
+    if(message.controls)showMaintenance(message.controls);
+    if(message.library)respond(message.library);
+    if(message.error)respond({error:message.error});
+    if(message.selection&&/^\d{1,20}$/.test(message.version)&&BigInt(message.version)>=version){
+      version=BigInt(message.version);
+      confirmed=message.selection;
+    }
+    if(confirmed&&![...outstanding.values()].some(x=>x.startsWith('Set')||x==='ResetFonts')&&
+      JSON.stringify(confirmed)!==JSON.stringify(current))apply(confirmed);
+    return true;
   }
   // 切回官方时只保留面板自身的布局规则，不覆盖官方主题或字体。
   let stopTracking;
@@ -555,8 +587,9 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   observer.observe(document.body,{childList:true,subtree:true,attributeOldValue:true,attributeFilter:[
     'data-settings-panel','data-settings-page','data-settings-search-entry','data-testid'
   ]});
-  sheet.panel={refresh,receiveFont,fontBlock,revision,respond,dispose(){
+  sheet.panel={refresh,receiveFont,fontBlock,revision,respond,snapshot,dispose(){
     disposed=true;
+    outstanding.clear();
     sheet.stopDirectory?.();
     sheet.replaceSync('');
     stopTracking?.();

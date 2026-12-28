@@ -7,6 +7,7 @@ import {withHost} from './host.mjs';
 import {previewUrl} from './frontend-ui.mjs';
 import {updateSheet} from '../apps/theme/src/sheet.mjs';
 import {randomUUID} from 'node:crypto';
+import {panelEvaluate} from './panel-context.mjs';
 
 await withHost({service:true,edge:true},async({folder,browser,startService,signal})=>{
   const page=await browser.newPage();
@@ -39,6 +40,7 @@ await withHost({service:true,edge:true},async({folder,browser,startService,signa
           owner=next;
           console.log(label,JSON.stringify({startToReadyMs:Math.round(ready-begin),ownerToReadyMs:Math.round(ready-lock),
             withinInstallBudget:ready-begin<=15000}));
+          if(process.env.THEME_TEST_HUB==='1')assert.ok(ready-begin<15000);
           return;
         }
       }
@@ -53,6 +55,40 @@ await withHost({service:true,edge:true},async({folder,browser,startService,signa
   await current.crash();
   assert.equal(await read('owner'),owner);
   await start('前任异常退出');
+  if(process.env.THEME_TEST_HUB==='1'){
+    // 不向服务发送任何缺失提示。清掉整张表，必须由在线续期发现并恢复。
+    const then=performance.now();
+    await panelEvaluate(page,()=>{
+      const key=Symbol.for('local.codex.theme.studio.sheet'),sheet=window[key];
+      clearTimeout(sheet.timer);
+      sheet.panel.dispose();
+      document.adoptedStyleSheets=document.adoptedStyleSheets.filter(s=>s!==sheet);
+      delete window[key];
+    });
+    await page.waitForFunction(()=>getComputedStyle(document.documentElement)
+      .getPropertyValue('--codex-theme-ready').trim()==='1',null,{timeout:8500});
+    await current.verify('native');
+    console.log('无推送重挂 ms',Math.round(performance.now()-then));
+    assert.equal(await page.evaluate(()=>document.adoptedStyleSheets.length),1);
+    await current.crash();
+    const saved=owner;
+    const foreign=randomUUID();
+    const change=value=>panelEvaluate(page,o=>{window[Symbol.for('local.codex.theme.studio.sheet')].owner=o},value);
+    await change(foreign);
+    current=await startService();
+    await delay(1300,null,{signal});
+    const intermediate=await read('owner');
+    assert.ok(intermediate&&intermediate!==saved);
+    assert.ok(!(await read('ready')).startsWith(intermediate+' '),'陌生归属误报成功');
+    await current.crash();
+    assert.equal(await panelEvaluate(page,o=>window[Symbol.for('local.codex.theme.studio.sheet')]?.owner===o,foreign),true);
+    await change(saved);
+    await start('连续异常退出');
+    await current.stop();
+    assert.equal(await page.evaluate(()=>document.adoptedStyleSheets.length),0);
+    await page.close();
+    return;
+  }
   await current.crash();
   const previous=await read('owner');
   assert.equal(previous,owner);

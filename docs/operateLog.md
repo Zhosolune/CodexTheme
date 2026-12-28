@@ -1,5 +1,10 @@
 # 操作记录
 
+## 2026-12-28 22:20 · 新增、修改 · 阶段 3 事件与交接
+
+- **实现**　`apps/theme/src/service/`、`catalog.rs`、`controls.rs`、`panel.mjs` 改用具名世界事件和完整快照，分开维护与配置操作，增加跨进程归属记录和缺失即重挂。
+- **已测试**　`tests/hub-events.mjs`、`service-handoff.mjs`、`card-pilot.mjs`、双窗 100 次、Hub UI 8 组、离线 Store、Rust 64 项、核心 25 项和 Clippy 通过。详见[阶段记录](plans/v0.6.0-阶段验证记录.md)。下一步验证首帧预注与撤销。
+
 ## 2026-12-28 22:10 · 修改 · 持久 CDP 阶段 2 验收
 
 - **完成**　按确认的范围保留变更文件行的目录补全。`apps/theme/src/service/directory.mjs`、`service/managed.rs`、`panel.mjs`、`sheet.mjs` 与 `packages/theme-core/file-labels.mjs` 将兼容逻辑限制为主文档内按行显示，释放面板时撤销。目录不传入 Rust。
