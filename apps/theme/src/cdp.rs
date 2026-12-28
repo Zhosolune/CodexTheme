@@ -9,25 +9,14 @@ use tungstenite::{Message, client};
 
 use crate::{Result, windows::Instance};
 
+// 阶段 1 只在测试构建中验证持久通道，旧服务仍独立运行。
+#[cfg(test)]
+pub(crate) mod hub;
+
 const SHEET: &str = include_str!("sheet.mjs");
 const TIMEOUT: &str = "桌面窗口响应超时。";
 const CONNECT: &str = "无法连接桌面窗口。";
 const REJECTED: &str = "桌面端拒绝加载样式。";
-
-// 仅测试服务计数，独立探针属于其他进程。只统计应用载荷字节，不保存任何内容。
-#[cfg(test)]
-pub(crate) mod sample {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    pub static LISTS: AtomicU64 = AtomicU64::new(0);
-    pub static HANDSHAKES: AtomicU64 = AtomicU64::new(0);
-    pub static SENT: AtomicU64 = AtomicU64::new(0);
-    pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
-
-    pub fn snapshot() -> serde_json::Value {
-        serde_json::json!({"lists": LISTS.load(Relaxed), "handshakes": HANDSHAKES.load(Relaxed),
-            "sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed)})
-    }
-}
 
 /// 只接受 Codex 应用页和可以安全拼到固定 WebSocket 路径的目标 ID。
 pub fn target_allowed(target: &Value) -> bool {
@@ -174,4 +163,19 @@ pub fn send(
         });
     }
     Ok(results)
+}
+
+// 仅测试服务计数，独立探针属于其他进程。只统计应用载荷字节，不保存任何内容。
+#[cfg(test)]
+pub(crate) mod sample {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static LISTS: AtomicU64 = AtomicU64::new(0);
+    pub static HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+    pub static SENT: AtomicU64 = AtomicU64::new(0);
+    pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn snapshot() -> serde_json::Value {
+        serde_json::json!({"lists": LISTS.load(Relaxed), "handshakes": HANDSHAKES.load(Relaxed),
+            "sent": SENT.load(Relaxed), "received": RECEIVED.load(Relaxed)})
+    }
 }
