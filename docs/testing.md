@@ -92,6 +92,8 @@
 - 单服务扩展性用 `node tests/plan-scaling.mjs --mode batch --windows 5 --quick`。窗口数可选 1、3、5，模式可选 `base`（关闭试验）、`serial`（串行）、`batch`（合批）。去掉 `--quick` 后测一段外观页和三段空闲，每段稳定 4 秒再测 120 秒。加 `--sync` 时输出 `READY` 和本次测试服务 PID，等待标准输入 `go` 统一起跑。驱动只输出管道计数与时间戳，内核 ETW 另行启动。对照旧版本时将同一脚本放到对应临时导出的 `tests/`，各用独立构建目录，详见[合批续期验证](plans/动态任务清单-第二阶段合批续期验证.md)。
 - 异步确认用 `node tests/plan-trial.mjs --async` 和 `node tests/plan-trial.mjs --async --faults`。扩展性脚本另支持 `--mode async`。这些模式共用原合批发送、6 秒续期及 20 秒失联期限。
 - 异常控制延迟使用 `node tests/plan-control.mjs --mode async --offset 250`。改用 `--mode sync` 对照同步合批。偏移可选 250、1500、3000 毫秒，加 `--isolated` 改为挂起隔离侧应答，`--paired` 互换关闭与销毁对象，`--barrier` 等待标准输入 `go` 后开始。三窗脚本只改本轮独立目录的标记文件，正常模式最后会关闭测试服务。不要将故障计数混入无故障空闲区间。详见[异常控制延迟验证](plans/动态任务清单-第二阶段异常控制延迟验证.md)。
+- 第三阶段用 `node tests/plan-trial.mjs --cards` 在隔离 Edge 复用三窗回放，自动采用异步合批，验证定位、同帧合并、折叠、虚拟回收、滚动和清理。用 `node tests/plan-render.mjs --quick` 快速检查计量，去掉 `--quick` 测 20 轮，另加 `--raw` 输出逐轮数据。ETW 的 A/D/E 三组分别给单窗 `plan-scaling.mjs` 加 `--mode base --timeline`、`--mode async --timeline` 和 `--mode async --cards`。详见[第三阶段实测](plans/动态任务清单-第三阶段验证.md)。
+
 - 跨版验证需要先将 v0.5.0 的安装包及更新资源保存在 `dist/v0.5.0/`，再构建当前包。运行 `cargo test --locked -p codex-theme --lib isolated_delivery_upgrade -- --ignored`。临时目录使用实际发行文件，模拟最终注册和验活超时，不启动已安装的服务。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_hub -- --ignored --nocapture` 验证离线 Store。首次核实进程、包身份、监听和文档后，正式挂载和撤销均走 Hub，诊断使用独立只读连接。
 

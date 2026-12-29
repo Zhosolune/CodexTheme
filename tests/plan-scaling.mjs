@@ -6,9 +6,11 @@ import {once} from 'node:events';
 import {withHost} from './host.mjs';
 import {openClient} from './service-ui.mjs';
 import {previewUrl} from './frontend-ui.mjs';
+import {prepareCards} from './plan-dom.mjs';
 
 const {values:args}=parseArgs({options:{mode:{type:'string'},windows:{type:'string'},
-  quick:{type:'boolean'},sync:{type:'boolean'}}});
+  quick:{type:'boolean'},sync:{type:'boolean'},timeline:{type:'boolean'},cards:{type:'boolean'}}});
+if(args.cards)assert.equal(args.mode,'async');
 const n=Number(args.windows),mode=args.mode;
 assert.ok([1,3,5].includes(n)&&['base','serial','batch','async'].includes(mode));
 delete process.env.THEME_TEST_PLAN_FAULT;
@@ -48,6 +50,7 @@ async function attach(page){
     }
     return values;
   }
+  if(args.cards||args.timeline)await prepareCards(page,args.cards);
   if(mode!=='base'){
     await page.waitForFunction(()=>!!window.__themePlanTrial,undefined,{timeout:10000});
     await page.evaluate(()=>{
@@ -56,6 +59,7 @@ async function attach(page){
       window.dispatchEvent(new MessageEvent(window.__themePlanTrial.epoch+'-input',{data,source:window,origin:location.origin}));
     });
   }
+  if(args.cards)await page.locator('[data-plan-card]').waitFor({timeout:5000});
   return {stats,close:()=>session.detach()};
 }
 
@@ -85,6 +89,7 @@ await withHost({edge:true,service:true,sampling:true},async host=>{
       if(mode==='base'){assert.deepEqual([a,b],[null,null]);continue}
       assert.ok(a&&b&&!a.closed&&!b.closed);
       assert.deepEqual([a.forward,b.writes,b.entries],[1,1,1]);
+      if(args.cards)assert.deepEqual([b.cards.active,b.cards.frames,b.cards.draws],[1,1,1]);
       assert.equal(a.serial,b.serial);
       serials.push(a.serial);
     }
@@ -114,5 +119,5 @@ await withHost({edge:true,service:true,sampling:true},async host=>{
   await client.verify('theme',n);
   for(const p of probes)await p.close();
   await client.close();
-  console.log('RESULT '+JSON.stringify({pid:child.pid,mode,n,before,after,parts}));
+  console.log('RESULT '+JSON.stringify({pid:child.pid,mode,n,cards:!!args.cards,before,after,parts}));
 });

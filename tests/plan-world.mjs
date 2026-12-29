@@ -5,7 +5,7 @@ export function planWorld(epoch,main,receive,owner){
   const input=epoch+'-input',output=epoch+'-summary';
   const states=new Map(),ended=new Set(),encode=new TextEncoder();
   const counts={forward:0,updates:0,duplicates:0,writes:0,ends:0,removed:0,changedRows:0,rejected:0};
-  let total=0,until=0,serial=0,timer,closed=false,cut=false;
+  let total=0,until=0,serial=0,timer,closed=false,cut=false,cards;
   const limit=32768,maxBytes=262144;
   const id=(s,n)=>typeof s==='string'&&s.length<=n&&!!s.trim();
   const exact=(x,keys)=>Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
@@ -64,7 +64,7 @@ export function planWorld(epoch,main,receive,owner){
           if(needed-freed<=maxBytes)break;
         }
         if(!evict.length||needed-freed>maxBytes){counts.rejected++;return}
-        for(const key of evict)states.delete(key);
+        for(const key of evict){states.delete(key);cards?.change(key)}
         total-=freed;
       }
       counts.updates++;
@@ -79,12 +79,15 @@ export function planWorld(epoch,main,receive,owner){
         counts.changedRows+=changed;
       }
       total+=size-(old?.size??0);
-      states.set(k,main?{size}:{size,plan:x.plan});
+      states.set(k,main?{size}:{size,plan:x.plan,manual:old?.manual});
     }
     if(main){
       counts.forward++;
       window.dispatchEvent(new CustomEvent(output,{detail:json}));
-    }else counts.writes++;
+    }else{
+      counts.writes++;
+      cards?.change(k);
+    }
   }
   function handle(e){
     if(!alive())return;
@@ -112,6 +115,7 @@ export function planWorld(epoch,main,receive,owner){
     if(token!==epoch||closed)return false;
     closed=true;
     clearTimeout(timer);window.removeEventListener(event,handle);
+    cards?.close();
     states.clear();ended.clear();total=0;
     if(window[root]===api)delete window[root];
     return true;
@@ -140,7 +144,14 @@ export function planWorld(epoch,main,receive,owner){
       return true;
     },
     cut(){cut=true;return until-performance.now()},
-    stats(){return {...counts,bytes:total,entries:states.size,tombstones:ended.size,serial,closed}},
+    // 仅由隔离测试驱动在指定夹具内挂载，复用原有异步合批续期。
+    mount(factory){
+      if(main||cards||!alive())return false;
+      cards=factory(states,alive);
+      for(const key of states.keys())cards.change(key);
+      return true;
+    },
+    stats(){return {...counts,bytes:total,entries:states.size,tombstones:ended.size,serial,closed,cards:cards?.stats()}},
     // 只有测试驱动传入已知的合成标识；没有窗口间状态传输。
     view(host,thread,turn){
       if(main||!alive())return null;

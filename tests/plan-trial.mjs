@@ -7,7 +7,10 @@ import {withHost} from './host.mjs';
 import {openClient} from './service-ui.mjs';
 import {previewUrl} from './frontend-ui.mjs';
 import {source} from './plan-replay.mjs';
+import {prepareCards} from './plan-dom.mjs';
+import {checkCard,exerciseCards} from './plan-lifecycle.mjs';
 
+const cards=process.argv.includes('--cards');
 const root='window.__themePlanTrial',url=previewUrl+'?target=main';
 const ongoing='inProgress',done='completed',status={C:done,I:ongoing,P:'pending'};
 
@@ -56,6 +59,7 @@ async function replay(windows){
   let events=0,hits=0,unmatched=0;
   for(const [j,win] of windows.entries()){
     const late=j===2;
+    if(cards)await prepareCards(win.page,true,{thread:'b',turn:'0'});
     for(const [i,items] of rounds.entries()){
       const n=i+1;
       if(late&&n<7)continue;
@@ -64,8 +68,20 @@ async function replay(windows){
       let previous=null;
       for(const state of late&&n===7?seq.slice(2):seq){
         const m=message(n,state,n===5&&state!=='IP'?'ACB':'ABC');
+        const here=!(n===4&&j===0||late&&n===7&&state!==done);
+        if(cards)await win.page.evaluate(({n,here,state})=>{
+          const {list,row,composer}=window.planDOM;
+          const id=String(n);
+          const old=list.querySelector('[data-virtualized-turn]');
+          if(!here)old?.remove();
+          else if(old?.firstChild.dataset.contentSearchTurnKey!==id){
+            old?.remove();composer.before(row(id));
+          }
+          if(state==='interrupted')list.querySelectorAll('[data-turn-activity-window],[data-turn-response]').forEach(e=>e.remove());
+        },{n,here,state});
         await win.send(m);events++;
         const v=await win.view(...key);
+        if(cards)await checkCard(win.page,here?v:null);
         if(!m.params.plan){
           if(!previous)assert.equal(v,null);
           else assert.deepEqual(v,{plan:previous,end:state,fold:[4,5,7].includes(n)});
@@ -74,7 +90,6 @@ async function replay(windows){
         previous=m.params.plan;
         assert.deepEqual(v,{plan:previous,end:null,fold:false});
         // 时间线归属由当前窗口传入；有缓存但不在本会话的内容不可匹配。
-        const here=!(n===4&&j===0||late&&n===7);
         const visible=await win.view('local',here?'b':'a',String(n));
         if(here){hits++;assert.deepEqual(visible,v)}else{unmatched++;assert.equal(visible,null)}
         assert.equal(await win.view('remote','b',String(n)),null);
@@ -224,7 +239,9 @@ async function lifecycle(host,client,windows){
     await w.ready(false);
     for(const r of await w.both(retired+'.stats()')){
       assert.deepEqual([r.closed,r.entries,r.bytes,r.tombstones],[true,0,0,0]);
+      if(r.cards)assert.deepEqual([r.cards.active,r.cards.pending,r.cards.queued,r.cards.observing],[0,0,false,false]);
     }
+    if(cards)assert.equal(await w.page.locator('[data-plan-card]').count(),0);
   };
   await Promise.all(windows.map(save));
   const first=(await stats(c))[0].serial;
@@ -337,7 +354,7 @@ async function faults([a,b,c],client){
 }
 
 const inject=process.argv.includes('--faults');
-process.env.THEME_TEST_PLAN=process.argv.includes('--async')?'async':process.argv.includes('--batch')||inject?'batch':'receive';
+process.env.THEME_TEST_PLAN=cards||process.argv.includes('--async')?'async':process.argv.includes('--batch')||inject?'batch':'receive';
 if(inject)process.env.THEME_TEST_PLAN_FAULT='1';
 else delete process.env.THEME_TEST_PLAN_FAULT;
 process.env.THEME_TEST_PLAN_RECONNECT='1';
@@ -354,6 +371,7 @@ await withHost({edge:true,service:true},async host=>{
   assert.equal(new Set(windows.map(w=>w.epoch)).size,3);
   if(inject)return faults(windows,client);
   await replay(windows);
+  if(cards)await exerciseCards(windows,message);
   await isolation(windows);
   await filter(windows);
   if(process.argv.includes('--timing'))await timing(windows[1]);
