@@ -1,11 +1,47 @@
-//! 隔离 Edge 双世界试验。复用服务原有调度，不接入正式安装、配置及主题协议。
+//! 每文档双世界清单。复用主题调度和长连接，按文档独立确认两侧租约。
 use super::*;
 
-const SOURCE: &str = include_str!("../../../../../tests/plan-world.mjs");
+const WORLD_JS: &str = include_str!("plans/world.mjs");
+const VIEW_JS: &str = include_str!("plans/view.mjs");
+const CARD_JS: &str = include_str!("plans/card.mjs");
+
+fn api() -> &'static str {
+    #[cfg(test)]
+    if std::env::var("THEME_TEST_PLAN").as_deref() != Ok("production") {
+        return "__themePlanTrial";
+    }
+    "__codexThemePlans"
+}
+
+pub(super) fn production() -> bool {
+    api() == "__codexThemePlans"
+}
+
+// 默认侧只接收白名单投影器，隔离侧才有渲染、恢复和绑定操作。
+fn source(epoch: Uuid, default: bool, guard: Value) -> String {
+    #[cfg(test)]
+    if api() == "__themePlanTrial" {
+        let body = include_str!("../../../../../tests/plan-world.mjs")
+            .split_once("export function ")
+            .unwrap()
+            .1;
+        let receive = std::env::var("THEME_TEST_PLAN").as_deref() != Ok("lease");
+        return format!("(function {body})('{epoch}',{default},{receive},{guard})");
+    }
+    let world = WORLD_JS.replace("export function ", "function ");
+    let view = if default {
+        "null".into()
+    } else {
+        let view = VIEW_JS.replace("export function ", "function ");
+        let card = CARD_JS.replace("export function ", "function ");
+        format!("(epoch,alive)=>({view})(epoch,alive,{card})")
+    };
+    format!("({world})('{epoch}',{guard},{view})")
+}
 
 /// 实例受唯一执行上下文和独立随机代次约束，不向默认世界透露面板通道。
 pub(super) struct Pair {
-    epoch: Uuid,
+    pub(super) epoch: Uuid,
     isolated: String,
     main: String,
     serial: u64,
@@ -19,8 +55,28 @@ struct Confirmations {
 }
 
 impl Session {
+    // 迟到的查询只交给原始文档的隔离世界，页面还会核对查询序号和已挂载的回复键。
+    pub(super) fn restore_plans(&mut self) {
+        let Some(history) = &self.history else { return };
+        for (page, epoch, id, rows) in history.answers.try_iter() {
+            let Some(pair) = self.docs.get(&page.target).and_then(|d| d.plans.as_ref()) else {
+                continue;
+            };
+            if pair.epoch != epoch || !self.plan_current(&page, pair) {
+                continue;
+            }
+            let script = format!("window.__codexThemePlans?.restore('{epoch}',{id},{rows})");
+            let _ = self.hub.request(
+                &page,
+                "Runtime.evaluate",
+                json!({"uniqueContextId":pair.isolated,"expression":script,"returnByValue":true}),
+                false,
+            );
+        }
+    }
+
     // 等待期间可能换页。仅在文档及两个已核验上下文均未变化时接受应答。
-    fn trial_current(&self, page: &Page, pair: &Pair) -> bool {
+    fn plan_current(&self, page: &Page, pair: &Pair) -> bool {
         self.docs.get(&page.target).is_some_and(|d| {
             d.page == *page
                 && d.world.as_ref().is_some_and(|w| {
@@ -32,7 +88,7 @@ impl Session {
         })
     }
 
-    fn trial_call(&mut self, page: &Page, unique: &str, script: &str) -> Value {
+    fn plan_call(&mut self, page: &Page, unique: &str, script: &str) -> Value {
         self.call(
             page,
             "Runtime.evaluate",
@@ -45,49 +101,50 @@ impl Session {
         .unwrap_or_default()
     }
 
-    fn trial_close(&mut self, page: &Page, pair: &Pair) {
-        let stop = format!("window.__themePlanTrial?.stop('{}')", pair.epoch);
+    fn plan_close(&mut self, page: &Page, pair: &Pair) {
+        let stop = format!("window.{}?.stop('{}')", api(), pair.epoch);
         for ctx in [&pair.main, &pair.isolated] {
             if self.hub.current(page) {
-                self.trial_call(page, ctx, &stop);
+                self.plan_call(page, ctx, &stop);
             }
         }
     }
 
-    fn take_trial(&mut self, page: &Page) -> Option<Pair> {
+    fn take_plans(&mut self, page: &Page) -> Option<Pair> {
         self.docs
             .get_mut(&page.target)
             .filter(|d| d.page == *page)?
-            .trial
+            .plans
             .take()
     }
 
-    pub(super) fn trial_stop(&mut self, page: &Page) {
-        if let Some(pair) = self.take_trial(page) {
+    pub(super) fn plan_stop(&mut self, page: &Page) {
+        if let Some(pair) = self.take_plans(page) {
             if let Some(wait) = &pair.pending {
-                self.hub.trial_cancel(&wait.ids);
+                self.hub.cancel_batch(&wait.ids);
             }
-            self.trial_close(page, &pair);
+            self.plan_close(page, &pair);
         }
     }
 
-    pub(super) fn trial_mode(&mut self, page: &Page, owner: &str, active: bool) {
+    pub(super) fn plan_mode(&mut self, page: &Page, owner: &str, active: bool) {
         if !active {
-            self.trial_stop(page);
+            self.plan_stop(page);
             return;
         }
-        let receive = match std::env::var("THEME_TEST_PLAN").as_deref() {
-            Ok("lease") => false,
-            Ok("receive" | "batch" | "async") => true,
-            _ => return,
-        };
-        if fixture_url(&self.hub.host).is_none() {
+        #[cfg(test)]
+        if fixture_url(&self.hub.host).is_none()
+            || !matches!(
+                std::env::var("THEME_TEST_PLAN").as_deref(),
+                Ok("production" | "lease" | "receive" | "batch" | "async")
+            )
+        {
             return;
         }
         let Some(doc) = self
             .docs
             .get(&page.target)
-            .filter(|d| d.page == *page && d.trial.is_none())
+            .filter(|d| d.page == *page && d.plans.is_none())
         else {
             return;
         };
@@ -103,49 +160,54 @@ impl Session {
             pending: None,
         };
         // 同文档短断连仅恢复本服务持有的原配对，两侧代次及序号须完全一致。
-        let probe = format!("window.__themePlanTrial?.resume({})", json!(owner));
-        let prior = self.trial_call(page, &pair.isolated, &probe);
+        let probe = format!("window.{}?.resume({})", api(), json!(owner));
+        let prior = self.plan_call(page, &pair.isolated, &probe);
         if let (Some(epoch), Some(serial)) = (
             prior[0].as_str().and_then(|s| Uuid::parse_str(s).ok()),
             prior[1].as_u64(),
         ) {
             pair.epoch = epoch;
             pair.serial = serial;
-            let check = format!("window.__themePlanTrial?.matches('{epoch}',{serial})");
-            if self.trial_current(page, &pair)
-                && self.trial_call(page, &pair.main, &check) == true
-                && self.trial_current(page, &pair)
+            let check = format!("window.{}?.matches('{epoch}',{serial})", api());
+            if self.plan_current(page, &pair)
+                && self.plan_call(page, &pair.main, &check) == true
+                && self.plan_current(page, &pair)
             {
-                self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+                self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
             } else {
-                self.trial_close(page, &pair);
+                self.plan_close(page, &pair);
             }
             return;
         }
-        let body = SOURCE.split_once("export function ").unwrap().1;
         for (default, ctx) in [(false, &pair.isolated), (true, &pair.main)] {
             let guard = if default { Value::Null } else { json!(owner) };
-            let script = format!(
-                "(function {body})('{}',{default},{receive},{guard})",
-                pair.epoch
-            );
-            if self.trial_call(page, ctx, &script) != true || !self.trial_current(page, &pair) {
-                self.trial_close(page, &pair);
+            let script = source(pair.epoch, default, guard);
+            if self.plan_call(page, ctx, &script) != true || !self.plan_current(page, &pair) {
+                self.plan_close(page, &pair);
                 return;
             }
         }
-        self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+        self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
+        if production()
+            && self.evaluate(page, "window.__codexThemePlans?.start()", true)
+                != Ok(Value::Bool(true))
+        {
+            self.plan_stop(page);
+        }
     }
 
-    /// 原生页或未挂载页继续走原续期路径，合批仅处理已配对的隔离夹具。
-    pub(super) fn trial_batches(
+    /// 原生页或未挂载页继续走原续期路径，每批最多五对。
+    pub(super) fn plan_batches(
         &mut self,
         pages: Vec<Page>,
         theme: &str,
     ) -> Result<(Vec<Page>, Option<Instant>)> {
+        #[cfg(not(test))]
+        let asynchronous = true;
+        #[cfg(test)]
         let asynchronous = match std::env::var("THEME_TEST_PLAN").as_deref() {
             Ok("batch") => false,
-            Ok("async") => true,
+            Ok("async" | "production") => true,
             _ => return Ok((pages, None)),
         };
         let mut ordinary = Vec::new();
@@ -153,10 +215,10 @@ impl Session {
         for group in pages.chunks(5) {
             let mut pairs = Vec::new();
             for page in group {
-                if let Some(pair) = self.take_trial(page) {
+                if let Some(pair) = self.take_plans(page) {
                     // 异常长暂停后不得覆盖尚未完成的旧轮次，先撤销旧代次。
                     if pair.pending.is_some() {
-                        self.abandon_trial(page, &pair);
+                        self.abandon_plans(page, &pair);
                         ordinary.push(page.clone());
                         continue;
                     }
@@ -181,21 +243,26 @@ impl Session {
         theme: &str,
         asynchronous: bool,
     ) -> Result<Option<Instant>> {
+        #[cfg(test)]
         let faults = std::env::var_os("THEME_TEST_PLAN_FAULT").is_some();
         let mut calls = Vec::with_capacity(pairs.len() * 2);
         for (page, pair) in &mut pairs {
             pair.serial += 1;
             let renew = format!(
-                "window.__themePlanTrial?.renew('{}',{})===true",
-                pair.epoch, pair.serial
+                "window.{}?.renew('{}',{})===true",
+                api(),
+                pair.epoch,
+                pair.serial
             );
             for (ctx, expression) in [
                 (&pair.isolated, format!("[{theme},{renew}]")),
                 (&pair.main, renew),
             ] {
+                #[allow(unused_mut)]
                 let mut params =
                     json!({"uniqueContextId":ctx,"returnByValue":true,"expression":expression});
                 // 只在故障夹具中允许页面延后给出应答，计时样本与串行版的请求内容相同。
+                #[cfg(test)]
                 if faults {
                     params["awaitPromise"] = json!(true);
                     params["expression"] = json!(format!(
@@ -207,7 +274,7 @@ impl Session {
         }
         let sent = Instant::now();
         let end = sent + Duration::from_secs(4);
-        let ids = self.hub.trial_submit(calls, end)?;
+        let ids = self.hub.submit_batch(calls, end)?;
         if asynchronous {
             // 入队期间不驱动路由。返回主循环前将两个 ID 绑定到原文档，等待普通 Answer。
             for ((page, mut pair), ids) in pairs.into_iter().zip(ids.as_chunks::<2>().0) {
@@ -215,7 +282,7 @@ impl Session {
                     ids: *ids,
                     accepted: [false; 2],
                 });
-                self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+                self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
             }
             return Ok(None);
         }
@@ -236,7 +303,7 @@ impl Session {
                 Event::Answer(page, id, result) => {
                     if let Some(i) = ids.iter().position(|slot| *slot == id) {
                         let (expected, pair) = &pairs[i / 2];
-                        if page == **expected && self.trial_current(expected, pair) {
+                        if page == **expected && self.plan_current(expected, pair) {
                             answers[i] = Some(
                                 result
                                     .map(|mut r| r["result"]["value"].take())
@@ -251,7 +318,7 @@ impl Session {
             }
         }
         let expired = Instant::now() >= end;
-        self.hub.trial_cancel(&ids);
+        self.hub.cancel_batch(&ids);
         let mut stops = Vec::new();
         for ((page, pair), ack) in pairs.into_iter().zip(answers.as_chunks::<2>().0) {
             if !self.hub.current(page) {
@@ -261,9 +328,9 @@ impl Session {
             if isolated[0] == true
                 && isolated[1] == true
                 && ack[1].as_ref() == Some(&Value::Bool(true))
-                && self.trial_current(page, &pair)
+                && self.plan_current(page, &pair)
             {
-                self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+                self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
             } else {
                 // 单侧超时仅撤销本窗清单，不为其追加同步等待。只有主题明确失效才重挂。
                 stops.extend(Self::stop_calls(page, &pair));
@@ -276,13 +343,13 @@ impl Session {
             // 撤销应答由正常事件循环消化。断连或队列已满时仍有独立的 20 秒失联清理。
             let _ = self
                 .hub
-                .trial_submit(stops, Instant::now() + Duration::from_secs(4));
+                .submit_batch(stops, Instant::now() + Duration::from_secs(4));
         }
         Ok(expired.then_some(sent))
     }
 
     fn stop_calls(page: &Page, pair: &Pair) -> [(Page, Value); 2] {
-        let stop = format!("window.__themePlanTrial?.stop('{}')", pair.epoch);
+        let stop = format!("window.{}?.stop('{}')", api(), pair.epoch);
         [&pair.main, &pair.isolated].map(|ctx| {
             (
                 page.clone(),
@@ -292,12 +359,12 @@ impl Session {
     }
 
     // 不在事件处理栈中同步调用页面，避免再次等待失效侧和递归处理应答。
-    fn abandon_trial(&mut self, page: &Page, pair: &Pair) {
+    fn abandon_plans(&mut self, page: &Page, pair: &Pair) {
         if let Some(wait) = &pair.pending {
-            self.hub.trial_cancel(&wait.ids);
+            self.hub.cancel_batch(&wait.ids);
         }
         if self.hub.current(page) {
-            let _ = self.hub.trial_submit(
+            let _ = self.hub.submit_batch(
                 Self::stop_calls(page, pair).into(),
                 Instant::now() + Duration::from_secs(4),
             );
@@ -305,8 +372,8 @@ impl Session {
     }
 
     /// 普通驱动和嵌套同步调用都可能先读到确认。只消费原页面、原配对的在途 ID。
-    pub(super) fn trial_answer(&mut self, page: &Page, id: u64, result: Result<Value>) {
-        let Some(pair) = self.docs.get(&page.target).and_then(|d| d.trial.as_ref()) else {
+    pub(super) fn plan_answer(&mut self, page: &Page, id: u64, result: Result<Value>) {
+        let Some(pair) = self.docs.get(&page.target).and_then(|d| d.plans.as_ref()) else {
             return;
         };
         let Some(side) = pair
@@ -316,8 +383,8 @@ impl Session {
         else {
             return;
         };
-        let current = self.trial_current(page, pair);
-        let Some(mut pair) = self.take_trial(page) else {
+        let current = self.plan_current(page, pair);
+        let Some(mut pair) = self.take_plans(page) else {
             return;
         };
         let value = result
@@ -329,7 +396,7 @@ impl Session {
             value == true
         };
         if !current || !ok {
-            self.abandon_trial(page, &pair);
+            self.abandon_plans(page, &pair);
             if current && side == 0 && value[0] == false {
                 self.reset(page);
             }
@@ -340,30 +407,33 @@ impl Session {
         if wait.accepted == [true, true] {
             pair.pending = None
         }
-        self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+        self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
     }
 
     // 隔离侧搭乘原有续期。独立获取两侧确认，试验故障不触发主题重挂。
-    pub(super) fn trial_renew(&mut self, page: &Page, theme: &str) -> bool {
-        let Some(mut pair) = self.take_trial(page) else {
+    #[cfg(test)]
+    pub(super) fn plan_renew(&mut self, page: &Page, theme: &str) -> bool {
+        let Some(mut pair) = self.take_plans(page) else {
             return false;
         };
         pair.serial += 1;
         let renew = format!(
-            "window.__themePlanTrial?.renew('{}',{})===true",
-            pair.epoch, pair.serial
+            "window.{}?.renew('{}',{})===true",
+            api(),
+            pair.epoch,
+            pair.serial
         );
-        let result = self.trial_call(page, &pair.isolated, &format!("[{theme},{renew}]"));
+        let result = self.plan_call(page, &pair.isolated, &format!("[{theme},{renew}]"));
         let theme_ok = result.get(0) == Some(&Value::Bool(true));
         if theme_ok
             && result[1] == true
-            && self.trial_current(page, &pair)
-            && self.trial_call(page, &pair.main, &renew) == true
-            && self.trial_current(page, &pair)
+            && self.plan_current(page, &pair)
+            && self.plan_call(page, &pair.main, &renew) == true
+            && self.plan_current(page, &pair)
         {
-            self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+            self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
         } else {
-            self.trial_close(page, &pair);
+            self.plan_close(page, &pair);
             if !theme_ok {
                 self.reset(page);
             }

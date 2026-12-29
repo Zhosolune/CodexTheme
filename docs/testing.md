@@ -87,6 +87,7 @@
 - Edge 和 Store 均走同一条持久连接。依次运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 和 `node tests/connection-baseline.mjs --quick`。采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。正式对照去掉 `--quick`。旧路径基线见提交 `4558db8`。
 - 依次运行 `node tests/hub-events.mjs`、`node tests/window-latency.mjs` 和 `node tests/font-controls.mjs`。覆盖并发字段合并、写盘失败恢复、100 次双窗操作和两款更纱冷加载期间连续切换、进入安全模式、旧字体撤销。
 - 运行 `node tests/preload.mjs` 核对两种主题各 20 次首帧、同表接管和退出清理。`node tests/card-pilot.mjs` 保留早期最小渲染与共享标记对照。
+- 正式清单回归使用 `node tests/plan-service.mjs`。单窗无头 Edge 驱动面板开关、正式消息、键盘折叠、终态和撤回，重启测试服务并以新页面仅从本地数据库恢复。命令不连接日常客户端。以下阶段性脚本保留作已有场景的回放对照。
 - 运行 `node tests/plan-trial.mjs` 在独立无头 Edge 三窗回放第一阶段的匿名事件顺序，检查预过滤、快照、终态、容量、同文档重连、单侧丢续期和失联自清。仅该命令显式启用试验和断连注入。含两次真实的 20 秒期限等待，无需登录，不生成卡片。调度对照见[第二阶段实测](plans/动态任务清单-第二阶段验证.md)。
 - 加 `--batch` 对同一套三窗场景启用合批续期。另跑 `node tests/plan-trial.mjs --batch --faults`，检查同窗逆序、不同窗口分别缺少一侧应答、迟到结果、健康窗口续期和主题通道稳定。故障模式只为该命令开启，切勿用于正常计时。
 - 单服务扩展性用 `node tests/plan-scaling.mjs --mode batch --windows 5 --quick`。窗口数可选 1、3、5，模式可选 `base`（关闭试验）、`serial`（串行）、`batch`（合批）。去掉 `--quick` 后测一段外观页和三段空闲，每段稳定 4 秒再测 120 秒。加 `--sync` 时输出 `READY` 和本次测试服务 PID，等待标准输入 `go` 统一起跑。驱动只输出管道计数与时间戳，内核 ETW 另行启动。对照旧版本时将同一脚本放到对应临时导出的 `tests/`，各用独立构建目录，详见[合批续期验证](plans/动态任务清单-第二阶段合批续期验证.md)。
@@ -94,7 +95,7 @@
 - 异常控制延迟使用 `node tests/plan-control.mjs --mode async --offset 250`。改用 `--mode sync` 对照同步合批。偏移可选 250、1500、3000 毫秒，加 `--isolated` 改为挂起隔离侧应答，`--paired` 互换关闭与销毁对象，`--barrier` 等待标准输入 `go` 后开始。三窗脚本只改本轮独立目录的标记文件，正常模式最后会关闭测试服务。不要将故障计数混入无故障空闲区间。详见[异常控制延迟验证](plans/动态任务清单-第二阶段异常控制延迟验证.md)。
 - 第三阶段用 `node tests/plan-trial.mjs --cards` 在隔离 Edge 复用三窗回放，自动采用异步合批，验证定位、同帧合并、折叠、虚拟回收、滚动和清理。用 `node tests/plan-render.mjs --quick` 快速检查计量，去掉 `--quick` 测 20 轮，另加 `--raw` 输出逐轮数据。ETW 的 A/D/E 三组分别给单窗 `plan-scaling.mjs` 加 `--mode base --timeline`、`--mode async --timeline` 和 `--mode async --cards`。详见[第三阶段实测](plans/动态任务清单-第三阶段验证.md)。
 - 第四阶段用 `node tests/plan-windows.mjs` 在独立无头 Edge 验证跨会话、独立折叠、晚进入、列表整体替换、后台恢复与卡片重挂。无需登录。真实 Store 的隐藏列表与整条列表销毁分开记录，详见[第四阶段多窗口验证](plans/动态任务清单-第四阶段验证.md)。
-- 第五阶段先运行 `cargo test --locked -p codex-theme --bin CodexThemeService tests::history`，准备 SQLite 测试依赖并验证锁冲突和损坏保护。再运行 `node tests/plan-history.mjs --measure`。两个独立无头 Edge 依次启动，自动中断本轮持有未提交事务的测试子进程。去掉 `--measure` 跳过容量和耗时测试。所有数据库都在测试根下的 `.local/data/`，无需登录。单窗空闲对照用 `node tests/plan-scaling.mjs --mode async --windows 1 --cards`，历史组另加 `--history`。详见[第五阶段持久化验证](plans/动态任务清单-第五阶段持久化验证.md)。
+- 第五阶段先运行 `cargo test --locked -p codex-theme --bin CodexThemeService history::`，复用正式 SQLite 模块并验证锁冲突和损坏保护。再运行 `node tests/plan-history.mjs --measure`。两个独立无头 Edge 依次启动，自动中断本轮持有未提交事务的测试子进程。去掉 `--measure` 跳过容量和耗时测试。所有数据库都在测试根下的 `.local/data/`，无需登录。单窗空闲对照用 `node tests/plan-scaling.mjs --mode async --windows 1 --cards`，历史组另加 `--history`。详见[第五阶段持久化验证](plans/动态任务清单-第五阶段持久化验证.md)。
 
 - 跨版验证需要先将 v0.5.0 的安装包及更新资源保存在 `dist/v0.5.0/`，再构建当前包。运行 `cargo test --locked -p codex-theme --lib isolated_delivery_upgrade -- --ignored`。临时目录使用实际发行文件，模拟最终注册和验活超时，不启动已安装的服务。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_hub -- --ignored --nocapture` 验证离线 Store。首次核实进程、包身份、监听和文档后，正式挂载和撤销均走 Hub，诊断使用独立只读连接。

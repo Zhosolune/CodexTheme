@@ -24,7 +24,7 @@
 .\CodexTheme-Setup-x64.exe install --service-only | Out-Host
 ```
 
-默认安装到 `%LOCALAPPDATA%\Programs\CodexTheme`，注册当前用户登录启动，把专用 `bin` 目录加入用户 PATH。完整版还会添加 Windows 卸载记录并缓存一份离线修复包。关闭管理窗口后主题继续运行。
+新安装默认使用 `~/.codex/codex-theme/`。首次安装若指定绝对路径 `CODEX_HOME`，则使用其下的 `codex-theme/`。后续维护沿用登记位置，旧版 `%LOCALAPPDATA%\Programs\CodexTheme` 原地升级。两种安装都会注册当前用户登录启动，把专用 `bin` 目录加入用户 PATH。完整版还会添加 Windows 卸载记录并缓存一份离线修复包。关闭管理窗口后主题继续运行。
 
 **只在可信电脑上使用。** 默认开启原版联动，服务会尝试在窗口出现前结束刚启动的无参数 ChatGPT，带联动参数重开一次。官方文件和快捷方式保持原样。联动会开启本机回环调试端口，同机其他程序可能访问该端口。
 
@@ -34,9 +34,20 @@
 4. 如有可信的 `.cdtheme`，点击「导入主题」并确认作者、版本和许可。同一标识可更新。通过「我的主题」切换或移除，原始文件保留。同一时间只允许一个窗口确认导入。请在原窗口确认或取消。关闭该窗口、离开外观页或等待 120 秒后，其他窗口可重新导入。
 5. **检查更新**统一在 ChatGPT 外观面板中进行。面板会标明安装模式。没有在线发布源时请使用新版安装包修复。
 
+## 动态任务清单
+
+选择 Codex Theme 配色后，**设置 → 外观 → Codex Theme → 动态任务清单** 默认开启。客户端发出任务计划时，卡片显示在对应用户消息下方。服务不修改官方工具配置，也不会从对话文字推测步骤。
+
+![动态任务清单进行中和完成收起的示例](docs/images/task-plans.png)
+
+- 标题显示已完成数、总数和当前步骤。点击标题或聚焦后按回车、空格切换折叠。成功结束且步骤全部完成时自动收起。失败、中断或尚未完成时默认展开。手动选择只在本窗口内记忆。
+- 切换会话、滚动到旧回复或重启后，按当前时间线已挂载的回复恢复。缺少终态时显示“最后进度 · 待确认”。首次启用前的历史无本地记录可供恢复。
+- 安装目录下的 `.local/data/task-plans.db` 按 Windows 用户、宿主、会话和回复保存最新步骤、状态及必要标识。采用未加密的 SQLite，步骤可能包含个人信息。共用同一 Windows 用户的多个 ChatGPT 账号共用该用户分区。服务不保存整段聊天、原始通知或登录凭据。
+- 关闭清单开关、切回官方外观或进入安全模式会停用清单。历史保留到主动清除，升级、修复、回退和普通卸载均保留。清空时先正常停止服务，再只删除上述数据库。数据库不可用时仍显示实时步骤，异常断电可能丢失最近尚未提交的变化。
+
 ## 命令行管理
 
-新开终端运行 `codex-theme --help`。如果终端尚未刷新 PATH，直接使用 `& "$env:LOCALAPPDATA\Programs\CodexTheme\bin\codex-theme.exe" status`。所有命令可在末尾追加 `--json`。
+新开终端运行 `codex-theme --help`。如果终端尚未刷新 PATH，默认新安装可直接使用 `& "$HOME\.codex\codex-theme\bin\codex-theme.exe" status`。所有命令可在末尾追加 `--json`。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -51,7 +62,7 @@
 ### 模式转换与卸载
 
 - 命令行指定 `install --full` 安装完整版，指定 `install --service-only` 仅部署服务。原有的 `install` 命令仍默认仅部署服务。已安装时显式指定另一种模式即可原地转换，也可再次双击安装包进行切换。
-- 完整版可在管理界面或 Windows「已安装的应用」中卸载。两种模式均支持 `codex-theme uninstall`，也可以运行 `.\CodexTheme-Setup-x64.exe uninstall | Out-Host`。卸载保留个人主题和配置。完全退出 ChatGPT 可关闭本次启动的调试端口。
+- 完整版可在管理界面或 Windows「已安装的应用」中卸载。两种模式均支持 `codex-theme uninstall`，也可以运行 `.\CodexTheme-Setup-x64.exe uninstall | Out-Host`。卸载保留个人主题、配置和清单历史。完全退出 ChatGPT 可关闭本次启动的调试端口。
 - v0.4.0 等旧版受管安装按仅服务模式升级。旧开发目录仅支持原地维护服务，切换前需先卸载该目录的常驻服务。
 
 服务在程序同级的 `.local/resident/choice` 记录选择，在 `.local/resident/themes/` 保存最多 64 套个人主题。兼容旧版编号。旧版已启用常驻时，将安装程序放在原 CodexThemeService.exe 旁运行以就地维护。旧版目录中的其他程序和资源仍保留。原工作室的个人主题库只由 Studio 使用。
@@ -61,7 +72,7 @@
 在 PowerShell 中进入安装目录运行以下命令。开发目录就地部署时，将第一行改成进入服务程序所在的目录。诊断需要使用新版服务程序。
 
 ```powershell
-Set-Location "$env:LOCALAPPDATA\Programs\CodexTheme"
+Set-Location "$HOME\.codex\codex-theme" # 若是旧版或自定义位置，改用实际安装目录
 .\CodexThemeService.exe doctor | Out-Host
 .\CodexThemeService.exe verify | Out-Host
 ```

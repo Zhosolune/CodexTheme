@@ -24,6 +24,9 @@ pub(super) enum Operation {
     ResetFonts {
         theme: String,
     },
+    SetPlans {
+        enabled: bool,
+    },
     SetWidth {
         mode: WidthMode,
     },
@@ -81,6 +84,7 @@ fn defaults(catalog: &Catalog, id: &str) -> Result<Fonts> {
 
 pub(super) struct State {
     pub selected: Selection,
+    pub plans: bool,
     pub version: u64,
 }
 
@@ -98,12 +102,20 @@ impl State {
         };
         Self {
             selected,
+            plans: !safe
+                && match fs::read(dir.join("task-plans")) {
+                    Ok(value) => value == b"on",
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                },
             version: 0,
         }
     }
 
     pub fn message(&self) -> Value {
-        json!({"version":self.version.to_string(),"selection":self.selected})
+        // 旧版本严格校验 choice 字段，开关独立保存，仅在发送面板快照时合并。
+        let mut state = json!({"version":self.version.to_string(),"selection":self.selected});
+        state["selection"]["taskPlans"] = json!(self.plans);
+        state
     }
 
     pub fn save(&mut self, dir: &Path, catalog: &Catalog, next: Selection) -> Result<bool> {
@@ -130,6 +142,20 @@ impl State {
                     next.last = id.clone();
                 }
                 next.choice = id;
+            }
+            Operation::SetPlans { enabled } => {
+                if enabled == self.plans {
+                    return Ok(false);
+                }
+                let version = self.version.checked_add(1).ok_or("状态版本超限。")?;
+                storage::atomic_write(
+                    &dir.join("task-plans"),
+                    if enabled { b"on" } else { b"off" },
+                )
+                .map_err(|_| "保存清单设置失败，已恢复上次设置。")?;
+                self.version = version;
+                self.plans = enabled;
+                return Ok(true);
             }
             Operation::SetWidth { mode } => next.conversation_width.mode = mode,
             Operation::ResetFonts { theme } => {
@@ -160,6 +186,25 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plans_preserve_legacy_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let catalog = Catalog::default();
+        fs::write(dir.join("choice"), b"4").unwrap();
+        let mut state = State::read(dir, &catalog, false);
+        assert!(state.plans);
+        state
+            .change(dir, &catalog, Operation::SetPlans { enabled: false })
+            .unwrap();
+        assert_eq!(
+            State::read(dir, &catalog, false).message()["selection"]["taskPlans"],
+            false
+        );
+        assert_eq!(fs::read(dir.join("choice")).unwrap(), b"4");
+        assert!(!State::read(dir, &catalog, true).plans);
+    }
+
     #[test]
     fn merge_changes_and_reject_invalid_data() {
         let tmp = tempfile::tempdir().unwrap();

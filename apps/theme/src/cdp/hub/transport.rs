@@ -134,7 +134,6 @@ impl Drop for Quota {
 
 struct Outgoing {
     text: String,
-    #[cfg(test)]
     following: Vec<(String, Arc<AtomicBool>)>,
     deadline: Instant,
     live: Arc<AtomicBool>,
@@ -195,7 +194,6 @@ impl Transport {
         let tx = if urgent { &self.urgent } else { &self.normal };
         tx.try_send(Outgoing {
             text,
-            #[cfg(test)]
             following: Vec::new(),
             deadline,
             live,
@@ -208,9 +206,8 @@ impl Transport {
         self.signal.notify()
     }
 
-    /// 试验专用。整批共用一个队列槽和一次通知，逐帧保留独立的取消标记。
-    #[cfg(test)]
-    pub(super) fn trial_send(
+    /// 整批共用一个队列槽和一次通知，逐帧保留独立的取消标记。
+    pub(super) fn send_batch(
         &self,
         mut frames: Vec<(String, Arc<AtomicBool>)>,
         deadline: Instant,
@@ -289,17 +286,20 @@ fn pump(
                 full_batch = false;
                 break;
             };
-            #[cfg(test)]
             if !item.following.is_empty() {
-                // 仅在有界试验批次内暂存多个标准 WebSocket 帧，恢复原阈值后再读消息。
+                // 仅在有界批次内暂存多个标准 WebSocket 帧，恢复原阈值后再读消息。
                 let original = io.socket.get_config().write_buffer_size;
                 io.socket.set_config(|c| c.write_buffer_size = 32 * 1024);
+                #[cfg(test)]
                 let mut bytes = 0;
                 for (text, live) in std::iter::once((item.text, item.live)).chain(item.following) {
                     if item.deadline <= Instant::now() || !live.load(Ordering::Acquire) {
                         continue;
                     }
-                    bytes += text.len();
+                    #[cfg(test)]
+                    {
+                        bytes += text.len();
+                    }
                     if io.socket.write(Message::text(text)).is_err() {
                         return;
                     }
@@ -308,6 +308,7 @@ fn pump(
                     return;
                 }
                 io.socket.set_config(|c| c.write_buffer_size = original);
+                #[cfg(test)]
                 crate::cdp::sample::SENT.fetch_add(bytes as u64, Ordering::Relaxed);
                 continue;
             }
@@ -399,10 +400,10 @@ mod tests {
         let frame = |n: usize, live| (n.to_string(), Arc::new(AtomicBool::new(live)));
         let end = Instant::now() + Duration::from_secs(3);
         // 首项已取消仍须检查后续帧，整批已过期则全部跳过。
-        wire.trial_send(vec![frame(0, true), frame(1, true)], Instant::now())
+        wire.send_batch(vec![frame(0, true), frame(1, true)], Instant::now())
             .unwrap();
         let batch = (2..12).map(|i| frame(i, i % 2 != 0)).collect();
-        wire.trial_send(batch, end).unwrap();
+        wire.send_batch(batch, end).unwrap();
         for n in [3, 5, 7, 9, 11] {
             assert_eq!(peer.read().unwrap(), Message::text(n.to_string()));
         }

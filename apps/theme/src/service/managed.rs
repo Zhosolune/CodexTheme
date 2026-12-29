@@ -7,8 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{HashMap, VecDeque};
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 
-#[cfg(test)]
-mod plan_trial;
+mod plans;
 
 const WORLD: &str = "CodexTheme";
 const BLOCK: usize = 256 * 1024;
@@ -21,8 +20,7 @@ struct Context {
 }
 
 struct Document {
-    #[cfg(test)]
-    trial: Option<plan_trial::Pair>,
+    plans: Option<plans::Pair>,
     scope: String,
     last: u64,
     mounted: bool,
@@ -47,6 +45,8 @@ struct Loading {
 }
 
 struct Session {
+    resident: std::path::PathBuf,
+    history: Option<crate::history::History>,
     loading: Option<Loading>,
     registrations: HashMap<String, (String, String)>,
     retry: Option<Instant>,
@@ -59,7 +59,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(client: Instance, installation: u16) -> Result<Self> {
+    fn open(client: Instance, installation: u16, dir: &Path) -> Result<Self> {
         #[cfg(test)]
         let fixture = fixture_url(&client);
         let hub = Hub::connect(
@@ -69,6 +69,8 @@ impl Session {
             fixture,
         )?;
         Ok(Self {
+            resident: dir.to_owned(),
+            history: None,
             loading: None,
             registrations: HashMap::new(),
             retry: None,
@@ -106,8 +108,7 @@ impl Session {
                 self.docs.insert(
                     page.target.clone(),
                     Document {
-                        #[cfg(test)]
-                        trial: None,
+                        plans: None,
                         scope: String::new(),
                         last: 0,
                         mounted: false,
@@ -140,6 +141,22 @@ impl Session {
                     else {
                         return;
                     };
+                    // 历史消息只在同一隔离上下文内接受，独立解析，永不分派为面板操作。
+                    if let Some(body) = raw.strip_prefix("plans:") {
+                        if let Some(pair) = &doc.plans
+                            && let Some((key, data)) = body.split_once(':')
+                            && key == pair.epoch.to_string()
+                            && data.len() <= 36 * 1024
+                        {
+                            if self.history.is_none() {
+                                self.history = crate::history::History::start(&self.resident);
+                            }
+                            if let Some(history) = &self.history {
+                                history.submit(page, pair.epoch, data);
+                            }
+                        }
+                        return;
+                    }
                     let Ok(packet) = serde_json::from_str::<Packet>(raw) else {
                         return;
                     };
@@ -184,10 +201,7 @@ impl Session {
                     }
                 }
             }
-            #[cfg(test)]
-            Event::Answer(page, id, result) => self.trial_answer(&page, id, result),
-            #[cfg(not(test))]
-            Event::Answer(..) => {}
+            Event::Answer(page, id, result) => self.plan_answer(&page, id, result),
         }
     }
 
@@ -549,9 +563,12 @@ impl Session {
         if self.evaluate(page, &script, true)? != true {
             return Err(INVALID.into());
         }
-        #[cfg(test)]
         if let Some(choice) = msg["selection"]["choice"].as_str() {
-            self.trial_mode(page, owner, choice != "native");
+            self.plan_mode(
+                page,
+                owner,
+                choice != "native" && msg["selection"]["taskPlans"] == true,
+            );
         }
         Ok(())
     }
@@ -565,8 +582,7 @@ impl Session {
     }
 
     fn reset(&mut self, page: &Page) {
-        #[cfg(test)]
-        self.trial_stop(page);
+        self.plan_stop(page);
         if let Some(doc) = self.docs.get_mut(&page.target).filter(|d| d.page == *page) {
             doc.mounted = false;
             doc.scope.clear();
@@ -843,20 +859,24 @@ impl<'a> Driver<'a> {
                 json!(self.owners.current)
             );
             let pages = session.mounted();
-            #[cfg(test)]
-            let (pages, timed_out_at) = session.trial_batches(pages, &script)?;
+            let (pages, timed_out_at) = session.plan_batches(pages, &script)?;
             for page in pages {
                 #[cfg(test)]
-                if session.trial_renew(&page, &script) {
+                if session.plan_renew(&page, &script) {
                     continue;
                 }
                 if session.evaluate(&page, &script, true) != Ok(Value::Bool(true)) {
                     session.reset(&page)
+                } else if self.state.plans
+                    && self.state.selected.choice != "native"
+                    && plans::production()
+                {
+                    // 一侧租约失效时，等下一次原有主题续期成功后再恢复清单。
+                    session.plan_mode(&page, &self.owners.current, true);
                 }
             }
             let renewed = Instant::now();
-            // 试验批次若等满应答期限，健康窗口早已续期，避免在其周期上再叠加超时。
-            #[cfg(test)]
+            // 同步批次若等满应答期限，健康窗口早已续期，避免在其周期上再叠加超时。
             let renewed = timed_out_at.unwrap_or(renewed);
             self.renew = renewed + Duration::from_secs(6);
         }
@@ -960,10 +980,15 @@ impl<'a> Driver<'a> {
             deadline.saturating_duration_since(Instant::now())
         };
         if let Some(event) = session.hub.poll(wait, |cdp, timeout| {
-            self.wait(watch, session.loading.as_ref(), &cdp, timeout)
+            let mut handles = cdp.to_vec();
+            if let Some(history) = &session.history {
+                handles.push(history.notice.as_handle())
+            }
+            self.wait(watch, session.loading.as_ref(), &handles, timeout)
         })? {
             session.process(event)
         }
+        session.restore_plans();
         if self.local_changes() {
             // 停服优先于下一次挂载、自动检查和续期。独立挂载夹具不使用安装开关。
             if enabled.is_some_and(|path| !path.is_file()) {
@@ -992,8 +1017,7 @@ impl Session {
         let mut error = None;
         let pages: Vec<_> = self.docs.values().map(|d| d.page.clone()).collect();
         for page in pages {
-            #[cfg(test)]
-            self.trial_stop(&page);
+            self.plan_stop(&page);
             if let Err(e) = self.register(&page, None) {
                 error = Some(e)
             }
@@ -1121,7 +1145,7 @@ pub(super) fn run(
                 health = false;
             }
             match found {
-                Ok(Some(client)) => match Session::open(client, installation) {
+                Ok(Some(client)) => match Session::open(client, installation, dir) {
                     Ok(s) => {
                         session = Some(s);
                         driver.healthy = false;
@@ -1334,7 +1358,7 @@ impl<'a> Harness<'a> {
     pub fn new(client: Instance, dir: &'a Path, owner: &str, installation: u16) -> Result<Self> {
         fs::create_dir_all(dir).map_err(|_| "测试目录不可用")?;
         fs::write(dir.join("owner"), owner).map_err(|_| "测试归属写入失败")?;
-        let session = Session::open(client, installation)?;
+        let session = Session::open(client, installation, dir)?;
         let catalog = Catalog::default();
         let state = State::read(dir, &catalog, false);
         let driver = Driver {

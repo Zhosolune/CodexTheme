@@ -1,6 +1,6 @@
 use super::*;
 mod dynamic_port;
-mod history;
+
 use serde_json::json;
 use std::{env, fs, net::TcpListener, path::PathBuf, process};
 // 测试窗口和主题文件分别隔离，不复用本机用户配置。
@@ -110,7 +110,7 @@ fn service_host() {
     if env::var_os("THEME_TEST_SAMPLE").is_some() {
         // 只响应本轮测试父进程的取样请求，不引入计时器或额外的周期唤醒。
         std::thread::spawn(|| {
-            let mut history = history::Trial::default();
+            let mut history = history::Store::default();
             for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
                 if line == "sample" {
                     eprintln!("THEME_SAMPLE {}", cdp::sample::snapshot());

@@ -30,10 +30,42 @@ pub fn location() -> Result<PathBuf> {
     if dir.join(".local/resident/port").is_file() && dir.join(SERVICE).is_file() {
         return Ok(dir.to_owned());
     }
-    Ok(
-        PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到用户目录。")?)
-            .join("Programs/CodexTheme"),
+    let user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    choose_root(
+        integration::registered_root(&user)?,
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        env::var_os("CODEX_HOME").map(PathBuf::from),
+        env::home_dir(),
     )
+}
+
+// 优先维护已登记位置及旧版固定位置。仅新装解析 CODEX_HOME，不从工作目录猜测相对路径。
+fn choose_root(
+    registered: Option<PathBuf>,
+    local: Option<PathBuf>,
+    codex: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf> {
+    let old = local
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("Programs/CodexTheme"));
+    for path in [registered, old].into_iter().flatten() {
+        if installed(&path) {
+            return Ok(path);
+        }
+    }
+    let base = match codex.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p,
+        None => home.ok_or("找不到用户目录。")?.join(".codex"),
+    };
+    if !base.is_absolute()
+        || base
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("请为 CODEX_HOME 指定不含上级跳转的绝对路径。".into());
+    }
+    Ok(base.join("codex-theme"))
 }
 
 /// 检查本地安装标记，不启动客户端或服务。
@@ -262,6 +294,36 @@ pub fn diagnose(root: &Path, verify: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn install_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_owned();
+        let custom = home.join("工作 目录");
+        assert_eq!(
+            choose_root(None, None, None, Some(home.clone())).unwrap(),
+            home.join(".codex/codex-theme")
+        );
+        assert_eq!(
+            choose_root(None, None, Some(custom.clone()), None).unwrap(),
+            custom.join("codex-theme")
+        );
+        assert!(choose_root(None, None, Some("relative".into()), None).is_err());
+        let old = home.join("Programs/CodexTheme");
+        fs::create_dir_all(old.join(".local/resident")).unwrap();
+        fs::write(old.join(".local/resident/port"), b"44000").unwrap();
+        assert_eq!(
+            choose_root(None, Some(home.clone()), Some(custom.clone()), None).unwrap(),
+            old
+        );
+        let pinned = custom.join("codex-theme");
+        fs::create_dir_all(pinned.join(".local")).unwrap();
+        fs::write(pinned.join(".local/installed"), b"service-only").unwrap();
+        assert_eq!(
+            choose_root(Some(pinned.clone()), Some(home), None, None).unwrap(),
+            pinned
+        );
+    }
+
     #[test]
     fn parse_commands_without_fallback() {
         let parse = |s: &str, setup| {

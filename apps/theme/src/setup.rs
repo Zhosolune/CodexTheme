@@ -96,6 +96,8 @@ fn verify_delivery() {
         let result = std::process::Command::new(program)
             .current_dir(temp.path())
             .env("LOCALAPPDATA", temp.path())
+            .env("USERPROFILE", temp.path())
+            .env("CODEX_HOME", temp.path().join(".codex"))
             .args(args)
             .arg("--json")
             .output()

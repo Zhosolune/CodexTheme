@@ -45,14 +45,19 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
 fn start(exe: &Path, args: &str, root: &Path, desktop: &mut [u16]) -> App {
     let mut environment = Vec::new();
     for (key, value) in std::env::vars_os() {
-        if key.eq_ignore_ascii_case("LOCALAPPDATA") {
+        if ["LOCALAPPDATA", "CODEX_HOME", "USERPROFILE"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+        {
             continue;
         }
         environment.extend(key.encode_wide());
         environment.push(61);
         environment.extend(wide(value));
     }
-    environment.extend(wide(format!("LOCALAPPDATA={}", root.display())));
+    for name in ["LOCALAPPDATA", "CODEX_HOME", "USERPROFILE"] {
+        environment.extend(wide(format!("{name}={}", root.display())));
+    }
     environment.push(0);
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as _,

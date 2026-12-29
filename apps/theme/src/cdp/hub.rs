@@ -218,9 +218,8 @@ impl Hub {
         )
     }
 
-    /// 仅供隔离试验，先校验整批，再按独立命令 ID 和会话注册同一截止时间。
-    #[cfg(test)]
-    pub(crate) fn trial_submit(
+    /// 先校验整批，再按独立命令 ID 和会话注册同一截止时间。
+    pub(crate) fn submit_batch(
         &mut self,
         calls: Vec<(Page, Value)>,
         deadline: Instant,
@@ -247,15 +246,14 @@ impl Hub {
                 },
             ));
         }
-        self.wire.trial_send(frames, deadline)?;
+        self.wire.send_batch(frames, deadline)?;
         let ids = slots.iter().map(|(id, _)| *id).collect();
         self.pending.extend(slots);
         Ok(ids)
     }
 
     /// 放弃尚未确认的命令，迟到应答沿用 Hub 的未知 ID 丢弃规则。
-    #[cfg(test)]
-    pub(crate) fn trial_cancel(&mut self, ids: &[u64]) {
+    pub(crate) fn cancel_batch(&mut self, ids: &[u64]) {
         for id in ids {
             if let Some(slot) = self.pending.remove(id) {
                 slot.cancel();

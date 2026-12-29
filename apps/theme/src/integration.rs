@@ -13,6 +13,8 @@ use winreg::{
 };
 
 const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexTheme";
+const LOCATION: &str = r"Software\CodexTheme";
+const ROOT_VALUE: &str = "InstallRoot";
 const ENV: &str = "Environment";
 const ERROR: &str = "无法更新当前用户的 Windows 应用或命令行入口。";
 const PATH_MARK: &str = ".local/path-owned";
@@ -79,8 +81,8 @@ impl Undo {
             return Err(ERROR.into());
         }
         write(&key, self.name, self.previous.as_ref())?;
-        if self.path == APPS {
-            remove_empty(&self.parent, APPS, &key)?;
+        if self.path == APPS || self.path == LOCATION {
+            remove_empty(&self.parent, self.path, &key)?;
         }
         Ok(())
     }
@@ -230,6 +232,54 @@ fn application(
     Ok(())
 }
 
+/// 完整版和仅服务版共用同一安装位置，环境变量变化后仍能原地维护。
+pub(crate) fn registered_root(user: &RegKey) -> Result<Option<std::path::PathBuf>> {
+    let key = match user.open_subkey(LOCATION) {
+        Ok(key) => key,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ERROR.into()),
+    };
+    let Some(value) = read(&key, ROOT_VALUE)? else {
+        return Ok(None);
+    };
+    let root = std::path::PathBuf::from(String::from_reg_value(&value).map_err(|_| ERROR)?);
+    if !root.is_absolute() {
+        return Err("已登记的主题安装路径无效。".into());
+    }
+    Ok(Some(root))
+}
+
+// 路径与安装事务共同提交和撤销。卸载旧副本时不删除其他安装的登记。
+fn pin(user: &RegKey, root: &Path, enabled: bool, changes: &mut Changes) -> Result<()> {
+    if let Some(previous) = registered_root(user)? {
+        if previous != root {
+            if !enabled {
+                return Ok(());
+            }
+            if crate::installer::installed(&previous) {
+                return Err("已有其他目录的主题服务，请先维护原安装。".into());
+            }
+        }
+    } else if !enabled {
+        return Ok(());
+    }
+    let (key, _) = create(user, LOCATION)?;
+    let value = raw(root.to_str().ok_or(ERROR)?);
+    change(
+        user,
+        LOCATION,
+        &key,
+        ROOT_VALUE,
+        read(&key, ROOT_VALUE)?,
+        enabled.then_some(value),
+        changes,
+    )?;
+    if !enabled {
+        remove_empty(user, LOCATION, &key)?
+    }
+    Ok(())
+}
+
 /// 新装、转换、修复及回退均由持有安装锁的调用方执行。
 pub(crate) fn sync(
     root: &Path,
@@ -246,6 +296,7 @@ pub(crate) fn sync(
     if next.is_some() && !root.join(CLI).is_file() {
         return Err(ERROR.into());
     }
+    pin(&user, root, next.is_some(), changes)?;
     command_path(&user, root, next.is_some(), changes)?;
     if had_gui || full {
         links::manager_link(root, full, changes)?;
@@ -490,6 +541,10 @@ mod tests {
         assert_eq!(installed["startMenu"], true);
         assert_eq!(installed["login"], true);
         fs::write(&marker, b"my-fonts").unwrap();
+        let history = root.join(".local/data/task-plans.db");
+        fs::create_dir_all(history.parent().unwrap()).unwrap();
+        fs::write(&history, b"private").unwrap();
+        assert_eq!(registered_root(&user)?.as_deref(), Some(root));
         execute(root, Login(false), None)?;
         execute(root, Link(false), None)?;
         execute(root, Safe(true), None)?;
@@ -505,6 +560,7 @@ mod tests {
         fs::write(&link, b"user").unwrap();
         assert!(install(Full).is_err());
         assert_eq!(Mode::read(root)?, Some(ServiceOnly));
+        assert_eq!(registered_root(&user)?.as_deref(), Some(root));
         assert_eq!(fs::read(&link).unwrap(), b"user");
         fs::remove_file(&link).unwrap();
         install(Full)?;
@@ -523,6 +579,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&marker).unwrap(), b"my-fonts");
+        assert_eq!(fs::read(history).unwrap(), b"private");
+        assert_eq!(registered_root(&user)?, None);
         assert!(!crate::installer::installed(root));
         Ok(())
     }

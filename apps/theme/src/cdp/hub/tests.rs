@@ -355,7 +355,7 @@ fn trial_batch_matches_reversed_replies_and_cancels_gaps() {
         })
         .collect();
     let deadline = Instant::now() + Duration::from_millis(800);
-    let ids = hub.trial_submit(calls, deadline).unwrap();
+    let ids = hub.submit_batch(calls, deadline).unwrap();
     assert_eq!(ids.len(), 4);
     assert!(ids.iter().all(|id| hub.pending[id].deadline == deadline));
     for i in [3, 2, 0] {
@@ -387,7 +387,7 @@ fn trial_batch_disconnect_rejects_previous_connection_and_oversized_groups() {
     });
     let old = attached(&mut hub);
     let ids = hub
-        .trial_submit(vec![(old.clone(), json!({})); 2], Instant::now() + WAIT)
+        .submit_batch(vec![(old.clone(), json!({})); 2], Instant::now() + WAIT)
         .unwrap();
     assert!(matches!(hub.next(WAIT).unwrap(),Some(Event::Answer(_,id,Ok(_))) if id==ids[0]));
     server.join().unwrap();
@@ -409,11 +409,11 @@ fn trial_batch_disconnect_rejects_previous_connection_and_oversized_groups() {
         vec![good.clone(); 11],
         vec![(new.clone(), json!({"expression":"x".repeat(16384)}))],
     ] {
-        assert!(hub.trial_submit(invalid, Instant::now() + WAIT).is_err());
+        assert!(hub.submit_batch(invalid, Instant::now() + WAIT).is_err());
         assert!(hub.pending.is_empty());
     }
     for expected in hub
-        .trial_submit(vec![good; 2], Instant::now() + WAIT)
+        .submit_batch(vec![good; 2], Instant::now() + WAIT)
         .unwrap()
     {
         assert!(

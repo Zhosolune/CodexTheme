@@ -1,3 +1,10 @@
+## 2026-12-30 02:54 · 新增、修改 · 动态任务清单正式接入与默认安装目录
+
+- 复用前五阶段结论。`apps/theme/src/cdp/hub*`、`apps/theme/src/service/managed.rs`、`apps/theme/src/service/managed/plans*` 接入白名单通知、合批续期、异步确认和原生虚拟行定位。卡片按帧合并增量更新，保留窗口内手动折叠和首次测高保护。
+- `apps/theme/src/panel.mjs`、`apps/theme/src/service/bridge.rs` 新增开关，单独保存以兼容旧版配置。`apps/theme/src/history.rs`、`apps/theme/src/history/worker.rs` 在有界后台队列提交本地快照，分区使用 Windows 用户 SID 摘要、宿主、会话和回复。未接触 ChatGPT 账号凭据，未按该账号单独分区。
+- `apps/theme/src/installer.rs`、`apps/theme/src/integration.rs` 仅对新安装采用 `~/.codex/codex-theme` 或绝对路径 `CODEX_HOME` 下的同名目录，登记实际位置并保留旧安装。`apps/theme/src/deployment.rs` 检查备份、回退和发行包边界。`Cargo.toml`、`Cargo.lock`、`apps/theme/Cargo.toml`、`README.md`、`docs/` 同步 v0.9.0、依赖、卡片示例及维护说明。
+- 已测试。工作区 Rust 78 项、核心脚本 25 项、桌面 8 组、易失用户键 4 项、发行包 3 项通过。格式及 Clippy 通过。`tests/plan-service.mjs` 在隔离 Edge 验证正式通道、开关、键盘、切换、重挂、终态和跨进程恢复。`tests/plan-history.mjs` 复用原有历史回归。已分开清单与宽度设置的行类名，外观单组复跑通过。沿用前五阶段真实 Store 和 ETW 记录，本轮未部署或重新登录。
+
 ## 2026-12-30 02:18 · 修改 · 第五阶段 Store 单窗跨重启验收
 
 - 更新 `docs/plans/动态任务清单-第五阶段持久化验证.md`。基于 `5506a1e`，在独立 Store 26.1218.14179.0 中完成一次完整重启，验证会话与回复键、数据库自动恢复及长列表首次测高。

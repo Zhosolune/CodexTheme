@@ -90,7 +90,9 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       option::checkmark{order:1;margin-inline-start:auto;color:var(--accent)}
     }
     .reset{font-size:12px;font-weight:430;padding:3px 5px;background:transparent;color:inherit;border:0}
-    .width-row{margin-top:16px;gap:8px 16px}
+    .plan-switch{min-width:58px;justify-content:center}
+    .plan-switch[aria-checked=true]{color:var(--accent);border-color:currentColor;background:color-mix(in srgb,var(--accent) 9%,transparent)}
+    .width-row,.plans-row{margin-top:16px;gap:8px 16px}
     .width-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;font-size:13px;font-weight:500}
     .width-title small{font-size:12px;font-weight:400;color:color-mix(in srgb,currentColor 68%,transparent)}
     .width-modes{display:flex;gap:2px;padding:3px;border-radius:99px;background:var(--track)}
@@ -106,7 +108,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       .fonts{grid-template-columns:1fr;margin-top:14px}
       label{grid-template-columns:66px minmax(0,1fr);align-items:center}
       .reset{width:auto;justify-self:end;min-height:22px}.reset span{display:inline}
-      .width-row{margin-top:12px}
+      .width-row,.plans-row{margin-top:12px}
     }
     @container (max-width:455px){
       .list,.commands,.width-modes{width:100%}.list button,.width-modes button{flex:1}
@@ -337,6 +339,19 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   widthRow.append(widthTitle,modes);
   section.append(widthRow);
 
+  const plansRow=el('div','','plans-row row'),plansTitle=el('div','动态任务清单','width-title');
+  plansTitle.append(el('small','在回复中显示步骤，并将进度保存在本机'));
+  const plans=action('',()=>{
+    if(current.choice==='native')return;
+    const enabled=!current.taskPlans;
+    commit({...current,taskPlans:enabled},{type:'SetPlans',enabled});
+  },'plan-switch');
+  plans.setAttribute('role','switch');
+  plans.setAttribute('aria-label','动态任务清单');
+  plans.title='关闭后停止接收和恢复清单，保留已有本地历史';
+  plansRow.append(plansTitle,plans);
+  section.append(plansRow);
+
   // 官方模式保留选择，切回 Codex Theme 时恢复。宽度设置不写入主题包。
   function showWidth(width,enabled){
     widthRow.hidden=!enabled;
@@ -534,6 +549,9 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     for(const [key,input] of Object.entries(inputs))input.value=fonts[key];
     surface.classList.toggle('native',!enabled);
     showWidth(width,enabled);
+    plansRow.hidden=!enabled;
+    plans.setAttribute('aria-checked',String(!!next.taskPlans));
+    plans.textContent=next.taskPlans?'已开启':'已关闭';
     fields.hidden=native.hidden=!enabled;
     reset.disabled=!next.fonts[next.last];
     restore.hidden=enabled;

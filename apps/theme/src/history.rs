@@ -1,8 +1,10 @@
-//! 仅供独立 Edge 测试宿主的管道试验。由采样线程串行访问，不在服务主循环读写文件。
+//! 任务清单的本地快照。数据库只由串行工作线程持有，按当前虚拟行点查。
+mod worker;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Instant};
+use std::{fs, path::Path, time::Duration};
+pub(crate) use worker::History;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -62,7 +64,7 @@ impl Row {
     }
 }
 
-// 测试只接受驱动创建的安装根，拒绝指向其他位置的目录和已有文件链接。
+// 数据跟随实际安装，拒绝重解析点和非普通文件。
 fn open(root: &Path) -> Result<Connection> {
     use std::os::windows::fs::MetadataExt;
     let mut path = root.to_owned();
@@ -77,8 +79,11 @@ fn open(root: &Path) -> Result<Connection> {
             _ => {}
         }
     }
+    if path.exists() && !fs::metadata(&path)?.is_file() {
+        return Err("数据库路径无效".into());
+    }
     let db = Connection::open(path)?;
-    db.busy_timeout(std::time::Duration::from_millis(150))?;
+    db.busy_timeout(Duration::from_millis(150))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if !(0..=1).contains(&version) {
         return Err("数据库版本不兼容".into());
@@ -132,6 +137,27 @@ fn write(db: &mut Connection, q: &Query) -> Result<Value> {
     let mut changed = 0;
     for row in &q.rows {
         row.check()?;
+        let plan = serde_json::to_string(&row.plan)?;
+        // 正式修订号在同一事务内分配。不同窗口转发相同快照时跳过重复写入。
+        let mut revision = row.revision;
+        if q.op == "save" {
+            use rusqlite::OptionalExtension;
+            let mut lookup = tx.prepare_cached(
+                "SELECT revision,plan,terminal FROM plans
+                 WHERE account=? AND host=? AND thread=? AND turn=?",
+            )?;
+            let prior: Option<(i64, String, Option<String>)> = lookup
+                .query_row(params![q.account, q.host, q.thread, row.turn], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((n, old, end)) = prior {
+                if end.is_some() || (old == plan && row.end.is_none()) {
+                    continue;
+                }
+                revision = n.checked_add(1).ok_or("修订号溢出")?;
+            }
+        }
         changed += tx
             .prepare_cached(
                 "INSERT INTO plans VALUES(?,?,?,?,?,?,?,unixepoch())
@@ -140,15 +166,10 @@ fn write(db: &mut Connection, q: &Query) -> Result<Value> {
             WHERE plans.terminal IS NULL AND excluded.revision>plans.revision",
             )?
             .execute(params![
-                q.account,
-                q.host,
-                q.thread,
-                row.turn,
-                row.revision,
-                serde_json::to_string(&row.plan)?,
-                row.end
+                q.account, q.host, q.thread, row.turn, revision, plan, row.end
             ])?;
     }
+    #[cfg(test)]
     if q.op == "hold" {
         // 通知父进程事务已打开。由它终止本轮专属测试子进程，超时自动回滚。
         tx.cache_flush()?;
@@ -161,13 +182,18 @@ fn write(db: &mut Connection, q: &Query) -> Result<Value> {
 }
 
 #[derive(Default)]
-pub(super) struct Trial(Option<Connection>);
-impl Trial {
+pub(crate) struct Store(Option<Connection>);
+impl Store {
+    #[cfg(test)]
     fn run(&mut self, root: &Path, request: &str) -> Result<Value> {
         if request.len() > 1_100_000 {
             return Err("请求过长".into());
         }
         let q: Query = serde_json::from_str(request)?;
+        self.execute(root, &q)
+    }
+
+    fn execute(&mut self, root: &Path, q: &Query) -> Result<Value> {
         if !valid(&q.account, 100)
             || !valid(&q.host, 64)
             || !valid(&q.thread, 100)
@@ -177,20 +203,27 @@ impl Trial {
             return Err("请求无效".into());
         }
         if self.0.is_none() {
+            // 没有计划的用户浏览旧会话时不创建空数据库。
+            if q.op == "read" && !root.join(".local/data/task-plans.db").try_exists()? {
+                return Ok(json!([]));
+            }
             self.0 = Some(open(root)?)
         }
         let db = self.0.as_mut().unwrap();
         match q.op.as_str() {
-            "read" if q.rows.is_empty() => read(db, &q),
-            "write" | "hold" if q.turns.is_empty() && !q.rows.is_empty() => write(db, &q),
+            "read" if q.rows.is_empty() => read(db, q),
+            "write" | "save" if q.turns.is_empty() && !q.rows.is_empty() => write(db, q),
+            #[cfg(test)]
+            "hold" => write(db, q),
             _ => Err("未知操作".into()),
         }
     }
 
     /// 仅在测试进程的专用管道应答。失败时不输出参数、路径或数据库内容。
-    pub(super) fn reply(&mut self, request: &str) {
-        let start = Instant::now();
-        let result = self.run(&super::folder(), request);
+    #[cfg(test)]
+    pub(crate) fn reply(&mut self, request: &str) {
+        let start = std::time::Instant::now();
+        let result = self.run(&crate::tests::folder(), request);
         let us = start.elapsed().as_micros();
         let reply = match result {
             Ok(data) => json!({"us":us,"data":data}),
@@ -204,7 +237,7 @@ impl Trial {
 #[test]
 fn history_busy_retry() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut trial = Trial::default();
+    let mut trial = Store::default();
     let db = open(root.path())?;
     let body=json!({"account":"本地","host":"local","thread":"会话","op":"write",
         "rows":[{"turn":"一","revision":1,"plan":[{"step":"引号 ' 与换行\n测试","status":"completed"}],"end":"completed"}]}).to_string();

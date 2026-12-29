@@ -752,6 +752,14 @@ pub(crate) mod delivery {
         for marker in [
             "turn/plan/updated",
             "mcp-notification",
+            "task-plans.db",
+            "__codexThemePlans",
+        ] {
+            assert!(image.contains(marker), "缺少正式清单组件 {marker}");
+        }
+        for marker in [
+            "__trialAck",
+            "HISTORY_HOLD",
             "CodexThemeReplay",
             "__themePilot",
             "__themePlanTrial",
@@ -766,6 +774,9 @@ pub(crate) mod delivery {
         let guard = lock(root).unwrap();
         let run = |next: &Bundle, rollback| install(root, next, false, rollback, |_, _| Ok(()));
         run(&bundle, false).unwrap();
+        let history = root.join(".local/data/task-plans.db");
+        fs::create_dir_all(history.parent().unwrap()).unwrap();
+        fs::write(&history, b"private").unwrap();
         let mut changed = Bundle {
             version: Some("9.9.9".into()),
             files: bundle.files.clone(),
@@ -777,6 +788,7 @@ pub(crate) mod delivery {
         let backup = previous(root, false).unwrap();
         assert!(backup.files == bundle.files);
         run(&backup, true).unwrap();
+        assert_eq!(fs::read(history).unwrap(), b"private");
         for name in FILES {
             assert!(fs::read(root.join(name)).unwrap() == bundle.files[name])
         }

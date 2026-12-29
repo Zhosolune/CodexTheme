@@ -74,8 +74,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
 ] }
 
-[dev-dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
 tempfile.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",

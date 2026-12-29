@@ -1,0 +1,87 @@
+// 正式接收器、隔离世界、服务工作线程与 SQLite 走同一条链，不注入测试渲染器。
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {readFile} from 'node:fs/promises';
+import {withHost} from './host.mjs';
+import {openClient} from './service-ui.mjs';
+import {previewUrl} from './frontend-ui.mjs';
+import {prepareCards} from './plan-dom.mjs';
+
+process.env.THEME_TEST_PLAN='production';
+delete process.env.THEME_TEST_PLAN_FAULT;
+const selector='[data-plan-card]';
+async function show(page,thread='a',turn='1'){
+  await prepareCards(page,false,{thread,turn});
+  await page.evaluate(()=>window.planDOM.list.dataset.appActionTimelineScroll='');
+  await page.waitForFunction(()=>!!window.__codexThemePlans,undefined,{timeout:8000});
+}
+async function emit(page,events){
+  await page.evaluate(events=>{
+    for(const [turn,code,threadId='a'] of events){
+      const plan=[...code].map((key,i)=>({
+        status:({c:'completed',i:'inProgress',p:'pending'})[key],
+        step:['整理本地数据','更新任务清单','检查 <img src=x> 文字'][i]
+      }));
+      const end=code.length>3;
+      const params=end?{threadId,turn:{id:turn,status:code}}:{threadId,turnId:turn,plan};
+      const data={type:'mcp-notification',hostId:'local',method:end?'turn/completed':'turn/plan/updated',
+        params,other:'PRIVATE_FIXTURE_SENTINEL'};
+      window.dispatchEvent(new MessageEvent('message',{source:window,origin:location.origin,data}));
+    }
+  },events);
+}
+async function check(page,expected,folded){
+  await page.waitForFunction(([selector,expected,folded])=>{
+    const all=document.querySelectorAll(selector);
+    return all.length===1&&all[0].firstChild.textContent.includes(expected)&&all[0].lastChild.hidden===folded;
+  },[selector,expected,folded],{timeout:6000});
+  const card=page.locator(selector);
+  assert.equal(await card.locator('button').getAttribute('aria-expanded'),String(!folded));
+  assert.equal(await card.locator('img').count(),0);
+  assert.ok(await card.evaluate(c=>c.scrollWidth<=c.clientWidth+1&&c.previousElementSibling.querySelector('[data-user-message-bubble]')!==null));
+}
+await withHost({service:true},async host=>{
+  const client=await openClient(host,{service:false});
+  const page=await client.stageZero();
+  const toggle=page.getByRole('switch',{name:'动态任务清单'});
+  await page.waitForFunction(()=>!!window.__codexThemePlans);
+  await toggle.click({timeout:4000});
+  await page.waitForFunction(()=>!window.__codexThemePlans,undefined,{timeout:4000});
+  assert.equal(await toggle.getAttribute('aria-checked'),'false');
+  await toggle.click();
+  await show(page);
+  assert.equal(await page.evaluate(()=>typeof window.__codexThemeBridge),'undefined');
+  await emit(page,[['1','ipp'],['1','cip'],['1','cip']]);
+  await check(page,'1/3',false);
+  const button=page.locator(selector+' button');
+  await button.press('Enter');
+  await emit(page,[['1','cci']]);
+  await check(page,'2/3',true);
+  await button.press('Space');
+  await emit(page,[['1','ccc'],['1','completed'],['1','ipp'],['2','ipp'],['2','failed'],
+    ['1','ipp','b'],['1','interrupted','b'],['3','ipp'],['3',''],['4','cip']]);
+  await check(page,'回复完成',false);
+  await show(page,'b');await check(page,'中断',false);
+  await show(page);await check(page,'3/3',false);
+  await client.close();
+  const data=await readFile(join(host.folder,'.local','data','task-plans.db'));
+  assert.ok(!data.includes('PRIVATE_FIXTURE_SENTINEL'));
+  const service=await host.startService(),fresh=await host.browser.newPage();
+  await fresh.goto(previewUrl+'?target=main');
+  await show(fresh);await check(fresh,'回复完成',true);
+  await fresh.locator(selector+' button').click();
+  await fresh.evaluate(()=>window.planDOM.list.querySelector('article').remove());
+  await fresh.waitForSelector(selector,{state:'detached',timeout:3000});
+  await fresh.evaluate(()=>window.planDOM.composer.before(window.planDOM.row('1')));
+  await check(fresh,'3/3',false);
+  await show(fresh,'a','2');await check(fresh,'失败',false);
+  await show(fresh,'b');await check(fresh,'中断',false);
+  await show(fresh,'a','4');await check(fresh,'待确认',false);
+  await emit(fresh,[['4','interrupted']]);await check(fresh,'中断',false);
+  await show(fresh,'a','3');
+  await fresh.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  assert.equal(await fresh.locator(selector).count(),0);
+  await service.stop();
+  assert.equal(await fresh.evaluate(()=>typeof window.__codexThemePlans),'undefined');
+  console.log('正式任务清单 · 实时、键盘、终态、撤回、切换、虚拟行重挂与跨进程恢复通过');
+});
