@@ -17,10 +17,10 @@ async function measureHost(create){
   const settle=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   const results=[];
   try{
-    for(const mode of ['cold','input','reading','partial']){
+    for(const mode of ['cold','input','reading','partial','measured']){
       list.scrollTop=mode==='reading'?500:0;
       const renderer=create(states,()=>true,list);
-      let expected;
+      let expected,atNextFrame;
       const observer=new MutationObserver(()=>{
         const card=list.querySelector('[data-plan-card]');
         if(!card)return;
@@ -28,7 +28,12 @@ async function measureHost(create){
         const height=card.getBoundingClientRect().height;
         list.scrollTop+=mode==='partial'?height/2:height;
         if(mode==='input')list.dispatchEvent(new WheelEvent('wheel',{deltaY:5}));
-        expected=mode==='cold'?0:list.scrollTop;
+        expected=['cold','measured'].includes(mode)?0:list.scrollTop;
+        if(mode==='measured'){
+          // 模拟宿主在测高阶段同步提交虚拟行高度，下一帧前应已校正。
+          list.firstChild.style.setProperty('--measured','1');
+          queueMicrotask(()=>{atNextFrame=list.scrollTop});
+        }
       });
       try{
         observer.observe(list,{subtree:true,childList:true});
@@ -36,7 +41,8 @@ async function measureHost(create){
         const before=renderer.stats();
         list.firstChild.style.minHeight='1px';
         await settle();
-        results.push([before.active,Math.abs(list.scrollTop-expected)<=1,renderer.stats().frames===before.frames]);
+        results.push([before.active,Math.abs(list.scrollTop-expected)<=1,renderer.stats().frames===before.frames,
+          mode!=='measured'||atNextFrame===0]);
       }finally{observer.disconnect();renderer.close()}
     }
     return results;
@@ -65,7 +71,7 @@ export async function checkCard(page,expected){
 /** 在真实双世界试验代次中补测同帧乱序、归属冲突、虚拟回收与阅读偏移。 */
 export async function exerciseCards([a,b],message){
   const measured=await a.call(true,'('+measureHost+')('+planCards+')');
-  assert.deepEqual(measured,Array(4).fill([1,true,true]));
+  assert.deepEqual(measured,Array(5).fill([1,true,true,true]));
   const stats=()=>a.call(true,'window.__themePlanTrial.stats().cards');
   const fixture=async (fn,args)=>a.page.evaluate(fn,args);
   const settle=()=>fixture(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));

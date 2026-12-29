@@ -1,26 +1,57 @@
-/** 仅在隔离世界运行。独立 Store 驱动显式传入已核验的滚动容器，默认仍限 Edge 夹具。 */
-export function planCards(states,alive,nativeList=null){
-  const scope=nativeList??document.querySelector('[data-plan-fixture]');
+/** 仅在隔离世界运行。Store 测试驱动指定已核验的文档或初始列表，默认限 Edge 夹具。 */
+export function planCards(states,alive,nativeRoot=null){
+  const native=!!nativeRoot;
+  const scope=native?document:document.querySelector('[data-plan-fixture]');
   if(!scope)throw Error('没有独立卡片夹具');
-  if(nativeList&&!nativeList.matches('[data-app-action-timeline-scroll]'))throw Error('原生时间线不匹配');
+  if(native&&nativeRoot!==document&&!nativeRoot.matches('[data-app-action-timeline-scroll]'))throw Error('原生时间线不匹配');
   const mounted=new Map(),dirty=new Set();
-  const counts={frames:0,draws:0,rows:0,lookups:0,removed:0};
-  let frame,topFrame,observing=false;
+  const counts={frames:0,draws:0,rows:0,lookups:0,removed:0,clicks:0,trusted:0,repairs:0,topFixes:0};
+  let frame,topFrame,observing=false,nativeList;
   const visible=e=>e.checkVisibility({visibilityProperty:true,opacityProperty:true});
   const all=(e,s)=>[...e.querySelectorAll(s)];
   const unique=nodes=>nodes.length===1?nodes[0]:null;
   const same=(e,attr,value)=>e.getAttribute(attr)===value;
+  const timeline='[data-app-action-timeline-scroll]';
+  // 列表整体替换和标签切换均可能没有下一条计划。只保留当前可见的唯一列表。
+  const current=()=>unique(all(scope,timeline).filter(e=>visible(e)&&!e.closest('[hidden],[inert],[aria-hidden="true"]')));
+  const visibility=['hidden','inert','style','class','aria-hidden'];
+  // 可见性只跟踪候选列表与祖先，不在正文每次改 style 时重新扫描文档。
+  const tabs=new MutationObserver(()=>{
+    if(current()!==nativeList)refresh();
+  });
+  function trackTabs(){
+    tabs.disconnect();
+    const path=new Set();
+    for(const list of all(scope,timeline)){
+      for(let p=list;p&&!path.has(p);p=p.parentElement)path.add(p);
+    }
+    for(const e of path)tabs.observe(e,{attributes:true,attributeFilter:visibility});
+  }
+  const waiting=new Map();
+  const measure=new ResizeObserver(entries=>{
+    for(const {target} of entries){
+      if(!target.isConnected||!target.getBoundingClientRect().height)continue;
+      for(const [key,row] of waiting)if(row===target)dirty.add(key);
+    }
+    schedule();
+  });
+  function forget(key){
+    const row=waiting.get(key);
+    if(!row)return;
+    waiting.delete(key);
+    if(![...waiting.values()].includes(row))measure.unobserve(row);
+  }
 
   // 不使用行位置或最后一条回复兜底。搜索键通常为 display:contents，测量它的外层行。
   function locate(key){
     counts.lookups++;
     const [host,thread,turn]=JSON.parse(key);
-    const list=nativeList?nativeList.isConnected&&visible(nativeList)&&nativeList:
+    const list=native?nativeList:
       unique(all(scope,'[data-plan-timeline]').filter(visible));
     if(!list)return;
-    const owners=all(nativeList?document:scope,'[data-sidebar-archive-thread-id]').filter(e=>same(e,'data-sidebar-archive-thread-id',thread));
+    const owners=all(scope,'[data-sidebar-archive-thread-id]').filter(e=>same(e,'data-sidebar-archive-thread-id',thread));
     // Store 将会话标识放在活动滚动容器内的隐藏占位节点上，所有标识必须一致。
-    const composers=all(list,'[data-above-composer-conversation-id]').filter(e=>nativeList||visible(e));
+    const composers=all(list,'[data-above-composer-conversation-id]').filter(e=>native||visible(e));
     if(!owners.length||owners.some(e=>!same(e,'data-app-action-sidebar-thread-host-id',host))||
        !composers.length||composers.some(e=>!same(e,'data-above-composer-conversation-id',thread)))return;
     const search=unique(all(list,'[data-content-search-turn-key="'+CSS.escape(turn)+'"]').filter(e=>{
@@ -29,7 +60,10 @@ export function planCards(states,alive,nativeList=null){
     }));
     const row=search?.closest('[data-virtualized-turn]');
     const indexed=search?.closest('[data-turn-key]');
-    if(!indexed||!row?.contains(indexed)||!row.getBoundingClientRect().height)return;
+    if(!indexed||!row?.contains(indexed))return;
+    if(!row.getBoundingClientRect().height){
+      waiting.set(key,row);measure.observe(row);return;
+    }
     const transcript=unique(all(search,'[data-turn-transcript]'));
     if(!transcript||!visible(transcript))return;
     const bubble=unique(all(transcript,'[data-user-message-bubble]'));
@@ -39,7 +73,7 @@ export function planCards(states,alive,nativeList=null){
     for(const e of all(transcript,'[data-turn-response],[data-turn-activity-window]')){
       if(anchor.contains(e)||!(anchor.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING))return;
     }
-    return {list,anchor};
+    return {list,anchor,row};
   }
 
   function create(key,slot){
@@ -49,10 +83,14 @@ export function planCards(states,alive,nativeList=null){
     button.type='button';
     button.style.cssText='font:inherit;text-align:left;background:none;color:inherit;border:0;cursor:pointer;max-width:100%;overflow-wrap:anywhere';
     items.style.cssText='margin:4px 0;padding-left:24px;white-space:pre-wrap';
-    button.onclick=()=>{
+    button.onclick=event=>{
       const s=states.get(key);
-      if(!alive()||!s||mounted.get(key)?.card!==card)return;
-      s.manual=!items.hidden;
+      if(!alive()||!s||mounted.get(key)?.card!==card||!card.isConnected)return;
+      if(native&&current()!==slot.list)return;
+      counts.clicks++;
+      if(event.isTrusted)counts.trusted++;
+      // 同帧点击读取内存中的最新选择，不能依据尚未刷新的 DOM 反推。
+      s.manual=!(s.manual??items.hidden);
       change(key);
     };
     card.append(button,items);
@@ -74,6 +112,7 @@ export function planCards(states,alive,nativeList=null){
     const done=s.plan.filter(p=>p.status==='completed').length;
     const result={failed:'失败',interrupted:'中断',completed:'回复完成'}[s.end]??'执行中';
     const folded=s.manual??(s.end==='completed'&&done===s.plan.length);
+    view.folded=folded;
     const current=s.end?'':s.plan.find(p=>p.status==='inProgress')?.step;
     const title=(folded?'▸ ':'▾ ')+result+' · '+done+'/'+s.plan.length+(current?' · '+current:'');
     if(button.textContent!==title)button.textContent=title;
@@ -94,40 +133,50 @@ export function planCards(states,alive,nativeList=null){
   }
 
   // Store 首次恢复尚未计入卡片高度的首行时，宿主有时会把顶部推离一张卡片的高度。
-  // 只在下一帧两项增量都与新增高度吻合时修正，继续滚动或输入立即放弃。
+  // 最迟在下一帧检查两项增量，均与新增高度吻合时才修正，用户输入立即取消。
   const inputs=['wheel','touchstart','pointerdown','keydown'];
   function cancelTop(){
     if(topFrame===undefined)return;
     cancelAnimationFrame(topFrame);topFrame=undefined;
+    topCheck=undefined;
+    topObserver.disconnect();
     for(const name of inputs)document.removeEventListener(name,cancelTop,true);
   }
+  // 宿主在测高后同步更新虚拟行。优先在同次布局的观察回调纠正，下一帧只作兜底。
+  let topCheck;
+  const topObserver=new MutationObserver(()=>topCheck?.());
   function checkTop(key,height){
     cancelTop();
+    const list=nativeList;
     for(const name of inputs)document.addEventListener(name,cancelTop,{capture:true,passive:true});
-    topFrame=requestAnimationFrame(()=>{
-      cancelTop();
-      if(!alive()||document.hidden||!nativeList.isConnected)return;
+    topCheck=()=>{
+      if(!alive()||document.hidden||!list.isConnected||list!==nativeList)return;
       const card=mounted.get(key)?.card;
       if(!card?.isConnected)return;
       const added=card.getBoundingClientRect().height;
-      if(added>0&&Math.abs(nativeList.scrollHeight-height-added)<=1&&Math.abs(nativeList.scrollTop-added)<=1)
-        nativeList.scrollTop=0;
-    });
+      if(added>0&&Math.abs(list.scrollHeight-height-added)<=1&&Math.abs(list.scrollTop-added)<=1){
+        list.scrollTop=0;counts.topFixes++;cancelTop();
+      }
+    };
+    topObserver.observe(list,{childList:true,subtree:true,attributes:true,attributeFilter:['style']});
+    topFrame=requestAnimationFrame(()=>{topCheck?.();cancelTop()});
   }
 
   // 一帧内先读后写。Edge 夹具贴底跟随，上读只补偿视口上方卡片的高度差。
   function flush(){
     frame=undefined;
     if(!alive()||document.hidden)return;
+    if(native)nativeList=current();
     counts.frames++;
     const jobs=[],scrolls=new Map();
     for(const key of dirty){
+      forget(key);
       const s=states.get(key),old=mounted.get(key);
       const slot=s&&locate(key);
       const reuse=slot&&old&&old.anchor===slot.anchor&&slot.anchor.nextElementSibling===old.card;
       if(!old&&!slot)continue;
       // Store 已按虚拟行的实测高度保持阅读位置。再次补偿会导致双倍位移。
-      if(nativeList){
+      if(native){
         const top=!old&&slot&&nativeList.scrollTop<=1&&nativeList.scrollHeight>nativeList.clientHeight&&
           slot.anchor.getBoundingClientRect().top>=nativeList.getBoundingClientRect().top;
         jobs.push({key,s,slot,reuse,old,initialHeight:top?nativeList.scrollHeight:0});
@@ -161,42 +210,78 @@ export function planCards(states,alive,nativeList=null){
     if(dirty.size&&!document.hidden)frame??=requestAnimationFrame(flush);
   }
   function refresh(){
+    // 后台文档可能长期没有 rAF。旧时间线先解除绑定，新的绘制等恢复可见。
+    if(native&&document.hidden){
+      cancelTop();
+      nativeList=current();
+      for(const [key,v] of mounted){
+        if(v.list!==nativeList||!v.card.isConnected||locate(key)?.anchor!==v.anchor)remove(key);
+      }
+      for(const [key,row] of waiting)if(!nativeList?.contains(row))forget(key);
+    }
     for(const key of states.keys())dirty.add(key);
     schedule();
   }
+  // 后台可能积累了多份快照，恢复时先落最后一份，避免排在旧的采样回调之后。
+  function visibilityChanged(){
+    if(document.hidden){
+      cancelAnimationFrame(frame);frame=undefined;
+      refresh();
+    }else if(native&&alive()){
+      cancelAnimationFrame(frame);frame=undefined;
+      for(const key of states.keys())dirty.add(key);
+      if(dirty.size)flush();
+    }else refresh();
+  }
   // 仅观察局部归属、虚拟行及锚点。忽略正文流式文本、组件自己的子树与插入操作。
-  const attrs=['data-plan-timeline','data-turn-key','data-virtualized-turn','data-content-search-turn-key',
+  const attrs=['data-plan-timeline','data-app-action-timeline-scroll','data-turn-key','data-virtualized-turn','data-content-search-turn-key',
     'data-turn-transcript','data-user-message-bubble','data-sidebar-archive-thread-id',
     'data-app-action-sidebar-thread-host-id','data-above-composer-conversation-id'];
   const markers=attrs.map(a=>'['+a+']').join(',');
   const relevant=e=>e.nodeType===1&&(e.matches(markers)||e.querySelector(markers));
+  const rootChanged=e=>e.nodeType===1&&(e.matches(timeline)||e.querySelector(timeline));
   const observer=new MutationObserver(changes=>{
+    let structural=false,roots=false;
     for(const c of changes){
-      if(c.target.closest('[data-plan-card]'))continue;
+      if(c.target.closest?.('[data-plan-card]')){
+        if(c.attributeName==='hidden')for(const [key,v] of mounted){
+          if(v.items===c.target&&v.folded!==v.items.hidden){counts.repairs++;change(key)}
+        }
+        continue;
+      }
+      if(native&&!roots&&(c.attributeName==='data-app-action-timeline-scroll'||
+        [...c.addedNodes,...c.removedNodes].some(rootChanged)))roots=true;
+      if(structural)continue;
       if(c.type==='attributes'&&(!['style','class'].includes(c.attributeName)||c.target.matches(markers))||
          [...c.addedNodes,...c.removedNodes].some(relevant)||
          [...c.removedNodes].some(e=>[...mounted.values()].some(v=>v.card===e))){
-        refresh();break;
+        structural=true;
       }
     }
+    if(roots)trackTabs();
+    if(structural)refresh();
   });
   function change(key){
     if(!observing){
-      // 原生虚拟行在流式回复中持续更新 style 测高，避免每次测高都重新定位全窗卡片。
-      const visibility=nativeList?['hidden','inert']:['hidden','inert','style','class'];
-      observer.observe(scope,{subtree:true,childList:true,attributes:true,attributeFilter:[...attrs,...visibility]});
-      document.addEventListener('visibilitychange',refresh);
+      if(native)trackTabs();
+      observer.observe(scope,{subtree:true,childList:true,attributes:true,attributeFilter:[...attrs,...(native?['hidden','inert']:visibility)]});
+      document.addEventListener('visibilitychange',visibilityChanged);
       observing=true;
     }
     dirty.add(key);schedule();
+    if(document.hidden&&!states.has(key)){
+      remove(key);forget(key);dirty.delete(key);
+      if(!states.size)disconnect();
+    }
   }
   function disconnect(){
     cancelTop();
-    observer.disconnect();
-    document.removeEventListener('visibilitychange',refresh);
+    measure.disconnect();waiting.clear();nativeList=null;
+    observer.disconnect();tabs.disconnect();
+    document.removeEventListener('visibilitychange',visibilityChanged);
     observing=false;
   }
-  return {change,stats:()=>({...counts,active:mounted.size,pending:dirty.size,queued:frame!==undefined||topFrame!==undefined,observing}),
+  return {change,stats:()=>({...counts,active:mounted.size,waiting:waiting.size,pending:dirty.size,queued:frame!==undefined||topFrame!==undefined,observing}),
     close(){
       disconnect();cancelAnimationFrame(frame);frame=undefined;dirty.clear();
       for(const key of mounted.keys())remove(key);
