@@ -110,7 +110,7 @@ export function planCards(states,alive,nativeRoot=null){
   function draw(view,s){
     const {items,button,prev}=view;
     const done=s.plan.filter(p=>p.status==='completed').length;
-    const result={failed:'失败',interrupted:'中断',completed:'回复完成'}[s.end]??'执行中';
+    const result={failed:'失败',interrupted:'中断',completed:'回复完成',unconfirmed:'最后进度 · 待确认'}[s.end]??'执行中';
     const folded=s.manual??(s.end==='completed'&&done===s.plan.length);
     view.folded=folded;
     const current=s.end?'':s.plan.find(p=>p.status==='inProgress')?.step;

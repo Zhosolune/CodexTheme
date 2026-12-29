@@ -7,9 +7,11 @@ import {withHost} from './host.mjs';
 import {openClient} from './service-ui.mjs';
 import {previewUrl} from './frontend-ui.mjs';
 import {prepareCards} from './plan-dom.mjs';
+import {store} from './plan-store.mjs';
 
 const {values:args}=parseArgs({options:{mode:{type:'string'},windows:{type:'string'},
-  quick:{type:'boolean'},sync:{type:'boolean'},timeline:{type:'boolean'},cards:{type:'boolean'}}});
+  quick:{type:'boolean'},sync:{type:'boolean'},timeline:{type:'boolean'},cards:{type:'boolean'},history:{type:'boolean'}}});
+if(args.history)assert.ok(args.cards&&args.windows==='1');
 if(args.cards)assert.equal(args.mode,'async');
 const n=Number(args.windows),mode=args.mode;
 assert.ok([1,3,5].includes(n)&&['base','serial','batch','async'].includes(mode));
@@ -96,6 +98,15 @@ await withHost({edge:true,service:true,sampling:true},async host=>{
     return serials;
   };
   const before=await check();
+  // 两组都保持同一张静态卡片，历史组在区间外建库并完成一次写入、回读。
+  if(args.history){
+    const db=store(child);
+    const row={turn:'u',revision:1,end:null,plan:['completed','inProgress','pending'].map((status,i)=>({step:'ABC'[i],status}))};
+    const scope={host:'local',thread:'t'};
+    assert.equal((await db.send({...scope,op:'write',rows:[row]})).data,1);
+    assert.deepEqual((await db.send({...scope,op:'read',turns:['u']})).data,[row]);
+    db.close();
+  }
   console.log('READY '+child.pid);
   if(args.sync){
     try{

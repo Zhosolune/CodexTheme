@@ -3,7 +3,8 @@ import {planCards} from './plan-card.mjs';
 
 // 夹具边界和滚动容器由驱动指定。内部复现首阶段记录的属性和位置键，不借用宿主私有状态。
 function timeline({thread,turn,history}){
-  const scope=document.createElement('main');
+  // 同一文档内换会话时更换列表，保留渲染器所在的外层夹具。
+  const scope=document.querySelector('[data-plan-fixture]')??document.createElement('main');
   scope.dataset.planFixture='';
   scope.style.cssText='position:fixed;inset:0 auto auto 0;z-index:99999;width:480px;background:white;color:#222';
   const owner=document.createElement('span');
@@ -27,8 +28,8 @@ function timeline({thread,turn,history}){
   }
   for(let i=0;i<history;i++)list.append(row('old-'+i));
   list.append(row(turn),composer,composer.cloneNode(true));
-  scope.append(owner,list);
-  document.body.append(scope);
+  scope.replaceChildren(owner,list);
+  if(!scope.isConnected)document.body.append(scope);
   list.scrollTop=list.scrollHeight;
   window.planDOM={scope,list,owner,composer,row};
 }

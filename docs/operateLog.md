@@ -1,3 +1,10 @@
+## 2026-12-29 23:37 · 新增、修改 · 第五阶段本地持久化和历史恢复试验
+
+- 在 `docs/plans/动态任务清单-第五阶段持久化验证.md`、`docs/testing.md` 记录未来新装默认路径 `~/.codex/codex-theme/` 和安装根下 `.local/data/` 的历史位置，当前安装器保持原状。
+- 修改 `apps/theme/Cargo.toml`、`Cargo.lock`、`apps/theme/src/tests.rs`，新增 `apps/theme/src/tests/history.rs`。仅在测试服务使用 SQLite 验证批量事务、分区、版本和异常恢复。
+- 新增 `tests/plan-history.mjs`、`tests/plan-history-client.mjs`、`tests/plan-store.mjs`，修改 `tests/plan-world.mjs`、`tests/plan-card.mjs`、`tests/plan-dom.mjs`、`tests/plan-scaling.mjs`。复现并修正历史折叠丢失、只有终态时遗漏更新，增加进程重建与空闲对照。
+- 已测试。独立 Edge 与服务重启、未提交事务中断、10,240 行容量、普通权限和 ETW 对照通过。Rust 工作区 76 项、核心 25 项、卡片回放、窗口、性能分组和桌面全量 8 组通过。真实 Store 跨登录回复键和长会话测高仍待验证。
+
 ## 2026-12-29 22:53 · 新增、修改 · 任务清单第四阶段多窗验证
 
 - 修改 `tests/plan-card.mjs`、`tests/plan-lifecycle.mjs`，新增 `tests/plan-windows.mjs`。解决测试渲染器固定绑定初始时间线、后台换页保留旧卡和零高度行错失恢复的问题。记录点击来源，检查独立折叠与测高时序。

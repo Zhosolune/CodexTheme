@@ -4,8 +4,9 @@ export function planWorld(epoch,main,receive,owner){
   if(window!==window.top||window[root]||!epoch)return false;
   const input=epoch+'-input',output=epoch+'-summary';
   const states=new Map(),ended=new Set(),encode=new TextEncoder();
+  const waiting=new Set();
   const counts={forward:0,updates:0,duplicates:0,writes:0,ends:0,removed:0,changedRows:0,rejected:0};
-  let total=0,until=0,serial=0,timer,closed=false,cut=false,cards;
+  let total=0,until=0,serial=0,timer,closed=false,cut=false,cards,snapshot;
   const limit=32768,maxBytes=262144;
   const id=(s,n)=>typeof s==='string'&&s.length<=n&&!!s.trim();
   const exact=(x,keys)=>Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
@@ -42,15 +43,25 @@ export function planWorld(epoch,main,receive,owner){
     if(size>limit){counts.rejected++;return}
     const k=JSON.stringify([x.hostId,x.threadId,x.turnId]),old=states.get(k);
     if(old?.end||ended.has(k))return;
+    // 上次进程保存的未决计划可能只等到终态。默认世界仅接收当前视口的键。
+    const historical=!old&&(x.kind==='end'||!x.plan.length);
+    let restored;
+    if(historical){
+      if(main){
+        if(!waiting.delete(k))return;
+      }else{
+        restored=cards?.finishHistory?.(k,x.status);
+        if(!restored)return;
+      }
+    }
     if(x.kind==='end'){
-      if(!old)return;
-      old.end=x.status;
+      if(old)old.end=x.status;
       ended.add(k);
       if(ended.size>64)ended.delete(ended.values().next().value);
       counts.ends++;
     }else if(!x.plan.length){
-      if(!old)return;
-      total-=old.size;states.delete(k);counts.removed++;
+      if(old)total-=old.size;
+      states.delete(k);counts.removed++;
     }else{
       // 已结束的缓存可以淘汰，活跃轮次不因无关突发被挤掉。
       const needed=total-(old?.size??0)+size;
@@ -86,7 +97,9 @@ export function planWorld(epoch,main,receive,owner){
       window.dispatchEvent(new CustomEvent(output,{detail:json}));
     }else{
       counts.writes++;
-      cards?.change(k);
+      if(!historical)cards?.change(k);
+      // 仅转交隔离侧实际接受的变更，区分空计划和容量淘汰。
+      snapshot?.(k,restored?.row??states.get(k));
     }
   }
   function handle(e){
@@ -115,8 +128,8 @@ export function planWorld(epoch,main,receive,owner){
     if(token!==epoch||closed)return false;
     closed=true;
     clearTimeout(timer);window.removeEventListener(event,handle);
-    cards?.close();
-    states.clear();ended.clear();total=0;
+    cards?.close();snapshot=undefined;
+    states.clear();ended.clear();waiting.clear();total=0;
     if(window[root]===api)delete window[root];
     return true;
   }
@@ -144,10 +157,18 @@ export function planWorld(epoch,main,receive,owner){
       return true;
     },
     cut(){cut=true;return until-performance.now()},
+    watchHistory(host,thread,turns){
+      if(!main||!alive()||!id(host,64)||!id(thread,100)||!Array.isArray(turns)||
+        turns.length>32||!turns.every(x=>id(x,100)))return false;
+      waiting.clear();
+      for(const turn of turns)waiting.add(JSON.stringify([host,thread,turn]));
+      return true;
+    },
     // 仅由隔离测试驱动在指定夹具内挂载，复用原有异步合批续期。
-    mount(factory){
+    mount(factory,onSnapshot){
       if(main||cards||!alive())return false;
       cards=factory(states,alive);
+      snapshot=onSnapshot;
       for(const key of states.keys())cards.change(key);
       return true;
     },
