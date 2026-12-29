@@ -47,13 +47,22 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   document.head.append(sheet);
   // 两种原生进度栏共用同一任务入口。只隐藏任务部分，保留旁边的变更统计与其他操作。
   const replacement=document.createElement('style');
-  const rail='[data-codex-theme-has-plan] [data-in-progress-fixed-content]';
+  const active='[data-codex-theme-has-plan]';
+  const fixed='[data-in-progress-fixed-content]';
+  const rail=active+' '+fixed;
   const slot='.flex.max-w-full.min-w-0.shrink-0';
-  const progress='.cursor-interaction .text-size-chat > .whitespace-nowrap.tabular-nums';
+  // Store 的 Slot 会把交互类合并到文字容器，旧版则有独立的触发器外层。
+  const progress=':is(.cursor-interaction.text-size-chat,.cursor-interaction .text-size-chat) > .whitespace-nowrap.tabular-nums';
   const trigger=slot+':has('+progress+')';
+  // 独立栏可收起整个圆角壳。共享栏只收起任务所在的空槽及其分隔符，保留其他操作。
+  const onlyTask=path=>`:has(${path}${slot}:first-child ${progress})`+
+    `:not(:has(${path}:not(:first-child,[data-above-composer-fixed-content-portal]:empty)))`;
+  const shared=active+' [data-above-composer-progress-content]'+onlyTask('> '+fixed+':only-child > ');
   replacement.textContent=`
     ${rail} ${trigger},
-    ${rail} .rounded-3xl:has(> ${slot} ${progress}):not(:has(> :not(${slot},[data-above-composer-fixed-content-portal]:empty))),
+    ${rail} .rounded-3xl${onlyTask('> ')},
+    ${shared},
+    ${shared} + span.text-secondary[aria-hidden="true"],
     ${rail} ${trigger} + .flex.items-center > svg.text-secondary:first-child,
     [data-radix-popper-content-wrapper]:has(.vertical-scroll-fade-mask > .max-w-80.items-start > span.text-size-chat.max-w-72.break-words.leading-4){
       display:none!important
@@ -91,7 +100,21 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }
     for(const e of path)tabs.observe(e,{attributes:true,attributeFilter:visibility});
   }
-  const waiting=new Map();
+  const waiting=new Map(),blocked=new Map();
+  // 仅在定位受阻期间观察当前消息到虚拟行的显示变化，不订阅整篇正文的样式更新。
+  function waitVisible(key,node,row){
+    if(!native||document.hidden)return;
+    const retry=()=>{dirty.add(key);schedule()};
+    const watcher=new MutationObserver(retry);
+    const events=new AbortController();
+    for(let e=node;e&&row.contains(e);e=e.parentElement){
+      watcher.observe(e,{attributes:true,attributeFilter:['style','class','data-open']});
+      for(const name of ['transitionend','animationend']){
+        e.addEventListener(name,event=>{if(event.target===e)retry()},{signal:events.signal});
+      }
+    }
+    blocked.set(key,()=>{watcher.disconnect();events.abort()});
+  }
   const measure=new ResizeObserver(entries=>{
     for(const {target} of entries){
       if(!target.isConnected||!target.getBoundingClientRect().height)continue;
@@ -100,6 +123,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     schedule();
   });
   function forget(key){
+    blocked.get(key)?.();blocked.delete(key);
     const row=waiting.get(key);
     if(!row)return;
     waiting.delete(key);
@@ -128,14 +152,19 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     if(!row.getBoundingClientRect().height){
       waiting.set(key,row);measure.observe(row);return;
     }
-    const transcript=unique(all(search,'[data-turn-transcript]'));
-    if(!transcript||!visible(transcript))return;
+    // 内嵌回复也可能有自己的正文和活动节点，只匹配本轮最外层的唯一正文。
+    const body='[data-turn-transcript]';
+    const transcript=unique(all(search,body).filter(e=>!search.contains(e.parentElement.closest(body))));
+    if(!transcript)return;
+    if(!visible(transcript))return waitVisible(key,transcript,row);
     // 追加指令会在同一轮产生多个气泡。仍严格校验宿主、会话、轮次和首条消息的位置。
-    const bubble=transcript.querySelector('[data-user-message-bubble]');
-    if(!bubble||!visible(bubble))return;
+    const bubble=all(transcript,'[data-user-message-bubble]').find(e=>e.closest(body)===transcript);
+    if(!bubble)return;
+    if(!visible(bubble))return waitVisible(key,bubble,row);
     let anchor=bubble;
     while(anchor.parentElement!==transcript)anchor=anchor.parentElement;
     for(const e of all(transcript,'[data-turn-response],[data-turn-activity-window]')){
+      if(e.closest(body)!==transcript||e.closest('[hidden]'))continue;
       if(anchor.contains(e)||!(anchor.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING))return;
     }
     return {list,anchor,row};
@@ -336,7 +365,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   }
   // 仅观察局部归属、虚拟行及锚点。忽略正文流式文本、组件自己的子树与插入操作。
   const attrs=['data-plan-timeline','data-app-action-timeline-scroll','data-turn-key','data-virtualized-turn','data-content-search-turn-key',
-    'data-turn-transcript','data-user-message-bubble','data-sidebar-archive-thread-id',
+    'data-turn-transcript','data-user-message-bubble','data-turn-response','data-turn-activity-window','data-sidebar-archive-thread-id',
     'data-app-action-sidebar-thread-host-id','data-above-composer-conversation-id'];
   const markers=attrs.map(a=>'['+a+']').join(',');
   const relevant=e=>e.nodeType===1&&(e.matches(markers)||e.querySelector(markers));
@@ -381,6 +410,8 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     replaceNative(null);
     cancelTop();
     measure.disconnect();waiting.clear();nativeList=null;
+    for(const release of blocked.values())release();
+    blocked.clear();
     observer.disconnect();tabs.disconnect();
     document.removeEventListener('visibilitychange',visibilityChanged);
     observing=false;

@@ -20,9 +20,9 @@ async function emit(page,events){
     for(const [turn,code,threadId='a'] of events){
       const plan=[...code].map((key,i)=>({
         status:({c:'completed',i:'inProgress',p:'pending'})[key],
-        step:['整理本地数据','更新任务清单','检查 <img src=x> 文字'][i]
+        step:['整理本地数据','更新任务清单','检查 <img src=x> 文字','检查追加消息','检查恢复'][i]
       }));
-      const end=code.length>3;
+      const end=['completed','failed','interrupted'].includes(code);
       const params=end?{threadId,turn:{id:turn,status:code}}:{threadId,turnId:turn,plan};
       const data={type:'mcp-notification',hostId:'local',method:end?'turn/completed':'turn/plan/updated',
         params,other:'PRIVATE_FIXTURE_SENTINEL'};
@@ -65,6 +65,10 @@ await withHost({service:true},async host=>{
   assert.equal(await page.evaluate(()=>typeof window.__codexThemeBridge),'undefined');
   await emit(page,[['1','ipp'],['1','cip'],['1','cip']]);
   await check(page,'1/3',false);
+  await emit(page,[['1','ccipp']]);
+  await check(page,'2/5',false);
+  await emit(page,[['1','cip']]);
+  await check(page,'1/3',false);
   // 同一轮追加带图片的指令，主问题仍是本轮的插入锚点。
   await page.evaluate(()=>{
     const extra=document.createElement('div');
@@ -73,9 +77,52 @@ await withHost({service:true},async host=>{
   });
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
   assert.equal(await page.locator(selector).count(),1,'同轮追加消息后保留卡片');
+  await emit(page,[['1','ccipp']]);
+  await check(page,'2/5',false);
+  // 进度更新撞上首条消息暂时不可见，重新显示时没有新的计划通知。
+  const anchor=page.locator('[data-turn-transcript] > div').first();
+  await anchor.evaluate(e=>e.style.opacity='0');
+  await emit(page,[['1','cccip']]);
+  await page.waitForSelector(selector,{state:'detached',timeout:3000});
+  assert.deepEqual(await shown('pill','todo'),[true,true]);
+  await anchor.evaluate(e=>e.style.opacity='1');
+  await check(page,'3/5',false);
+  // 同轮内嵌内容和已隐藏的活动占位都不应改变主问题的位置。
+  await page.evaluate(()=>{
+    const turn=document.querySelector('[data-turn-transcript]');
+    turn.insertAdjacentHTML('beforeend','<div data-turn-transcript><div data-user-message-bubble>内嵌消息</div></div>');
+    turn.insertAdjacentHTML('afterbegin','<div hidden data-turn-activity-window></div>');
+  });
+  await emit(page,[['1','cip']]);
+  await check(page,'1/3',false);
+  assert.equal(await page.locator(selector).evaluate(e=>e.previousElementSibling.querySelector('[data-user-message-bubble]').textContent),'用户消息');
   assert.deepEqual(await shown('pill','todo','tip','other'),[false,false,false,true]);
-  await page.locator('#pill').evaluate(e=>e.insertAdjacentHTML('beforeend','<div id="diff">变更统计</div>'));
-  assert.deepEqual(await shown('diff','todo'),[true,false]);
+  // Store 的提示触发器使用 Slot，把交互类合并到进度文字的外层 span。
+  await page.locator('#todo').evaluate(e=>{
+    const label=e.querySelector('.text-size-chat');
+    label.classList.add('cursor-interaction');
+    e.replaceChildren(label);
+  });
+  assert.deepEqual(await shown('pill','todo'),[false,false],'合并类名后仍隐藏原生步骤和空壳');
+  // 共享栏的任务和文件统计来自同一个 portal，旁边的宿主操作独立存在。
+  await page.locator('#pill').evaluate(pill=>{
+    const copy=pill.cloneNode(true);
+    copy.id='sharedRail';
+    copy.className='contents';
+    copy.dataset.inProgressFixedContent='';
+    copy.querySelector('#todo').id='sharedTodo';
+    pill.parentElement.insertAdjacentHTML('afterend',`<div class="rounded-3xl">
+      <div id="shared" data-above-composer-progress-content></div>
+      <span id="bullet" class="text-secondary" aria-hidden="true">·</span><button id="action">操作</button></div>`);
+    document.getElementById('shared').append(copy);
+  });
+  assert.deepEqual(await shown('shared','sharedTodo','bullet','action'),[false,false,false,true]);
+  await page.locator('#sharedTodo').evaluate(e=>e.insertAdjacentHTML('afterend','<div id="sharedDiff">变更统计</div>'));
+  assert.deepEqual(await shown('shared','sharedTodo','bullet','action','sharedDiff'),[true,false,true,true,true]);
+  await page.locator('#todo').evaluate(e=>e.insertAdjacentHTML('afterend',`<div class="flex items-center">
+    <svg class="text-secondary" id="separator" width="4" height="4"></svg>
+    <button id="diff" class="cursor-interaction"><span class="tabular-nums">+12</span></button></div>`));
+  assert.deepEqual(await shown('diff','separator','todo'),[true,false,false]);
   const button=page.locator(selector+' button');
   const spinner=page.locator(selector+' [data-plan-icon="inProgress"]');
   assert.equal(await button.locator('svg[data-plan-icon="chevron"]').count(),1);
@@ -99,7 +146,7 @@ await withHost({service:true},async host=>{
   await emit(page,[['1','ccc'],['1','completed'],['1','ipp'],['2','ipp'],['2','failed'],
     ['1','ipp','b'],['1','interrupted','b'],['3','ipp'],['3',''],['4','cip']]);
   await check(page,'回复完成',false);
-  assert.deepEqual(await shown('todo','tip'),[true,true]);
+  assert.deepEqual(await shown('todo','tip','diff','separator','sharedTodo'),[true,true,true,true,true]);
   assert.equal(await button.locator('b').textContent(),'任务清单');
   assert.equal(await page.locator(selector+' li svg[data-plan-icon="completed"]').count(),3);
   await show(page,'b');await check(page,'中断',false);
