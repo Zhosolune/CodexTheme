@@ -1,4 +1,47 @@
 import assert from 'node:assert/strict';
+import {planCards} from './plan-card.mjs';
+
+// 复现原生列表已自行补偿的测高行为。用测试节点模拟滚动增量，不改宿主滚动 API。
+async function measureHost(create){
+  const owner=document.createElement('span'),list=document.createElement('section');
+  owner.dataset.sidebarArchiveThreadId='host-fixture';
+  owner.dataset.appActionSidebarThreadHostId='local';
+  list.dataset.appActionTimelineScroll='';
+  list.style.cssText='position:fixed;top:0;left:0;width:440px;height:280px;overflow:auto;overflow-anchor:none';
+  list.innerHTML='<div data-virtualized-turn><div data-turn-key="history"><div style="display:contents" data-content-search-turn-key="test">'+
+    '<div data-turn-transcript><div data-user-message-bubble>测试指令</div><div data-turn-response>正文</div></div></div></div></div>'+
+    '<div style="height:2000px"></div><div hidden data-above-composer-conversation-id="host-fixture"></div>';
+  document.body.append(owner,list);
+  const key=JSON.stringify(['local','host-fixture','test']);
+  const states=new Map([[key,{plan:[{step:'检查',status:'inProgress'}]}]]);
+  const settle=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  const results=[];
+  try{
+    for(const mode of ['cold','input','reading','partial']){
+      list.scrollTop=mode==='reading'?500:0;
+      const renderer=create(states,()=>true,list);
+      let expected;
+      const observer=new MutationObserver(()=>{
+        const card=list.querySelector('[data-plan-card]');
+        if(!card)return;
+        observer.disconnect();
+        const height=card.getBoundingClientRect().height;
+        list.scrollTop+=mode==='partial'?height/2:height;
+        if(mode==='input')list.dispatchEvent(new WheelEvent('wheel',{deltaY:5}));
+        expected=mode==='cold'?0:list.scrollTop;
+      });
+      try{
+        observer.observe(list,{subtree:true,childList:true});
+        renderer.change(key);await settle();
+        const before=renderer.stats();
+        list.firstChild.style.minHeight='1px';
+        await settle();
+        results.push([before.active,Math.abs(list.scrollTop-expected)<=1,renderer.stats().frames===before.frames]);
+      }finally{observer.disconnect();renderer.close()}
+    }
+    return results;
+  }finally{list.remove();owner.remove()}
+}
 
 /** 逐条核对当前窗口唯一回复的内容、位置、终态和自动折叠。 */
 export async function checkCard(page,expected){
@@ -21,6 +64,8 @@ export async function checkCard(page,expected){
 
 /** 在真实双世界试验代次中补测同帧乱序、归属冲突、虚拟回收与阅读偏移。 */
 export async function exerciseCards([a,b],message){
+  const measured=await a.call(true,'('+measureHost+')('+planCards+')');
+  assert.deepEqual(measured,Array(4).fill([1,true,true]));
   const stats=()=>a.call(true,'window.__themePlanTrial.stats().cards');
   const fixture=async (fn,args)=>a.page.evaluate(fn,args);
   const settle=()=>fixture(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
