@@ -1,5 +1,5 @@
 /** 为常驻样式维护结构标记。只在相关节点增删或属性变化时更新，不响应焦点和悬停。 */
-export function watchStructure(fileLabels,replies){
+export function watchStructure(fileLabels,replies,formatting=true){
   const frame='[data-app-shell-frame]';
   const timeline='.thread-scroll-container,[data-app-action-timeline-scroll],[data-app-action-timeline]';
   const bar='[data-markdown-copy="exclude"],[data-block-actions]';
@@ -82,8 +82,8 @@ export function watchStructure(fileLabels,replies){
   const local=new Map();
   function syncArea(root){
     replies?.sync(root);
-    const kind=root.isConnected&&(root.matches(table)?'table':root.matches(composer)?'composer':
-      root.matches(file)?'file':root.matches(bar)?'bar':null);
+    const kind=root.isConnected&&(formatting&&root.matches(table)?'table':root.matches(composer)?'composer':
+      (fileLabels||formatting)&&root.matches(file)?'file':formatting&&root.matches(bar)?'bar':null);
     const previous=local.get(root);
     if(previous){
       if(previous.kind===kind){previous.refresh();return}

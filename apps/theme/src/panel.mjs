@@ -134,7 +134,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     button.setting-switch[aria-checked=false]:hover:not(:disabled){background:color-mix(in srgb,currentColor 38%,transparent)}
     .plans-row .width-title,.theme-row .width-title{flex:1 1 120px}
     :host([data-standalone]){
-      max-width:48rem;margin-inline:auto;font-size:13px;line-height:1.43;
+      max-width:48rem;margin-inline:auto!important;font-size:13px;line-height:1.43;
       --line:var(--studio-line,var(--color-border,color-mix(in srgb,currentColor 14%,transparent)));
       --muted:var(--color-text-secondary,color-mix(in srgb,currentColor 67%,transparent));
       --surface:var(--studio-chat,var(--app-color-background-surface,Canvas));
@@ -149,7 +149,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       .theme-row,.plans-row,.width-row,.theme-options,.fonts label,.maintenance .row{
         display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 12px;
         min-height:44px;margin:0;padding:10px 0;font-size:13px;font-weight:400;color:inherit}
-      .theme-row,.fonts label{border-bottom:1px solid var(--line)}
+      .theme-row,.fonts label,.plans-row:not(:last-child){border-bottom:1px solid var(--line)}
       .width-title{flex-direction:column;align-items:flex-start;gap:2px;font-weight:400}
       .width-title small,p{font-size:13px;color:var(--muted);line-height:1.43}
       .theme-options h3{font-size:13px;font-weight:400}
@@ -162,6 +162,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       .font-heading{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:8px;gap:8px}
       .font-heading h2{border:none;padding:0}
       .font-heading,.enhancements,.maintenance{margin-top:var(--settings-section-gap,36px)}
+      .enhancements p{margin:6px 0 0}
       .font-heading .reset{width:auto}
       .font-heading .reset span{display:inline}
       .maintenance .row{justify-content:flex-start}
@@ -214,7 +215,6 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   const title=el('h1','Codex Theme','dedicated');
   const themeRow=el('div','','row theme-row dedicated');
   const themeLabel=el('div','主题美化','width-title');
-  themeLabel.append(el('small','使用 Codex Theme 的配色、字体和对话区宽度'));
   function toggle(name,run){
     const control=action('',run,'setting-switch');
     control.setAttribute('role','switch');
@@ -352,8 +352,8 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   function showMaintenance(info){
     if(!info||JSON.stringify(info)===JSON.stringify(state))return;
     state=info;
-    const {release,safe:paused,host,configured,busy}=info;
-    versions.textContent='当前 v'+info.current+' · 最新 '+(release?'v'+release.latest:'未检查');
+    const {release,safe:paused,configured,busy}=info;
+    versions.textContent='v'+info.current+(release?' · 最新 v'+release.latest:'');
     safe.textContent=paused?'退出安全模式':'进入安全模式';
     section.hidden=official.hidden=paused;
     auto.checked=info.auto;
@@ -362,9 +362,8 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     update.hidden=!release?.available;
     update.disabled=busy;
     const mode=info.installMode==='full'?'完整安装':info.installMode==='service-only'?'仅服务':'';
-    compat.textContent=[mode,paused?'安全模式 · 已暂停主题美化和动态任务清单，原配置保留。':'',
-      host?'客户端 '+host+(info.compatibility==='unknown'?' · 尚未验证兼容性':' · 有适配样本'):''].filter(Boolean).join(' ');
-    notice.textContent=info.message||(!configured?'此版本未配置在线更新源。请用新版安装包修复安装，保留原安装模式和个人设置。':'');
+    compat.textContent=[mode,paused?'安全模式':''].filter(Boolean).join(' · ');
+    notice.textContent=info.message||(!configured?'未配置在线更新源。':'');
     notes.textContent=release?.notes?'更新说明\n'+release.notes:'';
   }
   shadow.append(style,surface);
@@ -417,15 +416,36 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   widthRow.append(widthTitle,modes);
   section.append(widthRow);
 
+  // 全局工具和回复偏好只在用户点击时写入，与本机显示选项分开。
+  const preferences=new Map();
+  const styles=el('div','','enhancements');
+  styles.append(el('h2','回复样式','dedicated'));
+  function option(key,name,hint,local=false){
+    const row=el('div','','plans-row row'),label=el('div',name,'width-title');
+    const control=toggle(name,()=>{
+      const enabled=!current.preferences[key];
+      commit({...current,preferences:{...current.preferences,[key]:enabled}},{type:'SetPreference',key,enabled});
+    });
+    control.title=hint;
+    row.append(label,control);
+    preferences.set(key,{control,hint,local});
+    (local?styles:enhancements).append(row);
+  }
+  option('updatePlan','任务规划（update_plan）','允许模型调用规划工具，不强制每轮生成计划');
   const plansRow=el('div','','plans-row row'),plansTitle=el('div','动态任务清单','width-title');
-  plansTitle.append(el('small','在回复中显示步骤，并将进度保存在本机'));
   const plans=toggle('动态任务清单',()=>{
     const enabled=!current.taskPlans;
     commit({...current,taskPlans:enabled},{type:'SetPlans',enabled});
   });
   plansRow.append(plansTitle,plans);
   enhancements.append(plansRow);
-  section.append(enhancements);
+  option('visualize','主动可视化','按需使用图表和交互式演示');
+  const globalHint=el('p','任务规划和主动可视化会修改全局配置，重启后在新会话生效。');
+  enhancements.append(globalHint);
+  option('formatting','排版优化','段落、标题、列表缩进、引用、代码和表格',true);
+  option('diagrams','Mermaid 图表配色','新渲染的图表使用主题节点配色',true);
+  option('fileIcons','文件图标与路径','替换回复和变更列表中的文件图标，补全目录',true);
+  section.append(enhancements,styles);
 
   // 官方模式保留选择，切回 Codex Theme 时恢复。宽度设置不写入主题包。
   function showWidth(width,enabled){
@@ -603,7 +623,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     return true;
   }
   // 切回官方时只保留面板自身的布局规则，不覆盖官方主题或字体。
-  let stopTracking;
+  let stopTracking,tracking;
   function apply(next){
     const item=items.find(v=>v.id===next.last);
     const enabled=next.choice!=='native';
@@ -611,12 +631,25 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     const width=next.conversationWidth??defaultWidth;
     gallery.mark(next.choice);
     for(const [key,button] of personal)button.setAttribute("aria-pressed",String(key===next.choice));
-    if(enabled)stopTracking??=watchStructure(fileLabels,createReplyTracker(fileLabels));
-    else {stopTracking?.();stopTracking=null}
+    const prefs=next.preferences??{};
+    const formatting=enabled&&prefs.formatting!==false,icons=enabled&&prefs.fileIcons!==false;
+    const track=enabled?JSON.stringify([formatting,icons]):'';
+    if(track!==tracking){
+      stopTracking?.();
+      if(!icons)fileLabels.clear(document);
+      const labels=icons?fileLabels:null;
+      const replies=formatting||icons?createReplyTracker(labels,formatting):null;
+      stopTracking=enabled?watchStructure(labels,replies,formatting):null;
+      tracking=track;
+    }
     // 诊断读取实际层叠结果，区分主动切回官方外观和主题样式未加载。
     const marker=':root{--codex-theme-mode:'+(enabled?'theme':'native')+'}'+(mountedOnce?readyMarker:'');
-    sheet.replaceSync(panelStyle+(enabled?fontCss(fonts,item.finish)+fileLabels.css+item.css+lockStyle+conversationCss(width):'')+marker);
-    if(!enabled)fileLabels.clear(document);
+    const theme=enabled?[
+      fontCss(fonts,item.finish,formatting),icons?fileLabels.css:'',
+      prefs.diagrams!==false?item.diagramCss:'',item.css,formatting?item.replyCss:'',
+      item.customCss,lockStyle,conversationCss(width)
+    ].join(''):'';
+    sheet.replaceSync(panelStyle+theme+marker);
     current=next;
     if(enabled)requestFonts(fonts);
     else releaseFonts();
@@ -626,7 +659,14 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     showWidth(width,enabled);
     themeToggle.setAttribute('aria-checked',String(enabled));
     fontHeading.hidden=!enabled;
+    styles.hidden=!enabled;
     plans.setAttribute('aria-checked',String(!!next.taskPlans));
+    for(const [key,{control,hint,local}] of preferences){
+      const unavailable=typeof prefs[key]!=='boolean';
+      control.disabled=unavailable||local&&!enabled;
+      control.title=unavailable?'无法读取配置，请检查文件格式和权限':local&&!enabled?'启用主题美化后生效':hint;
+      control.setAttribute('aria-checked',String(!!prefs[key]));
+    }
     plans.title=next.taskPlans?'关闭后停止接收和恢复清单，保留已有本地历史':'启用任务清单和本地历史，使用官方外观时也可开启';
     fields.hidden=native.hidden=!enabled;
     reset.disabled=!next.fonts[next.last];
@@ -658,7 +698,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   const lockStyle='\n[data-codex-theme-locked][inert]{opacity:.55 !important}';
   const navigation=createSettingsNav(host,icon,()=>{
     if(token&&!libraryPending)cancel();
-  },sheet.settingsRoot);
+  },sheet.settingsRoot,()=>{if(!state?.safe)post({type:'RefreshPreferences'})});
   delete sheet.settingsRoot;
   let appearanceRoot,appearanceParent,appearanceAnchor;
   function syncOfficial(){

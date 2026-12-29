@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod bridge;
 mod handoff;
 pub(crate) mod managed;
+mod preferences;
 
 const PANEL: &str = include_str!("panel.mjs");
 const SETTINGS_NAV: &str = include_str!("settings-nav.mjs");
@@ -170,7 +171,7 @@ fn panel_source(
     entries: &str,
     owner: &str,
     revision: u64,
-    selected: &Selection,
+    selected: &Value,
     settings: &Value,
 ) -> String {
     let labels = FILE_LABELS.replacen("export function", "function", 1);

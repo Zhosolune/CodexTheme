@@ -514,14 +514,20 @@ function tableStyles(rule,c,f={},structure){
 }
 
 // 只让一个背景层参与混色，保留前景文字、图标及原有的点击区域。
-function regionStyles(appearance,palette,partial,finish,structure){
+function regionStyles(appearance,palette,partial,finish,structure,parts){
   const colors={...nativeColors,...palette};
-  let css='';
-  const rule=(selector,styles)=>{if(styles) css+=selector+'{'+styles+'}\n'};
+  let css='',message=false;
+  const rule=(selector,styles)=>{
+    if(!styles)return;
+    const text=selector+'{'+styles+'}\n';
+    if(message)parts.replyCss+=text;
+    else css+=text;
+  };
   for(const [key,fields] of Object.entries(appearance)){
     if(key==='table') continue;
     const {opacity=100,radius,font,size,color,background,weight,decoration,hoverColor}=fields;
     const format=Object.hasOwn(tags,key);
+    message=format||key==='code'||key==='changes';
     const surface=format?prose+' '+tags[key]+exclude:structure[key]??surfaces[key];
     const shade=k=>tint(colors[k],opacity);
     const bg=k=>set('background-color',shade(k));
@@ -597,6 +603,7 @@ function regionStyles(appearance,palette,partial,finish,structure){
         rule(surface,bg(key));
     }
   }
+  message=true;
   if(!partial||appearance.changes) changeFileLayout(rule,appearance.changes,structure);
   if(!partial||appearance.table) tableStyles(rule,palette,appearance.table,structure);
   // 旧的增量表格主题在没有独立排版参数时仍保留表后留白。
@@ -605,7 +612,7 @@ function regionStyles(appearance,palette,partial,finish,structure){
 }
 
 // 只为明确指定的颜色输出声明，选择器没有声明时也不生成空规则。
-function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
+function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send},parts){
   let css='';
   const rule=(selector,styles)=>{
     if(styles) css+=selector+'{'+styles+'}\n';
@@ -613,7 +620,7 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
   const paint=(key,properties)=>c[key]?properties.split(' ').map(p=>set(p,c[key])).join(''):'';
   const vars=Object.entries(c).map(([k,v])=>set('--studio-'+k,v)).join('');
   // 客户端在图表挂载前从文档读取此变量。只给默认节点提供底色，允许自定义配色覆盖。
-  if(c.accent)rule(':where(:root)','--mermaid-node-color:'+mermaidNodeColor(c)+';');
+  if(c.accent)parts.diagramCss=':where(:root){--mermaid-node-color:'+mermaidNodeColor(c)+';}\n';
   // 完整主题保留全局明暗和文字映射。局部改正文或背景时避免其他区域继承。
   const global=partial?'':set('color-scheme',luminance(c.chat)>.35?'light':'dark')+
     paint('chat','--app-color-background-surface --app-color-background-editor-opaque --color-surface --color-surface-canvas --color-token-main-surface-primary')+
@@ -658,6 +665,8 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
   rule('[data-message-author-role="assistant"], '+reply,paint('text','--color-text-prose --color-text-emphasis color'));
   rule('[data-markdown-text-tone="user-message"], [data-markdown-user-message]',paint('bubbleText','color'));
   // 两处工具栏共用图标交互，菜单及单元格中的按钮不受影响。
+  const base=css;
+  css='';
   const bars=[c.code&&codeBar,(!partial||appearance.table)&&tableActions].filter(Boolean);
   if(bars.length){
     const action=':is('+bars.join(',')+') button'+icon+':not(:disabled,[aria-disabled="true"],[role="menu"] *)';
@@ -694,6 +703,8 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
     rule('[data-code-block], [data-code-block-source], pre[data-markdown-copy="code-block"], [data-markdown-copy="code-block"] pre, '+
       '[data-message-author-role="assistant"] pre, '+reply+' pre, [data-studio-code]',styles);
   }
+  parts.replyCss+=css;
+  css=base;
   rule(input,paint('input','--composer-layout-surface-background --composer-background-color --color-surface-elevated background-color')+
     paint('inputText','--color-text color')+paint('outline','border-color')+(c.outline?set('box-shadow','inset 0 0 0 1px '+c.outline):''));
   rule('[data-composer-input], :is([data-composer-input],'+input+') :is(textarea,[contenteditable="true"],[contenteditable="plaintext-only"],.ProseMirror)',
@@ -736,7 +747,7 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send}){
 }
 
 // 同一套宿主选择器适配各来源的外观。用户显式调整的区域效果和自定义 CSS 优先。
-function presetStyles(c,appearance,p,{framed,changes,input}){
+function presetStyles(c,appearance,p,{framed,changes,input},parts){
   let css='';
   const rule=(sel,body)=>{if(body)css+=sel+'{'+body+'}\n'};
   const line=c.line&&c.line!==p.line?c.line:p.border;
@@ -761,6 +772,8 @@ function presetStyles(c,appearance,p,{framed,changes,input}){
   // 用内描边保留原有消息宽度，避免影响附件和复制操作。
   shadow('bubble',bubble,edge(line)+', 0 2px 3px #18271904, 0 12px 24px #18271905');
   radius('bubble',bubble,22);
+  const base=css;
+  css='';
   const inline=prose+' '+tags.inline+exclude;
   const custom=appearance.inline??{};
   // 宿主的行内代码有内阴影，先移除再画一层边框。多行路径逐行封边。
@@ -801,6 +814,8 @@ function presetStyles(c,appearance,p,{framed,changes,input}){
   }
   shadow('code',code,edge(p.cardBorder??line));
   radius('code',code,12);
+  parts.replyCss+=css;
+  css=base;
   // 输入框使用主题的描边和焦点外圈，独立的区域调节仍然生效。
   radius('input',input,20);
   if(c.outline)shadow('input',input,edge(c.outline)+', 0 1px 3px #14251508');
@@ -822,15 +837,24 @@ function presetStyles(c,appearance,p,{framed,changes,input}){
   return css;
 }
 
-/** 每次替换工作室自己的样式表，撤销的项目自然回退到客户端当前样式。 */
-/** 编译主题。仅在宿主维护窗口和工具栏结构标记时启用面板模式。 */
-export function stylesheet(theme,{panel=false}={}) {
+/** 按职责编译一次。面板切换时只组合所需样式，不解析或改写用户 CSS。 */
+export function styleParts(theme,panel=true) {
   const data=validate(theme);
   const {colors,css,appearance={},partial=false,finish}=data;
   const preset=finishes.get(finish);
   const structure=panel?tracked:standalone;
-  return paletteStyles(colors,appearance,partial,structure)+(preset?presetStyles(colors,appearance,preset,structure):'')+
-    regionStyles(appearance,colors,partial,finish,structure)+layoutStyles(data,reply,set,panel)+css;
+  const parts={diagramCss:'',replyCss:'',customCss:css};
+  parts.css=paletteStyles(colors,appearance,partial,structure,parts)+
+    (preset?presetStyles(colors,appearance,preset,structure,parts):'')+
+    regionStyles(appearance,colors,partial,finish,structure,parts);
+  parts.replyCss+=layoutStyles(data,reply,set,panel);
+  return parts;
+}
+
+/** 预览与主题包校验继续使用完整样式。 */
+export function stylesheet(theme,{panel=false}={}) {
+  const {css,diagramCss,replyCss,customCss}=styleParts(theme,panel);
+  return diagramCss+css+replyCss+customCss;
 }
 
 // 计算 WCAG 相对亮度，供文字对比度提示使用。

@@ -87,7 +87,7 @@
 - Edge 和 Store 均走同一条持久连接。依次运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 和 `node tests/connection-baseline.mjs --quick`。采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。正式对照去掉 `--quick`。旧路径基线见提交 `4558db8`。
 - 依次运行 `node tests/hub-events.mjs`、`node tests/window-latency.mjs` 和 `node tests/font-controls.mjs`。覆盖并发字段合并、写盘失败恢复、100 次双窗操作和两款更纱冷加载期间连续切换、进入安全模式、旧字体撤销。
 - 运行 `node tests/preload.mjs` 核对两种主题各 20 次首帧、同表接管和退出清理。`node tests/card-pilot.mjs` 保留早期最小渲染与共享标记对照。
-- 独立设置页使用 `node tests/settings-navigation.mjs`。模拟设置导航、原生控件和滚动区，在单个隔离窗口中覆盖键盘导航、切换、服务重挂和安全模式。加 `--preview` 会用夹具刷新 `docs/images/settings-page.png`。原 `appearance` 分组继续覆盖没有独立入口时的内嵌面板。
+- 独立设置页使用 `node tests/settings-navigation.mjs`。在 540～2560 px 窗宽验证居中、滚动和键盘导航，比较关闭增强前后的列表、表格、文件图标和图表变量。测试服务将全局配置固定到本轮临时目录的 `.local/resident/codex-test`，验证工具及偏好写入、安全模式和重挂恢复。加 `--preview` 会用夹具刷新 `docs/images/settings-page.png`。原 `appearance` 分组继续覆盖没有独立入口时的内嵌面板。
 - 正式清单回归使用 `node tests/plan-service.mjs`。单窗无头 Edge 驱动面板开关、正式消息、键盘折叠、终态和撤回，重启测试服务并以新页面仅从本地数据库恢复。命令不连接日常客户端。以下阶段性脚本保留作已有场景的回放对照。
 - 运行 `node tests/plan-trial.mjs` 在独立无头 Edge 三窗回放第一阶段的匿名事件顺序，检查预过滤、快照、终态、容量、同文档重连、单侧丢续期和失联自清。仅该命令显式启用试验和断连注入。含两次真实的 20 秒期限等待，无需登录，不生成卡片。调度对照见[第二阶段实测](plans/动态任务清单-第二阶段验证.md)。
 - 加 `--batch` 对同一套三窗场景启用合批续期。另跑 `node tests/plan-trial.mjs --batch --faults`，检查同窗逆序、不同窗口分别缺少一侧应答、迟到结果、健康窗口续期和主题通道稳定。故障模式只为该命令开启，切勿用于正常计时。

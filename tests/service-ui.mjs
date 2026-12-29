@@ -345,7 +345,7 @@ export async function openClient({folder,browser,startService,port},{service,has
     await saved('4');
     await verify('theme');
     const owner=await readFile(join(dir,'owner'),'utf8');
-    const version=(await panel.locator('.maintenance strong').innerText()).match(/当前 v([\d.]+)/)[1];
+    const version=(await panel.locator('.maintenance strong').innerText()).match(/^v([\d.]+)/)[1];
     assert.equal(await readFile(join(dir,'ready'),'utf8'),owner+' '+version);
     // 模拟外部禁用样式，服务和面板仍在时也必须识别实际失效。
     const disabled=value=>panelEvaluate(daily,flag=>{
@@ -476,7 +476,7 @@ export async function openClient({folder,browser,startService,port},{service,has
     // 在已应用个人样式时进入安全模式，重载后仍然隔离，退出后还原。
     const choiceFile=join(dir,'choice');
     const prior=await readFile(choiceFile,'utf8');
-    assert.match(await panel.locator('.maintenance strong').innerText(),/当前 v\d+\.\d+\.\d+/);
+    assert.match(await panel.locator('.maintenance strong').innerText(),/^v\d+\.\d+\.\d+/);
     assert.ok(await panel.getByRole('button',{name:'检查更新'}).isDisabled());
     assert.match(await panel.getByRole('group',{name:'版本与更新'}).innerText(),/未配置在线更新源/);
     // 只在当前同步帧展示模拟发行数据，不接入下载进程。说明中的标签必须保持纯文本。
@@ -489,7 +489,7 @@ export async function openClient({folder,browser,startService,port},{service,has
       panel.refresh(selected,{...data,installMode:'service-only'});
       const lite=row.innerText.includes('仅服务')&&row.innerText.includes('立即更新');
       panel.refresh(selected,{...data,installMode:'full'});
-      return [lite,row.innerText.includes('完整安装'),row.innerText.includes('最新 v1.1.0'),row.innerText.includes('尚未验证兼容性'),
+      return [lite,row.innerText.includes('完整安装'),row.innerText.includes('最新 v1.1.0'),!/客户端|兼容性|99\.0\.0\.0/.test(row.innerText),
         row.innerText.includes('立即更新'),row.querySelector('input').checked,
         row.querySelector('.notes').textContent,row.querySelectorAll('b').length];
     },JSON.parse(prior));

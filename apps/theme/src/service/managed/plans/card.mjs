@@ -1,4 +1,4 @@
-/** 在唯一匹配的用户消息下渲染清单，按文档和回复保留交互状态。 */
+/** 在唯一匹配的轮次首条用户消息下渲染清单，按文档和回复保留交互状态。 */
 export function planCards(states,alive,nativeRoot=null,inspect=null){
   const native=!!nativeRoot;
   const scope=native?document:document.querySelector('[data-plan-fixture]');
@@ -45,6 +45,29 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     [data-plan-card][data-end="failed"] b{color:color-mix(in srgb,currentColor 35%,#ec625b)}
   `;
   document.head.append(sheet);
+  // 两种原生进度栏共用同一任务入口。只隐藏任务部分，保留旁边的变更统计与其他操作。
+  const replacement=document.createElement('style');
+  const rail='[data-codex-theme-has-plan] [data-in-progress-fixed-content]';
+  const slot='.flex.max-w-full.min-w-0.shrink-0';
+  const progress='.cursor-interaction .text-size-chat > .whitespace-nowrap.tabular-nums';
+  const trigger=slot+':has('+progress+')';
+  replacement.textContent=`
+    ${rail} ${trigger},
+    ${rail} .rounded-3xl:has(> ${slot} ${progress}):not(:has(> :not(${slot},[data-above-composer-fixed-content-portal]:empty))),
+    ${rail} ${trigger} + .flex.items-center > svg.text-secondary:first-child,
+    [data-radix-popper-content-wrapper]:has(.vertical-scroll-fade-mask > .max-w-80.items-start > span.text-size-chat.max-w-72.break-words.leading-4){
+      display:none!important
+    }`;
+  let replaced;
+  function replaceNative(list){
+    if(replaced===list)return;
+    replaced?.removeAttribute('data-codex-theme-has-plan');
+    replaced=list;
+    if(list){
+      list.setAttribute('data-codex-theme-has-plan','');
+      document.head.append(replacement);
+    }else replacement.remove();
+  }
   const mounted=new Map(),dirty=new Set();
   const counts={frames:0,draws:0,rows:0,lookups:0,removed:0,clicks:0,trusted:0,repairs:0,topFixes:0};
   let frame,topFrame,observing=false,nativeList;
@@ -107,7 +130,8 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }
     const transcript=unique(all(search,'[data-turn-transcript]'));
     if(!transcript||!visible(transcript))return;
-    const bubble=unique(all(transcript,'[data-user-message-bubble]'));
+    // 追加指令会在同一轮产生多个气泡。仍严格校验宿主、会话、轮次和首条消息的位置。
+    const bubble=transcript.querySelector('[data-user-message-bubble]');
     if(!bubble||!visible(bubble))return;
     let anchor=bubble;
     while(anchor.parentElement!==transcript)anchor=anchor.parentElement;
@@ -274,6 +298,8 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       if(slot)draw(reuse?old:create(key,slot),s);
       if(initialHeight)checkTop(key,initialHeight);
     }
+    if(native)replaceNative([...mounted].some(([key,v])=>v.list===nativeList&&
+      !states.get(key)?.end&&v.card.isConnected&&visible(v.card))?nativeList:null);
     for(const {above,to,key} of jobs)if(above)to.delta+=mounted.get(key).card.getBoundingClientRect().height;
     for(const [list,{follow,top,delta}] of scrolls){
       if(follow)list.scrollTop=list.scrollHeight;
@@ -352,6 +378,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }
   }
   function disconnect(){
+    replaceNative(null);
     cancelTop();
     measure.disconnect();waiting.clear();nativeList=null;
     observer.disconnect();tabs.disconnect();

@@ -1,7 +1,7 @@
 // 按 Store 设置页的侧栏标识、兄弟关系和内容滚动容器搭建隔离夹具。
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {writeFile,rm} from 'node:fs/promises';
+import {writeFile,readFile,rm} from 'node:fs/promises';
 import {withHost} from './host.mjs';
 import {previewUrl} from './frontend-ui.mjs';
 import {prepareCards} from './plan-dom.mjs';
@@ -13,6 +13,8 @@ function settings(){
   frame.innerHTML=`<style>
     #settings-test{display:flex;height:100dvh;font:14px/20px "Segoe UI","Microsoft YaHei UI",sans-serif;
       color:var(--studio-text,#202124);background:var(--studio-chat,white);--color-text-secondary:#676d67;--color-border:#d6ddd6}
+    /* 宿主的全局重置优先于 Shadow DOM 中 :host 的普通声明。 */
+    #settings-test *{margin:0}
     #settings-test aside{width:235px;flex:none;padding:22px 10px;background:var(--studio-side,#f4f5f4)}
     #settings-test .sidebar-item{height:30px;text-align:left;display:flex;width:100%;padding:5px 8px;
       justify-content:flex-start;border-radius:9px;color:inherit;margin:1px 0}
@@ -23,7 +25,7 @@ function settings(){
     #settings-test small{display:block;padding:0 8px 9px;font-size:13px;opacity:.73}
     #settings-test [data-settings-panel]{min-width:0;flex:1;display:flex;flex-direction:column}
     #settings-test #official{overflow:auto;height:100%;padding:20px}
-    #settings-test #official section{min-height:1100px}
+    #settings-test #official section{min-height:1500px}
   </style>
   <aside data-sidebar-navigation-root><nav class="sidebar-navigation">
     <div data-settings-nav-scroll-container="true"><small>应用</small><div data-sidebar-nav-list></div></div>
@@ -51,11 +53,13 @@ function settings(){
     frame.querySelector('[data-sidebar-nav-list]').append(b);
     if(slug==='appearance')b.click();
   }
+  const sample=document.getElementById('sample');
   document.body.replaceChildren(frame);
+  if(sample)document.body.append(sample);
 }
 
 await withHost({service:true},async host=>{
-  const page=await host.browser.newPage({viewport:{width:1120,height:840}});
+  const page=await host.browser.newPage({viewport:{width:1430,height:1130}});
   page.setDefaultTimeout(6500);
   await page.goto(previewUrl+'?target=main');
   await page.evaluate(settings);
@@ -63,6 +67,11 @@ await withHost({service:true},async host=>{
   const nav=page.locator('[data-codex-theme-nav]'),appearance=page.locator('[data-settings-panel-slug=appearance]');
   const official=page.locator('#official'),panel=page.locator('[data-codex-theme-studio]');
   const theme=panel.getByRole('switch',{name:'主题美化'}),plans=panel.getByRole('switch',{name:'动态任务清单'});
+  const control=name=>panel.getByRole('switch',{name});
+  const tool=control(/update_plan/),visual=control('主动可视化'),format=control('排版优化');
+  const diagram=control('Mermaid 图表配色'),icons=control('文件图标与路径');
+  const home=join(host.folder,'.local','resident','codex-test');
+  const checked=async button=>(await button.getAttribute('aria-checked'))==='true';
   const receiver=on=>page.waitForFunction(on=>!!window.__codexThemePlans===on,on);
   const mode=value=>page.waitForFunction(value=>getComputedStyle(document.documentElement).getPropertyValue('--codex-theme-mode').trim()===value,value);
   await nav.waitFor();
@@ -74,14 +83,55 @@ await withHost({service:true},async host=>{
   assert.equal(await page.locator('nav [aria-current=page]').count(),1);
   assert.equal(await nav.getAttribute('aria-current'),'page');
   assert.equal(await theme.getAttribute('aria-checked'),'false');
+  assert.equal(await checked(tool),false);
+  assert.equal(await checked(visual),false);
+  assert.doesNotMatch(await panel.innerText(),/客户端|尚未验证兼容性|最新 未检查/);
+  await tool.click();await visual.click();
+  await nav.evaluate(el=>el.focus());
+  await page.evaluate(()=>{
+    const reply=document.createElement('article');
+    reply.dataset.markdownTextStyle='assistant-message';
+    reply.id='sample';
+    reply.style.cssText='position:fixed;left:-2000px';
+    reply.innerHTML='<p>正文</p><ul style="padding-left:7px"><li>列表</li></ul>'+
+      '<div data-markdown-table><table style="border-collapse:collapse"><tbody><tr><td>表格</td></tr></tbody></table></div>'+
+      '<a data-file-reference data-prompt-link-href="index.js"><svg data-user-message-file-icon="workspace"></svg></a>';
+    document.body.append(reply);
+  });
+  const sample=()=>page.evaluate(()=>{
+    const root=document.getElementById('sample');
+    return [getComputedStyle(root.querySelector('ul')).paddingLeft,getComputedStyle(root.querySelector('table')).borderCollapse,
+      !!root.querySelector('[data-codex-theme-next]'),!!root.querySelector('[data-codex-theme-glyph]'),
+      !!getComputedStyle(document.documentElement).getPropertyValue('--mermaid-node-color').trim()];
+  });
+  const original=await sample();
+  assert.deepEqual(original,['7px','collapse',false,false,false]);
   await receiver(true);
   await plans.click();await receiver(false);
   await theme.click();await mode('theme');await receiver(false);
   await plans.click();await receiver(true);
+  assert.match(await readFile(join(home,'config.toml'),'utf8'),/enabled = true/);
+  assert.match(await readFile(join(home,'AGENTS.md'),'utf8'),/交互式演示/);
+  const enhanced=await sample();
+  assert.notEqual(enhanced[0],original[0]);
+  assert.deepEqual(enhanced.slice(1),['separate',true,true,true]);
+  await format.click();
+  assert.deepEqual(await sample(),[...original.slice(0,3),true,true]);
+  await diagram.click();
+  assert.deepEqual(await sample(),[...original.slice(0,3),true,false]);
+  await icons.click();
+  assert.deepEqual(await sample(),original);
+  await format.click();await diagram.click();await icons.click();
+  assert.deepEqual(await sample(),enhanced);
   await page.mouse.move(0,0);
   if(process.argv.includes('--preview'))await page.screenshot({path:'docs/images/settings-page.png'});
-  for(const width of [1120,760,540]){
+  for(const width of [2560,1120,760,540]){
     await page.setViewportSize({width,height:650});
+    const offset=await panel.evaluate(el=>{
+      const box=el.getBoundingClientRect(),parent=el.parentElement.getBoundingClientRect();
+      return box.x+box.width/2-parent.x-parent.width/2;
+    });
+    assert.ok(Math.abs(offset)<=1,`宽度 ${width}，内容中心偏移 ${offset}px`);
     assert.ok(await page.locator('[data-codex-theme-page]').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'内容溢出 '+width);
   }
   await page.setViewportSize({width:1120,height:840});
@@ -97,9 +147,11 @@ await withHost({service:true},async host=>{
     window.dispatchEvent(new MessageEvent('message',{source:window,origin:location.origin,data}));
   });
   await page.locator('[data-plan-card] li').waitFor();
+  assert.equal(await page.locator('[data-codex-theme-has-plan]').count(),1);
   await page.evaluate(()=>window.planDOM.scope.style.left='-2000px');
   await plans.click();await receiver(false);
   assert.equal(await page.locator('[data-plan-card]').count(),0);
+  assert.equal(await page.locator('[data-codex-theme-has-plan]').count(),0);
   await plans.click();await receiver(true);await mode('native');
   await page.evaluate(()=>window.planDOM.scope.remove());
   await theme.click();await mode('theme');
@@ -116,9 +168,20 @@ await withHost({service:true},async host=>{
   await page.evaluate(settings);
   await nav.click();await theme.waitFor();
   const marker=join(host.folder,'.local','resident','safe-mode');
+  await format.click();await icons.click();await diagram.click();
+  await plans.click();await receiver(false);
+  await plans.click();await receiver(true);
   await writeFile(marker,'1');await receiver(false);
   await panel.getByRole('button',{name:'退出安全模式'}).waitFor();
   await rm(marker);await receiver(true);await theme.waitFor();
+  assert.ok(await checked(tool)&&await checked(visual));
+  assert.deepEqual(await sample(),original);
+  assert.deepEqual(await Promise.all([format,icons,diagram].map(checked)),[false,false,false]);
+  await tool.click();await visual.click();
+  await plans.click();await receiver(false);
+  assert.match(await readFile(join(home,'config.toml'),'utf8'),/enabled = false/);
+  assert.equal(await readFile(join(home,'AGENTS.md'),'utf8'),'');
+  await plans.click();await receiver(true);
   assert.equal(await plans.getAttribute('aria-checked'),'true');
   await service.stop();
   assert.equal(await page.locator('[data-codex-theme-nav],[data-codex-theme-page],[data-codex-theme-link],[data-codex-theme-covered],[data-codex-theme-muted],[data-codex-theme-locked]').count(),0);

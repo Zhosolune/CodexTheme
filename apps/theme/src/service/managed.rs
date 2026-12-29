@@ -815,7 +815,7 @@ impl<'a> Driver<'a> {
             &entries,
             owner,
             self.catalog.revision,
-            &self.state.selected,
+            &self.state.message()["selection"],
             &self.controls.view(self.dir),
         );
         if session.evaluate(page, &source, true)? != true {

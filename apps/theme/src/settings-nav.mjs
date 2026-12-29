@@ -1,5 +1,5 @@
 /** 复用设置侧栏的行样式，独立管理内容区，不注册宿主路由或移动 React 节点。 */
-export function createSettingsNav(host,icon,leave,resume){
+export function createSettingsNav(host,icon,leave,resume,onOpen){
   const navSelector='[data-settings-nav-scroll-container]';
   const item='button[data-settings-panel-slug]';
   const anchor=item+'[data-settings-panel-slug="appearance"]';
@@ -18,7 +18,7 @@ export function createSettingsNav(host,icon,leave,resume){
   page.setAttribute('role','region');
   page.setAttribute('aria-label','Codex Theme');
   page.tabIndex=-1;
-  page.style.cssText='flex:1;min-height:0;overflow-y:auto;scrollbar-gutter:stable;outline:none;padding:var(--padding-panel,20px);background:var(--studio-chat,var(--app-color-background-surface,Canvas));border-radius:inherit';
+  page.style.cssText='flex:1;min-height:0;min-width:0;overflow-y:auto;scrollbar-gutter:stable both-edges;outline:none;padding:var(--padding-panel,20px);background:var(--studio-chat,var(--app-color-background-surface,Canvas));border-radius:inherit';
   const tip=document.createElement('button');
   tip.type='button';
   tip.dataset.codexThemeLink='';
@@ -64,6 +64,7 @@ export function createSettingsNav(host,icon,leave,resume){
     page.append(host);panel.append(page);
     paint();page.scrollTop=0;
     page.focus({preventScroll:true});
+    onOpen?.();
   }
   function enter(event){
     if(!event.isTrusted)return;

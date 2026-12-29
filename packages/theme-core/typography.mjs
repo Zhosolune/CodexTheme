@@ -34,7 +34,7 @@ export function createTypography(){
   };
   // 船板 Windows 版的草墨石砚使用窄界面、常宽正文和独立的等距输入字体。
   // 只调文字节点，不调整标题层级、段落留白或变更列表。区域编辑器的显式设置优先。
-  function meadowCss(fonts){
+  function meadowCss(fonts,formatting){
     const axes=(key,width,slant=0)=>fonts[key]==='google'?
       '"ROND" 0, "slnt" '+slant+', "wdth" '+width:'normal';
     const ui=axes('ui',92),body=axes('body',100);
@@ -54,6 +54,7 @@ export function createTypography(){
         font-size:.875rem !important;font-weight:400 !important;font-variation-settings:${ui} !important}
       :where([data-composer-leading-controls],[data-composer-trailing-controls]) :where(button:not(.bg-composer-primary),[data-studio-tool]){
         font-size:.875rem !important;font-weight:500 !important;font-variation-settings:${ui} !important}
+      ${formatting?`
       ${message},${message} :where(p,li,blockquote,td)${outsideCode}{
         font-weight:400 !important;font-variation-settings:${body} !important}
       ${reply} :where(li)::marker{font-weight:400 !important;font-variation-settings:${body} !important}
@@ -67,12 +68,13 @@ export function createTypography(){
         font-variation-settings:normal !important;font-weight:400 !important}
       ${message} :where(code,[data-markdown-copy="inline-code"])${outsideCode}:where(:not(code *,[data-markdown-copy="inline-code"] *)){
         font-size:.9em !important;font-weight:inherit !important}
+      `:''}
       ${input},${input} :where([contenteditable],p,textarea){
         font-weight:400 !important;font-variation-settings:normal !important;font-feature-settings:normal !important}
     `;
   }
   /** 按选定的字体与主题生成样式。控件、正文、输入和代码各自遵循所在分区。 */
-  function fontCss(fonts,finish){
+  function fontCss(fonts,finish,formatting=true){
     const ui=textFonts[fonts.ui][1],body=textFonts[fonts.body][1],code=codeFonts[fonts.code][1];
     const meadow=finish==='meadow',editor=meadow?slab:body;
     return `
@@ -93,7 +95,7 @@ export function createTypography(){
       :where([class~="group/turn-diff-file-row"] button) :is(.text-default,.text-codex-description),
       :where([class~="group/turn-diff-header"],[class~="group/turn-diff-file-row"]) :is(.text-codex-git-added,.text-codex-git-deleted){
         font-family:${code} !important;font-variation-settings:normal !important}
-    `+(meadow?meadowCss(fonts):'');
+    `+(meadow?meadowCss(fonts,formatting):'');
   }
   return {textFonts,codeFonts,defaults,faces,fontCss};
 }

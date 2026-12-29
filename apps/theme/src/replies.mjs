@@ -1,10 +1,10 @@
 /** 在助手回答内部跟踪相邻块与文件图标。外层负责发现回答的挂载、复用与卸载。 */
-export function createReplyTracker(fileLabels){
+export function createReplyTracker(fileLabels,formatting=true){
   const selector='[data-markdown-text-style="assistant-message"]';
   const attr='data-codex-theme-next';
   const blocks='p,ul,ol';
   const icons='svg[data-user-message-file-icon],svg[data-codex-theme-reference]';
-  const subjects=fileLabels?blocks+','+icons:blocks;
+  const subjects=[formatting&&blocks,fileLabels&&icons].filter(Boolean).join(',');
   const attributes=['class','data-code-block','data-markdown-table'];
   if(fileLabels)attributes.push('data-file-reference','data-prompt-link-href','data-user-message-file-icon');
   const roots=new Map();
@@ -16,7 +16,7 @@ export function createReplyTracker(fileLabels){
       fileLabels.reference(el,el.isConnected&&!!el.closest(selector));
       return;
     }
-    if(!el?.matches(blocks))return;
+    if(!formatting||!el?.matches(blocks))return;
     const next=el.nextElementSibling;
     const tokens=[];
     if(next&&el.isConnected&&el.parentElement.closest(selector)){

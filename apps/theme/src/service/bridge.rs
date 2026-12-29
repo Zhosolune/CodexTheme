@@ -1,4 +1,5 @@
 //! 只接受隔离主文档的固定命令。配置按接收顺序合并，成功落盘才发布新版本。
+use super::preferences::{Preference, Preferences};
 use super::*;
 
 #[derive(Deserialize)]
@@ -27,6 +28,11 @@ pub(super) enum Operation {
     SetPlans {
         enabled: bool,
     },
+    SetPreference {
+        key: Preference,
+        enabled: bool,
+    },
+    RefreshPreferences {},
     SetWidth {
         mode: WidthMode,
     },
@@ -85,6 +91,7 @@ fn defaults(catalog: &Catalog, id: &str) -> Result<Fonts> {
 pub(super) struct State {
     pub selected: Selection,
     pub plans: bool,
+    preferences: Preferences,
     pub version: u64,
 }
 
@@ -102,6 +109,11 @@ impl State {
         };
         Self {
             selected,
+            preferences: if safe {
+                Preferences::default()
+            } else {
+                Preferences::load(dir)
+            },
             plans: !safe
                 && match fs::read(dir.join("task-plans")) {
                     Ok(value) => value == b"on",
@@ -115,6 +127,7 @@ impl State {
         // 旧版本严格校验 choice 字段，开关独立保存，仅在发送面板快照时合并。
         let mut state = json!({"version":self.version.to_string(),"selection":self.selected});
         state["selection"]["taskPlans"] = json!(self.plans);
+        state["selection"]["preferences"] = json!(self.preferences);
         state
     }
 
@@ -137,6 +150,22 @@ impl State {
     pub fn change(&mut self, dir: &Path, catalog: &Catalog, op: Operation) -> Result<bool> {
         let mut next = self.selected.clone();
         match op {
+            Operation::SetPreference { key, enabled } => {
+                let version = self.version.checked_add(1).ok_or("状态版本超限。")?;
+                let changed = self.preferences.set(dir, key, enabled)?;
+                if changed {
+                    self.version = version;
+                }
+                return Ok(changed);
+            }
+            Operation::RefreshPreferences {} => {
+                let version = self.version.checked_add(1).ok_or("状态版本超限。")?;
+                let changed = self.preferences.refresh(dir);
+                if changed {
+                    self.version = version;
+                }
+                return Ok(changed);
+            }
             Operation::SetTheme { id } => {
                 if id != "native" {
                     next.last = id.clone();

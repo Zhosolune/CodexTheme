@@ -1,3 +1,11 @@
+## 2026-12-30 03:54 · 新增、修改 · 设置开关与清单显示修复
+
+- `apps/theme/src/panel.mjs`、`apps/theme/src/settings-nav.mjs`、`apps/theme/src/service.rs`、`apps/theme/src/service/{bridge,preferences,managed}.rs` 调整独立设置页居中、精简文案，分别管理原生规划工具、主动可视化偏好和本机显示。用户级文件仅在显式切换时写入，测试使用独立目录。
+- `packages/theme-core/{theme,typography}.mjs`、`packages/theme-core/src/theme.rs` 和 `apps/theme/src/{replies,structure}.mjs` 分离回复排版、图表和文件装饰，关闭时撤销对应样式及标记。保留原有主题包格式。
+- `apps/theme/src/service/managed/plans/card.mjs` 按唯一轮次的首条用户消息定位，修复追加消息后卡片消失。实时卡片成功挂载后隐藏原生步骤提示。
+- `Cargo.toml`、`apps/theme/Cargo.toml`、`Cargo.lock`、`README.md`、`docs/` 和 `tests/{settings-navigation,plan-service,service-ui}.mjs` 更新 v0.11.0 版本、依赖、说明、预览和回归。
+- 已测试。隔离环境复现旧版左偏及追加消息丢卡。Rust 常规 82 项、核心 25 项、UI 八组、独立设置、正式清单、三窗回放、跨会话多窗、格式、Clippy、x64 打包及交付验证 3 项通过。日常客户端未操作，实际宿主显示及新会话偏好仍待实机验收。
+
 ## 2026-12-30 03:29 · 新增、修改 · 独立设置页与任务清单卡片优化
 
 - 为主题与对话增强提供独立入口。`apps/theme/src/settings-nav.mjs`、`apps/theme/src/panel.mjs`、`apps/theme/src/service.rs` 复用 Store 设置导航的外观标识与行样式，加入选中态交接、Esc 返回、滚动位置保留、原生页面恢复及旧布局回退。修复外观提示行参与定位后反复移动的问题。

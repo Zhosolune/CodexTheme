@@ -10,16 +10,17 @@ const RULES: &str = concat!(
 globalThis.runRule = (action, text, panel) => {
   try {
     const value = JSON.parse(text);
+    const styles = item => panel ? styleParts(item) : {css:stylesheet(item)};
     const result = ({
       name: () => themeName(value),
       stored: () => validate(value, {stored:true}),
       validate: () => validate(value),
       css: () => stylesheet(value),
-      catalog: () => presets.map(p=>({...p,typography:typefaces.defaults(p),swatches:[p.colors.side,p.colors.selected,p.colors.accent],css:stylesheet({...p,css:''},{panel})})),
+      catalog: () => presets.map(p=>({...p,typography:typefaces.defaults(p),swatches:[p.colors.side,p.colors.selected,p.colors.accent],...styles({...p,css:''})})),
       entry: () => {
         const c={side:'#eceff4',selected:'#d4dff1',accent:'#2563bb',chat:'#fafbfd',...value.colors};
         return {name:value.name,short:value.name,meta:value.meta,typography:value.typography,colors:value.colors,partial:value.partial,finish:value.finish,mode:luminance(c.chat)>.35?'light':'dark',
-          swatches:[c.side,c.selected,c.accent],css:stylesheet(value,{panel})};
+          swatches:[c.side,c.selected,c.accent],...styles(value)};
       }
     })[action]();
     return JSON.stringify({result});

@@ -75,6 +75,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 rusqlite = { version = "0.37", features = ["bundled"] }
+toml_edit = "0.25"
 
 [dev-dependencies]
 tempfile.workspace = true

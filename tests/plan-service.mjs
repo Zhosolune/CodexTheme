@@ -51,9 +51,31 @@ await withHost({service:true},async host=>{
   assert.equal(await toggle.getAttribute('aria-checked'),'false');
   await toggle.click();
   await show(page);
+  await page.evaluate(()=>{
+    window.planDOM.composer.insertAdjacentHTML('beforebegin',`<div data-in-progress-fixed-content>
+      <div class="rounded-3xl" id="pill"><div class="flex max-w-full min-w-0 shrink-0" id="todo">
+      <span class="cursor-interaction"><span class="text-size-chat"><span class="whitespace-nowrap tabular-nums">第 1 / 3 步</span></span></span>
+      </div><div data-above-composer-fixed-content-portal></div></div></div>`);
+    window.planDOM.scope.insertAdjacentHTML('beforeend',`<div data-radix-popper-content-wrapper id="tip">
+      <div class="vertical-scroll-fade-mask"><div class="max-w-80 items-start"><span class="text-size-chat max-w-72 break-words leading-4">任务</span></div></div>
+      </div><div data-radix-popper-content-wrapper id="other">普通提示</div>`);
+  });
+  const shown=async(...ids)=>Promise.all(ids.map(id=>page.locator('#'+id).isVisible()));
+  assert.deepEqual(await shown('pill','todo','tip'),[true,true,true]);
   assert.equal(await page.evaluate(()=>typeof window.__codexThemeBridge),'undefined');
   await emit(page,[['1','ipp'],['1','cip'],['1','cip']]);
   await check(page,'1/3',false);
+  // 同一轮追加带图片的指令，主问题仍是本轮的插入锚点。
+  await page.evaluate(()=>{
+    const extra=document.createElement('div');
+    extra.innerHTML='<img alt="附件"><div data-user-message-bubble>补充指令</div>';
+    document.querySelector('[data-turn-activity-window]').after(extra);
+  });
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+  assert.equal(await page.locator(selector).count(),1,'同轮追加消息后保留卡片');
+  assert.deepEqual(await shown('pill','todo','tip','other'),[false,false,false,true]);
+  await page.locator('#pill').evaluate(e=>e.insertAdjacentHTML('beforeend','<div id="diff">变更统计</div>'));
+  assert.deepEqual(await shown('diff','todo'),[true,false]);
   const button=page.locator(selector+' button');
   const spinner=page.locator(selector+' [data-plan-icon="inProgress"]');
   assert.equal(await button.locator('svg[data-plan-icon="chevron"]').count(),1);
@@ -77,6 +99,7 @@ await withHost({service:true},async host=>{
   await emit(page,[['1','ccc'],['1','completed'],['1','ipp'],['2','ipp'],['2','failed'],
     ['1','ipp','b'],['1','interrupted','b'],['3','ipp'],['3',''],['4','cip']]);
   await check(page,'回复完成',false);
+  assert.deepEqual(await shown('todo','tip'),[true,true]);
   assert.equal(await button.locator('b').textContent(),'任务清单');
   assert.equal(await page.locator(selector+' li svg[data-plan-icon="completed"]').count(),3);
   await show(page,'b');await check(page,'中断',false);
