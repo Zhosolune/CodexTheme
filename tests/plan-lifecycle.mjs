@@ -56,12 +56,11 @@ export async function checkCard(page,expected){
     const cards=document.querySelectorAll('[data-plan-card]');
     if(!cards.length)return null;
     const [e]=cards;
-    const title=e.firstChild.textContent;
     return {
       unique:cards.length===1&&!!e.previousElementSibling?.querySelector('[data-user-message-bubble]')&&
         e.parentElement.hasAttribute('data-turn-transcript'),
-      plan:[...e.querySelectorAll('li')].map(x=>({step:x.textContent.slice(2),status:x.dataset.state})),
-      end:title.includes('回复完成')?'completed':title.includes('中断')?'interrupted':title.includes('失败')?'failed':null,
+      plan:[...e.querySelectorAll('li')].map(x=>({step:x.textContent,status:x.dataset.state})),
+      end:e.dataset.end||null,
       fold:e.lastChild.hidden
     };
   });
@@ -91,7 +90,8 @@ export async function exerciseCards([a,b],message){
   const plan=(s,order)=>message(key,s,order);
   const status=()=>fixture(()=>{
     const e=document.querySelector('[data-plan-card]');
-    return [e.lastChild.hidden,e.firstChild.ariaExpanded,e.lastChild.children.length,e.firstChild.textContent];
+    return [e.lastChild.hidden,e.firstChild.ariaExpanded,e.lastChild.children.length,
+      ...[...e.firstChild.querySelectorAll('b,small,span')].map(node=>node.textContent)];
   });
   await fixture(()=>{
     const {list}=window.planDOM;
@@ -142,7 +142,7 @@ export async function exerciseCards([a,b],message){
   await send(plan('IPP','BAC'));await count(0);
   await fixture(()=>window.planDOM.composer.before(window.planDOM.row('1000')));
   await count(1);
-  assert.deepEqual(await status(),[true,'false',3,'▸ 执行中 · 0/3 · B']);
+  assert.deepEqual(await status(),[true,'false',3,'任务清单','0/3','B']);
   const virtual=await fixture(async()=>{
     const {list,composer,row}=window.planDOM;
     // 用滚动事件驱动窗口化。离场时用实测行高占位，回来时生成全新的行。
@@ -174,7 +174,7 @@ export async function exerciseCards([a,b],message){
       if(list.querySelector('[data-plan-card]'))throw Error('虚拟行离场时卡片残留');
       await scroll(list.scrollHeight);
       const cards=list.querySelectorAll('[data-plan-card]');
-      if(cards.length!==1||!cards[0].lastChild.hidden||!cards[0].firstChild.textContent.endsWith(' · B'))
+      if(cards.length!==1||!cards[0].lastChild.hidden||cards[0].querySelector('button span').textContent!=='B')
         throw Error('虚拟行恢复失败');
       error=Math.max(error,Math.abs(list.scrollHeight-list.scrollTop-list.clientHeight));
     }
@@ -248,7 +248,7 @@ export async function exerciseCards([a,b],message){
   assert.ok([...scroll.bottom,...scroll.reading].every(x=>Math.abs(x)<=1),JSON.stringify(scroll));
   const before=await stats();
   await send(plan(''),plan('CCC'),plan('completed'),plan('failed'),plan('I'));
-  assert.deepEqual((await status()),[true,'false',3,'▸ 回复完成 · 3/3']);
+  assert.deepEqual((await status()),[true,'false',3,'任务清单','3/3','']);
   assert.equal((await stats()).draws-before.draws,1);
   await fixture(()=>document.querySelector('[data-plan-card] button').click());await settle();
   assert.equal((await status())[0],false);

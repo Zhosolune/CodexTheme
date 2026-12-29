@@ -563,12 +563,8 @@ impl Session {
         if self.evaluate(page, &script, true)? != true {
             return Err(INVALID.into());
         }
-        if let Some(choice) = msg["selection"]["choice"].as_str() {
-            self.plan_mode(
-                page,
-                owner,
-                choice != "native" && msg["selection"]["taskPlans"] == true,
-            );
+        if let Some(active) = msg["selection"]["taskPlans"].as_bool() {
+            self.plan_mode(page, owner, active);
         }
         Ok(())
     }
@@ -807,7 +803,7 @@ impl<'a> Driver<'a> {
         let owner = &self.owners.current;
         // 注册上下文更换后重建本页控制器，避免沿用失效的请求编号和待确认操作。
         let reset = format!(
-            "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(s?.owner==={}){{s.disabled=false;s.panel?.dispose();delete s.panel;}}}})()",
+            "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];if(s?.owner==={}){{s.disabled=false;s.settingsRoot=s.panel?.activeRoot?.();s.panel?.dispose();delete s.panel;}}}})()",
             json!(owner)
         );
         session.evaluate(page, &reset, true)?;
@@ -867,10 +863,7 @@ impl<'a> Driver<'a> {
                 }
                 if session.evaluate(&page, &script, true) != Ok(Value::Bool(true)) {
                     session.reset(&page)
-                } else if self.state.plans
-                    && self.state.selected.choice != "native"
-                    && plans::production()
-                {
+                } else if self.state.plans && plans::production() {
                     // 一侧租约失效时，等下一次原有主题续期成功后再恢复清单。
                     session.plan_mode(&page, &self.owners.current, true);
                 }
@@ -1112,7 +1105,7 @@ pub(super) fn run(
                 status = Some("等待 ChatGPT 窗口".to_string());
             } else if current.docs.values().all(|doc| doc.mounted) {
                 failures = 0;
-                status = Some("已连接 · 在 ChatGPT 设置的外观页切换主题".into());
+                status = Some("已连接 · 在 ChatGPT 设置的 Codex Theme 中管理主题与清单".into());
                 if driver.healthy {
                     health = false;
                     uncertain = false

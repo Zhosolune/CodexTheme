@@ -65,7 +65,7 @@ async function attach(page){
     for(const card of cards){
       if(card.querySelector('button').ariaExpanded!==String(!card.querySelector('ol').hidden))throw Error('折叠状态与无障碍属性不一致');
     }
-    return [cards.length,list.querySelector('li')?.textContent.slice(2)??null,list.querySelector('ol')?.hidden??null];
+    return [cards.length,list.querySelector('li')?.textContent??null,list.querySelector('ol')?.hidden??null];
   });
   const stats=()=>iso('window.__themePlanTrial.stats()');
   const send=(thread,value)=>act((s,[t,v])=>s.send(t,v),[thread,value]);

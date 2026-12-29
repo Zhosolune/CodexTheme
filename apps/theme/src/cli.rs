@@ -27,9 +27,7 @@ fn main() {
     }
     let name = args.first().and_then(|s| s.to_str()).unwrap_or("");
     if !json && args.len() <= 1 && matches!(name, "" | "--help" | "-h" | "help") {
-        println!(
-            "Codex Theme · 服务管理\n{HELP}\n检查更新请打开 ChatGPT → 设置 → 外观 → Codex Theme。"
-        );
+        println!("Codex Theme · 服务管理\n{HELP}\n检查更新请打开 ChatGPT → 设置 → Codex Theme。");
         return;
     }
     if matches!(name, "doctor" | "verify") && args.len() == 1 {

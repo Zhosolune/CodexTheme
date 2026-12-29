@@ -187,6 +187,35 @@ impl State {
 mod tests {
     use super::*;
     #[test]
+    fn independent_theme_and_plans() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let catalog = Catalog::default();
+        let mut state = State::read(dir, &catalog, false);
+        for (choice, plans) in [
+            ("native", true),
+            ("4", true),
+            ("4", false),
+            ("native", false),
+            ("native", true),
+        ] {
+            state
+                .change(dir, &catalog, Operation::SetTheme { id: choice.into() })
+                .unwrap();
+            state
+                .change(dir, &catalog, Operation::SetPlans { enabled: plans })
+                .unwrap();
+            let saved = State::read(dir, &catalog, false);
+            assert_eq!(saved.selected.choice, choice);
+            assert_eq!(saved.plans, plans);
+        }
+        let paused = State::read(dir, &catalog, true);
+        assert!(!paused.plans);
+        assert_eq!(paused.selected.choice, "native");
+        assert!(State::read(dir, &catalog, false).plans);
+    }
+
+    #[test]
     fn plans_preserve_legacy_choice() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

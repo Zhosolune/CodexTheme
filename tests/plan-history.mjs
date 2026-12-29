@@ -42,9 +42,10 @@ async function emit(page,events,thread='a'){
 async function card(page,label,hidden){
   await settle(page);
   const actual=await page.evaluate(()=>[...document.querySelectorAll('[data-plan-card]')].map(c=>[
-    c.firstChild.textContent.split(' · ')[0].slice(2),c.lastChild.hidden,c.lastChild.children.length
+    c.dataset.end,c.lastChild.hidden,c.lastChild.children.length
   ]));
-  assert.deepEqual(actual,label?[[label,hidden,3]]:[]);
+  const end={回复完成:'completed',中断:'interrupted',失败:'failed',待确认:'unconfirmed'};
+  assert.deepEqual(actual,label?[[end[label],hidden,3]]:[]);
 }
 
 // 首轮只发送实时事件。一次同步派发保持阶段三的先后顺序，额外检查第四阶段同键跨会话。
@@ -105,10 +106,10 @@ async function restore(host){
   await show('b','1','回复完成',true);
   await show('a','1','回复完成',false);
   await show('a','5','中断',false);
-  await show('a','6','最后进度',false);
+  await show('a','6','待确认',false);
   await show('a','7','失败',false);
   await show('a','8',null);
-  await show('a','exit','最后进度',false);
+  await show('a','exit','待确认',false);
   await show('b','1','回复完成',true);
   await show('c','1',null);
   assert.equal(link.metrics.events,0);
@@ -169,7 +170,7 @@ async function switchTiming(page){
           const start=performance.now();
           function sample(){
             const card=target.querySelector('[data-plan-card]');
-            if(card?.firstChild.textContent.includes(turn==='1'?'回复完成':'中断')){
+            if(card?.dataset.end===(turn==='1'?'completed':'interrupted')){
               const a=card.getBoundingClientRect(),b=list.getBoundingClientRect();
               if(a.height&&a.bottom>b.top&&a.top<b.bottom){
                 clearTimeout(timer);resolve(Math.round((performance.now()-start)*1000));return;
@@ -262,21 +263,21 @@ await withHost(isolated,async host=>{
   await emit(page,[['1','ipp']]);
   await card(page,'回复完成',true);
   await fixture(page,'a','9');
-  await page.getByText(/最后进度/).waitFor({timeout:3000});
-  await card(page,'最后进度',false);
+  await page.getByText(/待确认/).waitFor({timeout:3000});
+  await card(page,'待确认',false);
   await fixture(page,'a','5');
   await page.locator('[data-plan-card] button').filter({hasText:'中断'}).waitFor({timeout:3000});
   await card(page,'中断',false);
   assert.deepEqual([link.metrics.reads,link.metrics.events,link.metrics.batches],[3,0,0]);
   // 重启后有时只收到终态，仍要保留已恢复的最后一份计划。
   await fixture(page,'a','9');
-  await page.getByText(/最后进度/).waitFor({timeout:3000});
+  await page.getByText(/待确认/).waitFor({timeout:3000});
   await emit(page,[['9','interrupted']]);
   await card(page,'中断',false);
   await pending(()=>link.metrics.rows===1);
   assert.deepEqual(await read(link.db,['9']),[row('9',3,'ipp','interrupted')]);
   await fixture(page,'a','exit');
-  await page.getByText(/最后进度/).waitFor({timeout:3000});
+  await page.getByText(/待确认/).waitFor({timeout:3000});
   await emit(page,[['exit','']]);
   await card(page,null);
   await pending(()=>link.metrics.rows===2);

@@ -59,7 +59,7 @@ async function measure({group,scene,count}){
     const box=item?.getBoundingClientRect(),viewport=list.getBoundingClientRect();
     if(group==='E'&&!busy){
       const expect=samples[(i+1)*batch-1].params.plan[1].step;
-      if(!item||item.textContent!=='● '+expect||!box.height||box.bottom<=viewport.top||box.top>=viewport.bottom)
+      if(!item||item.dataset.state!=='inProgress'||item.textContent!==expect||!box.height||box.bottom<=viewport.top||box.top>=viewport.bottom)
         throw Error('最终行未在视口内更新');
       latency.push(performance.now()-t);
     }

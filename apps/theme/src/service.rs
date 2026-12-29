@@ -23,6 +23,7 @@ mod handoff;
 pub(crate) mod managed;
 
 const PANEL: &str = include_str!("panel.mjs");
+const SETTINGS_NAV: &str = include_str!("settings-nav.mjs");
 const STRUCTURE: &str = include_str!("structure.mjs");
 const REPLIES: &str = include_str!("replies.mjs");
 const GALLERY: &str = include_str!("../../../packages/theme-core/gallery.mjs");
@@ -173,6 +174,7 @@ fn panel_source(
     settings: &Value,
 ) -> String {
     let labels = FILE_LABELS.replacen("export function", "function", 1);
+    let nav = SETTINGS_NAV.replacen("export function", "function", 1);
     let panel = PANEL.replacen("export function", "function", 1);
     let structure = STRUCTURE.replacen("export function", "function", 1);
     let replies = REPLIES.replacen("export function", "function", 1);
@@ -181,7 +183,7 @@ fn panel_source(
     format!(
         "(()=>{{const sheet=window[Symbol.for('local.codex.theme.studio.sheet')];
         if(sheet?.owner!=={}||sheet.panel||!sheet.channel)return false;
-        ({panel})(sheet,{entries},{gallery},{typography},{labels},{structure},{replies},{revision});
+        ({panel})(sheet,{entries},{gallery},{typography},{labels},{structure},{replies},{revision},{nav});
         delete sheet.catalogParts;
         sheet.panel.refresh({},{settings});
         return true;}})()",

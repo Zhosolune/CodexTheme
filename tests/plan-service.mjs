@@ -33,7 +33,8 @@ async function emit(page,events){
 async function check(page,expected,folded){
   await page.waitForFunction(([selector,expected,folded])=>{
     const all=document.querySelectorAll(selector);
-    return all.length===1&&all[0].firstChild.textContent.includes(expected)&&all[0].lastChild.hidden===folded;
+    return all.length===1&&all[0].lastChild.hidden===folded&&
+      (expected==='回复完成'?all[0].dataset.end==='completed':all[0].firstChild.textContent.includes(expected));
   },[selector,expected,folded],{timeout:6000});
   const card=page.locator(selector);
   assert.equal(await card.locator('button').getAttribute('aria-expanded'),String(!folded));
@@ -54,14 +55,32 @@ await withHost({service:true},async host=>{
   await emit(page,[['1','ipp'],['1','cip'],['1','cip']]);
   await check(page,'1/3',false);
   const button=page.locator(selector+' button');
+  const spinner=page.locator(selector+' [data-plan-icon="inProgress"]');
+  assert.equal(await button.locator('svg[data-plan-icon="chevron"]').count(),1);
+  assert.equal(await button.locator('b').textContent(),'任务清单');
+  assert.equal(await button.locator('span').textContent(),'');
+  assert.equal(await page.locator(selector+' li svg[data-plan-icon="completed"]').count(),1);
+  assert.equal(await page.locator(selector+' li svg[data-plan-icon="pending"]').count(),1);
+  const spinning=()=>spinner.evaluate(e=>getComputedStyle(e).animationName!=='none');
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  assert.equal(await spinning(),true);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  assert.equal(await spinning(),false);
+  await page.emulateMedia({reducedMotion:'no-preference'});
   await button.press('Enter');
   await emit(page,[['1','cci']]);
   await check(page,'2/3',true);
+  assert.equal(await button.locator('span').textContent(),'检查 <img src=x> 文字');
   await button.press('Space');
+  await check(page,'2/3',false);
+  assert.equal(await button.locator('span').textContent(),'');
   await emit(page,[['1','ccc'],['1','completed'],['1','ipp'],['2','ipp'],['2','failed'],
     ['1','ipp','b'],['1','interrupted','b'],['3','ipp'],['3',''],['4','cip']]);
   await check(page,'回复完成',false);
+  assert.equal(await button.locator('b').textContent(),'任务清单');
+  assert.equal(await page.locator(selector+' li svg[data-plan-icon="completed"]').count(),3);
   await show(page,'b');await check(page,'中断',false);
+  assert.equal(await spinning(),false);
   await show(page);await check(page,'3/3',false);
   await client.close();
   const data=await readFile(join(host.folder,'.local','data','task-plans.db'));

@@ -1,12 +1,19 @@
-/** 在外观页挂载主题与字体面板，保留官方控件的 DOM 和事件树。 */
-export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,createReplyTracker,revision) {
+/** 在独立设置页或兼容外观页挂载面板，保留官方控件的 DOM 和事件树。 */
+export function attachPanel(sheet,items,createGallery,createTypography,createFileLabels,watchStructure,createReplyTracker,revision,createSettingsNav) {
   const fileLabels=createFileLabels({panel:true,directoryEvent:sheet.directoryEvent});
   let current=null;
   const host=document.createElement('div');
   host.setAttribute('data-codex-theme-studio','appearance');
   host.style.cssText='display:block;width:100%;min-width:0;flex-shrink:0;grid-column:1/-1;container-type:inline-size;padding-block:4px 12px';
   // 只在面板紧接「视觉风格」标题时省去标题底边。移除面板，原生边框自动恢复。
-  const panelStyle='[data-settings-panel] section > :first-child:not([data-settings-search-entry]):has(+ [data-codex-theme-studio="appearance"]){border-bottom:0 !important}';
+  const panelStyle=`
+    [data-settings-panel] section > :first-child:not([data-settings-search-entry]):has(+ [data-codex-theme-studio="appearance"]){border-bottom:0 !important}
+    [data-settings-panel] > [data-codex-theme-covered]{display:none!important}
+    [data-settings-nav-scroll-container] [data-codex-theme-muted]:not(:hover){background:transparent!important;box-shadow:none!important;color:inherit!important}
+    [data-settings-nav-scroll-container] [data-codex-theme-nav]{cursor:var(--cursor-interaction,pointer)}
+    [data-settings-nav-scroll-container] [data-codex-theme-nav][aria-current="page"]{background:var(--studio-selected,var(--color-background-secondary-ghost-hover,#8882))}
+    [data-codex-theme-link]:hover span{text-decoration:underline}
+  `;
   const shadow=host.attachShadow({mode:'open'});
   const style=document.createElement('style');
   style.textContent=`
@@ -90,8 +97,6 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       option::checkmark{order:1;margin-inline-start:auto;color:var(--accent)}
     }
     .reset{font-size:12px;font-weight:430;padding:3px 5px;background:transparent;color:inherit;border:0}
-    .plan-switch{min-width:58px;justify-content:center}
-    .plan-switch[aria-checked=true]{color:var(--accent);border-color:currentColor;background:color-mix(in srgb,var(--accent) 9%,transparent)}
     .width-row,.plans-row{margin-top:16px;gap:8px 16px}
     .width-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;font-size:13px;font-weight:500}
     .width-title small{font-size:12px;font-weight:400;color:color-mix(in srgb,currentColor 68%,transparent)}
@@ -116,6 +121,60 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
       .official button{width:100%}.intro{flex-basis:100%}
     }
     @container (max-width:285px){.commands svg{display:none}.width-modes button{min-width:0;padding-inline:4px}}
+    /* 独立页沿用官方阅读列与行密度。紧凑面板可回退到外观页。 */
+    .dedicated{display:none}
+    button.setting-switch{width:32px;min-width:32px;min-height:0;height:19px;padding:2px;border:0;
+      background:color-mix(in srgb,currentColor 26%,transparent);color:inherit}
+    .setting-switch::before{content:"";width:15px;height:15px;border-radius:50%;margin-right:auto;
+      background:white;box-shadow:0 1px 2px #0002}
+    button.setting-switch[aria-checked=true],button.setting-switch[aria-checked=true]:hover:not(:disabled){
+      background:var(--studio-accent,var(--app-color-background-accent,#187353))}
+    .setting-switch[aria-checked=true]::before{margin-left:auto;margin-right:0}
+    button.setting-switch:hover:not(:disabled){filter:brightness(.92)}
+    button.setting-switch[aria-checked=false]:hover:not(:disabled){background:color-mix(in srgb,currentColor 38%,transparent)}
+    .plans-row .width-title,.theme-row .width-title{flex:1 1 120px}
+    :host([data-standalone]){
+      max-width:48rem;margin-inline:auto;font-size:13px;line-height:1.43;
+      --line:var(--studio-line,var(--color-border,color-mix(in srgb,currentColor 14%,transparent)));
+      --muted:var(--color-text-secondary,color-mix(in srgb,currentColor 67%,transparent));
+      --surface:var(--studio-chat,var(--app-color-background-surface,Canvas));
+      --ink:var(--studio-text,var(--color-text,CanvasText));
+      color:var(--ink);
+      .dedicated{display:block}
+      .official{display:none}
+      .surface{border:0;border-radius:0;padding-bottom:20px}
+      h1{font-size:24px;font-weight:400;line-height:1.2;margin:0 0 32px}
+      h2{font-size:13px;font-weight:500;line-height:1.43;margin:0;padding-bottom:10px;border-bottom:1px solid var(--line)}
+      section,.maintenance{padding:0;border:0}
+      .theme-row,.plans-row,.width-row,.theme-options,.fonts label,.maintenance .row{
+        display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 12px;
+        min-height:44px;margin:0;padding:10px 0;font-size:13px;font-weight:400;color:inherit}
+      .theme-row,.fonts label{border-bottom:1px solid var(--line)}
+      .width-title{flex-direction:column;align-items:flex-start;gap:2px;font-weight:400}
+      .width-title small,p{font-size:13px;color:var(--muted);line-height:1.43}
+      .theme-options h3{font-size:13px;font-weight:400}
+      .brand{display:none}
+      .theme-options .dedicated{display:inline}
+      .heading{flex-basis:auto}
+      .theme-options,.actions,.commands{gap:8px}
+      .fonts{display:block;margin:0}
+      .fonts .picker{width:min(230px,58%)}
+      .font-heading{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:8px;gap:8px}
+      .font-heading h2{border:none;padding:0}
+      .font-heading,.enhancements,.maintenance{margin-top:var(--settings-section-gap,36px)}
+      .font-heading .reset{width:auto}
+      .font-heading .reset span{display:inline}
+      .maintenance .row{justify-content:flex-start}
+      .maintenance strong{font-size:13px;font-weight:400}
+      .maintenance label{display:flex;align-items:center;gap:6px;font-size:13px}
+      .maintenance input{accent-color:var(--accent)}
+      .maintenance p:not(:empty){margin-top:4px}
+      @container (max-width:455px){
+        .actions{width:100%}
+        .fonts .picker{width:62%}
+        .maintenance strong{flex-basis:100%}
+      }
+    }
   `;
   const el=(tag,text,cls)=>{const node=document.createElement(tag);if(text)node.textContent=text;if(cls)node.className=cls;return node};
   // 装饰图标随主题着色，可访问名称由所在控件提供。
@@ -152,7 +211,22 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   reset.append(icon('M3 4v6h6M3 10a9 9 0 1 1 2.2 8.1'),el('span',reset.title));
   const restore=action('启用 Codex Theme',()=>choose(current.last));
   const native=action('切至 ChatGPT 基础主题',()=>choose('native'));
-  heading.append(el('h3','Codex Theme'),status);
+  const title=el('h1','Codex Theme','dedicated');
+  const themeRow=el('div','','row theme-row dedicated');
+  const themeLabel=el('div','主题美化','width-title');
+  themeLabel.append(el('small','使用 Codex Theme 的配色、字体和对话区宽度'));
+  function toggle(name,run){
+    const control=action('',run,'setting-switch');
+    control.setAttribute('role','switch');
+    control.setAttribute('aria-label',name);
+    return control;
+  }
+  const themeToggle=toggle('主题美化',()=>choose(current.choice==='native'?current.last:'native'));
+  themeRow.append(themeLabel,themeToggle);
+  const paletteTitle=el('h3');
+  paletteTitle.append(el('span','Codex Theme','brand'),el('span','配色方案','dedicated'));
+  heading.append(paletteTitle,status);
+  top.classList.add('theme-options');
   const actions=el('div','','actions'),commands=el('div','','commands');
   const gallery=createGallery(items.filter(item=>item.id!=='native'),item=>choose(item.id));
   gallery.trigger.append(icon('m6 9 6 6 6-6'));
@@ -241,7 +315,11 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     library.append(details);
   }
   top.append(heading,actions);
-  section.append(top,gallery.host,library,upload,feedback,fields);
+  const fontHeading=el('div','','font-heading dedicated');
+  fontHeading.append(el('h2','字体与排版'));
+  const enhancements=el('div','','enhancements');
+  enhancements.append(el('h2','对话增强','dedicated'));
+  section.append(el('h2','主题','dedicated'),themeRow,top,gallery.host,library,upload,feedback,fontHeading,fields);
   const officialTitle=el('h3','官方基础主题');
   const lock=icon('M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5zM12 14v3');
   officialTitle.prepend(lock);
@@ -269,8 +347,8 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
   auto.addEventListener('change',event=>{if(event.isTrusted)maintain('auto-check',{on:auto.checked})});
   automatic.append(auto,'自动检查');
   tools.append(versions,check,update,automatic,safe);
-  maintenance.append(tools,compat,notice,notes);
-  surface.append(section,maintenance,official);
+  maintenance.append(el('h2','关于与更新','dedicated'),tools,compat,notice,notes);
+  surface.append(title,section,maintenance,official);
   function showMaintenance(info){
     if(!info||JSON.stringify(info)===JSON.stringify(state))return;
     state=info;
@@ -284,7 +362,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     update.hidden=!release?.available;
     update.disabled=busy;
     const mode=info.installMode==='full'?'完整安装':info.installMode==='service-only'?'仅服务':'';
-    compat.textContent=[mode,paused?'安全模式 · 已暂停个人主题和样式，原配置保留。':'',
+    compat.textContent=[mode,paused?'安全模式 · 已暂停主题美化和动态任务清单，原配置保留。':'',
       host?'客户端 '+host+(info.compatibility==='unknown'?' · 尚未验证兼容性':' · 有适配样本'):''].filter(Boolean).join(' ');
     notice.textContent=info.message||(!configured?'此版本未配置在线更新源。请用新版安装包修复安装，保留原安装模式和个人设置。':'');
     notes.textContent=release?.notes?'更新说明\n'+release.notes:'';
@@ -341,16 +419,13 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
 
   const plansRow=el('div','','plans-row row'),plansTitle=el('div','动态任务清单','width-title');
   plansTitle.append(el('small','在回复中显示步骤，并将进度保存在本机'));
-  const plans=action('',()=>{
-    if(current.choice==='native')return;
+  const plans=toggle('动态任务清单',()=>{
     const enabled=!current.taskPlans;
     commit({...current,taskPlans:enabled},{type:'SetPlans',enabled});
-  },'plan-switch');
-  plans.setAttribute('role','switch');
-  plans.setAttribute('aria-label','动态任务清单');
-  plans.title='关闭后停止接收和恢复清单，保留已有本地历史';
+  });
   plansRow.append(plansTitle,plans);
-  section.append(plansRow);
+  enhancements.append(plansRow);
+  section.append(enhancements);
 
   // 官方模式保留选择，切回 Codex Theme 时恢复。宽度设置不写入主题包。
   function showWidth(width,enabled){
@@ -549,9 +624,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     for(const [key,input] of Object.entries(inputs))input.value=fonts[key];
     surface.classList.toggle('native',!enabled);
     showWidth(width,enabled);
-    plansRow.hidden=!enabled;
+    themeToggle.setAttribute('aria-checked',String(enabled));
+    fontHeading.hidden=!enabled;
     plans.setAttribute('aria-checked',String(!!next.taskPlans));
-    plans.textContent=next.taskPlans?'已开启':'已关闭';
+    plans.title=next.taskPlans?'关闭后停止接收和恢复清单，保留已有本地历史':'启用任务清单和本地历史，使用官方外观时也可开启';
     fields.hidden=native.hidden=!enabled;
     reset.disabled=!next.fonts[next.last];
     restore.hidden=enabled;
@@ -580,9 +656,14 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     'appearance-content-font','appearance-code-font'].map(id=>'[data-settings-search-entry="'+id+'"]').join(',');
   const locked=new Set();
   const lockStyle='\n[data-codex-theme-locked][inert]{opacity:.55 !important}';
+  const navigation=createSettingsNav(host,icon,()=>{
+    if(token&&!libraryPending)cancel();
+  },sheet.settingsRoot);
+  delete sheet.settingsRoot;
+  let appearanceRoot,appearanceParent,appearanceAnchor;
   function syncOfficial(){
-    const panel=current&&current.choice!=='native'&&host.isConnected&&
-      host.closest('[data-settings-panel],[data-settings-page="appearance"],[data-testid="appearance-settings"]');
+    const panel=current&&current.choice!=='native'&&appearanceRoot?.isConnected&&appearanceRoot;
+    navigation.hint(panel?appearanceParent:null,appearanceAnchor);
     for(const row of locked){
       if(panel&&panel.contains(row)&&row.matches(officialRows))continue;
       row.removeAttribute('data-codex-theme-locked');
@@ -604,10 +685,18 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     // 将面板插在分区标题与整组控件之间，避免成为会自动绘制分隔线的官方设置行。
     // 旧版没有独立分区标题时，仍就近挂载到首个外观控件前。
     const title=anchor?.closest('section')?.firstElementChild;
-    const group=title?.nextElementSibling===host?host.nextElementSibling:title?.nextElementSibling;
+    // 两种布局插入的自有节点都不参与选锚，避免提示行在标题和控件组间反复移动。
+    let group=title?.nextElementSibling;
+    while(group&&(group===host||group.hasAttribute('data-codex-theme-link')))group=group.nextElementSibling;
     if(group?.contains(anchor)&&group.contains(row)&&!title.matches('[data-settings-search-entry]')&&
        !title.querySelector('[data-settings-search-entry]'))anchor=group;
     const parent=anchor?.parentElement??document.querySelector('[data-settings-page="appearance"],[data-testid="appearance-settings"]');
+    appearanceRoot=parent?.closest('[data-settings-panel],[data-settings-page="appearance"],[data-testid="appearance-settings"]');
+    appearanceParent=parent;appearanceAnchor=anchor;
+    const standalone=navigation.sync();
+    const resetParent=standalone?fontHeading:fields;
+    if(reset.parentElement!==resetParent)resetParent.append(reset);
+    if(standalone){syncOfficial();return}
     if(!parent){
       if(token&&!libraryPending)cancel();
       host.remove();syncOfficial();return;
@@ -616,10 +705,11 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     if(host.parentElement!==parent||anchor&&host.nextElementSibling!==anchor)parent.insertBefore(host,anchor??parent.firstChild);
     syncOfficial();
   }
-  // 只响应设置页和外观控件的挂载、移除与复用。聊天正文流式变化不触发面板扫描。
-  const settings='[data-settings-panel],[data-settings-page="appearance"],[data-testid="appearance-settings"]';
+  // 关注设置区和导航列表的挂载、移除和复用，忽略其他侧栏及聊天区的选中变化。
+  const settings='[data-settings-nav-scroll-container],[data-settings-panel-slug="appearance"],[data-settings-panel],[data-settings-page="appearance"],[data-testid="appearance-settings"]';
   const observer=new MutationObserver(records=>{
     for(const {type,target,attributeName,oldValue,addedNodes,removedNodes} of records){
+      if(type==='attributes'&&attributeName==='aria-current'&&!target.matches('[data-settings-panel-slug]'))continue;
       if(type==='attributes'&&attributeName==='data-testid'&&oldValue!=='appearance-settings'&&
          !target.matches('[data-testid="appearance-settings"]'))continue;
       if(type==='attributes'||target.closest(settings)){
@@ -635,9 +725,10 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     }
   });
   observer.observe(document.body,{childList:true,subtree:true,attributeOldValue:true,attributeFilter:[
-    'data-settings-panel','data-settings-page','data-settings-search-entry','data-testid'
+    'data-settings-panel','data-settings-page','data-settings-search-entry','data-testid',
+    'data-settings-nav-scroll-container','data-settings-panel-slug','aria-current'
   ]});
-  sheet.panel={refresh,fontBlock,revision,respond,snapshot,dispose(){
+  sheet.panel={activeRoot:navigation.active,refresh,fontBlock,revision,respond,snapshot,dispose(){
     disposed=true;
     outstanding.clear();
     sheet.stopDirectory?.();
@@ -645,6 +736,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     stopTracking?.();
     releaseFonts();
     observer.disconnect();
+    navigation.detach();appearanceRoot=appearanceParent=appearanceAnchor=null;
     fileLabels.clear(document);
     host.remove();
     syncOfficial();

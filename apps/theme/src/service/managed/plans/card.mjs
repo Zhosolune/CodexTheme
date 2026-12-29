@@ -20,19 +20,28 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }
     [data-plan-card] > button:hover{background:color-mix(in srgb,currentColor 5%,transparent)}
     [data-plan-card] > button:focus-visible{outline:2px solid var(--plan-accent);outline-offset:2px}
-    [data-plan-card] > button b{font-weight:600;flex:0 1 auto;min-width:0}
+    [data-plan-card] [data-plan-icon]{display:block;flex:none;width:16px;height:16px;fill:none;stroke:currentColor;
+      stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+    [data-plan-card] > button [data-plan-icon]{opacity:.8;margin-right:-3px}
+    [data-plan-card] > button[aria-expanded="false"] [data-plan-icon]{transform:rotate(-90deg)}
+    [data-plan-card] > button b{font-weight:600;flex:0 1 auto;min-width:min(4em,100%)}
     [data-plan-card] > button small{font:inherit;opacity:.78;font-variant-numeric:tabular-nums;white-space:nowrap}
-    [data-plan-card] > button span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;opacity:.75;min-width:0}
+    [data-plan-card] > button span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;opacity:.75;min-width:0;flex:0 1 auto}
+    [data-plan-card] > button span:empty{display:none}
     [data-plan-card] > button i{height:4px;border-radius:4px;margin-left:auto;flex:0 1 68px;min-width:0;
       background:linear-gradient(to right,var(--plan-accent) var(--plan-done),var(--plan-line) var(--plan-done))}
     [data-plan-card] > ol{list-style:none;margin:0 13px;padding:8px 0 10px;border-top:1px solid var(--plan-line)}
     [data-plan-card] > ol[hidden]{display:none!important}
-    [data-plan-card] > ol > li{display:flex;gap:9px;align-items:baseline;padding:3px 0;margin:0;white-space:pre-wrap}
-    [data-plan-card] > ol > li > span{flex:none;width:17px;text-align:center;font:600 14px/1 system-ui;white-space:normal}
+    [data-plan-card] > ol > li{display:flex;gap:9px;align-items:flex-start;padding:3px 0;margin:0;white-space:pre-wrap}
+    [data-plan-card] > ol [data-plan-icon]{margin-top:calc(.5lh - 8px)}
     [data-plan-card] [data-state="completed"]{opacity:.72}
-    [data-plan-card] [data-state="pending"] > span{opacity:.65}
-    [data-plan-card] [data-state="inProgress"]{font-weight:600}
-    [data-plan-card] [data-state="inProgress"] > span,[data-plan-card] [data-state="completed"] > span{color:var(--plan-accent)}
+    [data-plan-card] [data-plan-icon="pending"]{opacity:.5;stroke-width:1.4}
+    [data-plan-card][data-end=""] [data-state="inProgress"]{font-weight:600}
+    [data-plan-card][data-end=""] [data-plan-icon="inProgress"],[data-plan-card] [data-plan-icon="completed"]{color:var(--plan-accent)}
+    @keyframes codex-theme-plan-spin{to{transform:rotate(1turn)}}
+    @media (prefers-reduced-motion:no-preference){
+      [data-plan-card][data-end=""] [data-plan-icon="inProgress"]{animation:codex-theme-plan-spin 1s linear infinite}
+    }
     [data-plan-card][data-end="failed"] b{color:color-mix(in srgb,currentColor 35%,#ec625b)}
   `;
   document.head.append(sheet);
@@ -108,6 +117,24 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     return {list,anchor,row};
   }
 
+  // 只使用本地路径，图标随主题着色。状态名称由按钮和列表行向屏幕阅读器提供。
+  const paths={
+    chevron:'M4.5 7.5 10 13l5.5-5.5',
+    completed:'M3.5 10.4 8 14.8 16.8 5.6',
+    pending:'M16 10a6 6 0 1 1-12 0 6 6 0 1 1 12 0',
+    inProgress:'M10 3a7 7 0 1 1-7 7'
+  };
+  function icon(name){
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 20 20');
+    svg.setAttribute('aria-hidden','true');
+    svg.dataset.planIcon=name;
+    const path=document.createElementNS(svg.namespaceURI,'path');
+    path.setAttribute('d',paths[name]);
+    svg.append(path);
+    return svg;
+  }
+
   function create(key,slot){
     const card=document.createElement('section'),button=document.createElement('button'),items=document.createElement('ol');
     card.dataset.planCard='';
@@ -117,7 +144,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     const label=document.createElement('b'),count=document.createElement('small');
     const summary=document.createElement('span'),track=document.createElement('i');
     track.ariaHidden='true';
-    button.append(label,count,summary,track);
+    button.append(icon('chevron'),label,count,summary,track);
     button.onclick=event=>{
       const s=states.get(key);
       if(!alive()||!s||mounted.get(key)?.card!==card||!card.isConnected)return;
@@ -145,13 +172,13 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   function draw(view,s){
     const {items,button,prev}=view;
     const done=s.plan.filter(p=>p.status==='completed').length;
-    const result={failed:'失败',interrupted:'中断',completed:'回复完成',unconfirmed:'最后进度 · 待确认'}[s.end]??'执行中';
+    const result={failed:'失败',interrupted:'中断',completed:'回复完成',unconfirmed:'待确认'}[s.end]??'执行中';
     const folded=s.manual??(s.end==='completed'&&done===s.plan.length);
     view.folded=folded;
-    const current=s.end?'':s.plan.find(p=>p.status==='inProgress')?.step;
-    const title=(folded?'▸ ':'▾ ')+(inspect?'任务清单 · ':'')+result;
-    const count=' · '+done+'/'+s.plan.length;
-    const summary=current?' · '+current:'';
+    // 正常进度由步骤和计数表达。提前结束时仍展示实际终态，避免误认任务已全部完成。
+    const title=s.end&&(s.end!=='completed'||done!==s.plan.length)?'任务清单 · '+result:'任务清单';
+    const count=done+'/'+s.plan.length;
+    const summary=folded&&!s.end?s.plan.find(p=>p.status==='inProgress')?.step??'':'';
     if(view.card.dataset.end!==(s.end??''))view.card.dataset.end=s.end??'';
     if(view.label.textContent!==title)view.label.textContent=title;
     if(view.count.textContent!==count){
@@ -159,7 +186,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       view.track.style.setProperty('--plan-done',(done/s.plan.length*100)+'%');
     }
     if(view.summary.textContent!==summary)view.summary.textContent=summary;
-    const label='任务清单，'+result+'，已完成 '+done+' 项，共 '+s.plan.length+' 项'+summary;
+    const label='任务清单，'+result+'，已完成 '+done+' 项，共 '+s.plan.length+' 项'+(summary?'，'+summary:'');
     if(button.ariaLabel!==label)button.ariaLabel=label;
     if(button.ariaExpanded!==String(!folded))button.ariaExpanded=String(!folded);
     if(items.hidden!==folded)items.hidden=folded;
@@ -169,11 +196,9 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       let line=items.children[i];
       if(!line){line=document.createElement('li');items.append(line)}
       line.dataset.state=p.status;
-      const icon=document.createElement('span');
-      icon.ariaHidden='true';
-      icon.textContent=({completed:'✓ ',inProgress:'● ',pending:'○ '})[p.status];
       line.ariaLabel=({completed:'已完成',inProgress:'进行中',pending:'待处理'})[p.status]+'，'+p.step;
-      line.replaceChildren(icon,document.createTextNode(p.step));
+      if(prev[i]?.status===p.status)line.lastChild.data=p.step;
+      else line.replaceChildren(icon(p.status),document.createTextNode(p.step));
       counts.rows++;
     }
     while(items.children.length>s.plan.length){items.lastChild.remove();counts.rows++}

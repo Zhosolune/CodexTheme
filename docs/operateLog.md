@@ -1,3 +1,10 @@
+## 2026-12-30 03:29 · 新增、修改 · 独立设置页与任务清单卡片优化
+
+- 为主题与对话增强提供独立入口。`apps/theme/src/settings-nav.mjs`、`apps/theme/src/panel.mjs`、`apps/theme/src/service.rs` 复用 Store 设置导航的外观标识与行样式，加入选中态交接、Esc 返回、滚动位置保留、原生页面恢复及旧布局回退。修复外观提示行参与定位后反复移动的问题。
+- `apps/theme/src/service/managed.rs`、`apps/theme/src/service/bridge.rs` 让清单接收和续期只跟随独立偏好与安全模式，沿用既有配置。`apps/theme/src/service/managed/plans/card.mjs` 精简标题，收起后才补充当前步骤，用内联 SVG 绘制箭头与步骤图标，进行中动画遵循系统减少动态效果设置。
+- `apps/theme/src/cli.rs`、`apps/theme/src/gui/`、`README.md`、`docs/` 更新入口指引、界面示例和使用说明。`Cargo.toml`、`Cargo.lock` 同步 v0.10.0，原 v0.9.0 发行包保留在 `dist/v0.9.0/`。
+- 已测试。`tests/settings-navigation.mjs` 覆盖四种开关组合、官方外观下的清单显示、原生导航、窄屏、重挂和退出恢复。`tests/plan-service.mjs`、`tests/plan-history.mjs` 覆盖图标、动效、折叠及历史恢复。工作区 Rust 79 项、核心脚本 25 项、桌面 8 组、发行包 3 项及格式与 Clippy 检查通过。日常客户端仅只读查看设置结构与样式，未部署。
+
 ## 2026-12-30 02:54 · 新增、修改 · 动态任务清单正式接入与默认安装目录
 
 - 复用前五阶段结论。`apps/theme/src/cdp/hub*`、`apps/theme/src/service/managed.rs`、`apps/theme/src/service/managed/plans*` 接入白名单通知、合批续期、异步确认和原生虚拟行定位。卡片按帧合并增量更新，保留窗口内手动折叠和首次测高保护。

@@ -244,7 +244,7 @@ impl Scene {
         let s = &m.snapshot;
         self.title(
             "服务概览",
-            "在 ChatGPT 的「设置 → 外观 → Codex Theme」选择主题或检查更新。",
+            "在 ChatGPT 的「设置 → Codex Theme」选择主题或检查更新。",
         );
         self.fill(
             Area(224, 112, 560, 148),
@@ -445,7 +445,7 @@ impl Scene {
             338,
             '\u{e8a7}',
             "从原来的 ChatGPT 图标打开客户端",
-            "进入「设置 → 外观」，找到 Codex Theme 面板。",
+            "进入「设置」，在「外观」下方打开 Codex Theme。",
         );
         self.row(
             411,
@@ -596,7 +596,7 @@ impl Scene {
         } else {
             self.title(
                 "使用帮助",
-                "所有主题操作都在 ChatGPT 的「设置 → 外观 → Codex Theme」中完成。",
+                "所有主题操作都在 ChatGPT 的「设置 → Codex Theme」中完成。",
             );
             self.document = Some((Area(224, 111, 560, 425), HELP.replace('\n', "\r\n")));
         }
@@ -664,4 +664,4 @@ fn on(value: bool) -> &'static str {
     if value { "已开启" } else { "已关闭" }
 }
 
-const HELP: &str = "首次启动\n\n先保存工作并完全退出已打开的 ChatGPT（含系统托盘），再从原版图标启动。看到 Codex Theme 面板表示已连接。首次使用保留官方配色，请点击「全部主题」选用内置主题。\n\n切换和导入主题\n\n点击「导入主题」，选择可信的 .cdtheme 文件并核对作者、版本和许可。点击「切至 ChatGPT 基础主题」可恢复官方外观，点击「启用 Codex Theme」可恢复上次选择。\n\n检查更新\n\n进入 ChatGPT → 设置 → 外观 → Codex Theme，点击「检查更新」。未配置发布源时请使用可信的新版完整安装包修复，原安装模式保持不变。\n\n看不到面板\n\n在服务概览启动服务，确认原版联动已开启。完全退出客户端后再用原版图标打开，等主窗口加载后运行诊断。仍有异常时可以复制报告或修复安装。\n\n排查样式问题\n\n尝试在服务设置中启用安全模式，暂时停用个人主题与样式。排查完成后关闭安全模式即可。关闭管理窗口不会停止服务。\n\n命令行与卸载\n\n新开终端运行 codex-theme status 查看状态，codex-theme doctor 检查环境，codex-theme verify 验证窗口。可运行 codex-theme uninstall 卸载。仅服务模式没有独立窗口或托盘。";
+const HELP: &str = "首次启动\n\n先保存工作并完全退出已打开的 ChatGPT（含系统托盘），再从原版图标启动。看到 Codex Theme 面板表示已连接。首次使用保留官方配色，请点击「全部主题」选用内置主题。\n\n切换和导入主题\n\n点击「导入主题」，选择可信的 .cdtheme 文件并核对作者、版本和许可。关闭「主题美化」可恢复官方外观，重新开启会恢复上次配色。「动态任务清单」可独立启停。\n\n检查更新\n\n进入 ChatGPT → 设置 → Codex Theme，点击「检查更新」。未配置发布源时请使用可信的新版完整安装包修复，原安装模式保持不变。\n\n看不到面板\n\n在服务概览启动服务，确认原版联动已开启。完全退出客户端后再用原版图标打开，等主窗口加载后运行诊断。仍有异常时可以复制报告或修复安装。\n\n排查样式问题\n\n尝试在服务设置中启用安全模式，暂时停用个人主题与样式。排查完成后关闭安全模式即可。关闭管理窗口不会停止服务。\n\n命令行与卸载\n\n新开终端运行 codex-theme status 查看状态，codex-theme doctor 检查环境，codex-theme verify 验证窗口。可运行 codex-theme uninstall 卸载。仅服务模式没有独立窗口或托盘。";

@@ -12,7 +12,7 @@ fn sample(installed: bool) -> Model {
                 mode: Some(Mode::Full),
                 version: Some(release::CURRENT.into()),
                 running: true,
-                status: "已连接 · 在 ChatGPT 设置的外观页切换主题".into(),
+                status: "已连接 · 在 ChatGPT 设置的 Codex Theme 中管理主题与清单".into(),
                 login: true,
                 linked: true,
                 backup: true,
