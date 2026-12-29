@@ -86,7 +86,8 @@
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService cdp::hub` 验证回环模拟服务器。测试需要查询本机监听表的权限。
 - Edge 和 Store 均走同一条持久连接。依次运行 `node tests/ui.mjs --suite service`、`node tests/ui.mjs` 和 `node tests/connection-baseline.mjs --quick`。采样检查初始 Hub 握手恰好一次、采样期间不再枚举或握手，独立诊断仍须成功。正式对照去掉 `--quick`。旧路径基线见提交 `4558db8`。
 - 依次运行 `node tests/hub-events.mjs`、`node tests/window-latency.mjs` 和 `node tests/font-controls.mjs`。覆盖并发字段合并、写盘失败恢复、100 次双窗操作和两款更纱冷加载期间连续切换、进入安全模式、旧字体撤销。
-- 运行 `node tests/preload.mjs` 核对两种主题各 20 次首帧、同表接管和退出清理。清单渲染与两种续期试验只在 `node tests/card-pilot.mjs` 中启用。
+- 运行 `node tests/preload.mjs` 核对两种主题各 20 次首帧、同表接管和退出清理。`node tests/card-pilot.mjs` 保留早期最小渲染与共享标记对照。
+- 运行 `node tests/plan-trial.mjs` 在独立无头 Edge 三窗回放第一阶段的匿名事件顺序，检查预过滤、快照、终态、容量、同文档重连、单侧丢续期和失联自清。仅该命令显式启用试验和断连注入。含两次真实的 20 秒期限等待，无需登录，不生成卡片。调度对照见[第二阶段实测](plans/动态任务清单-第二阶段验证.md)。
 - 跨版验证需要先将 v0.5.0 的安装包及更新资源保存在 `dist/v0.5.0/`，再构建当前包。运行 `cargo test --locked -p codex-theme --lib isolated_delivery_upgrade -- --ignored`。临时目录使用实际发行文件，模拟最终注册和验活超时，不启动已安装的服务。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_hub -- --ignored --nocapture` 验证离线 Store。首次核实进程、包身份、监听和文档后，正式挂载和撤销均走 Hub，诊断使用独立只读连接。
 

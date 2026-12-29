@@ -7,6 +7,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{HashMap, VecDeque};
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 
+#[cfg(test)]
+mod plan_trial;
+
 const WORLD: &str = "CodexTheme";
 const BLOCK: usize = 256 * 1024;
 const INVALID: &str = "受管页面上下文已变更。";
@@ -18,6 +21,8 @@ struct Context {
 }
 
 struct Document {
+    #[cfg(test)]
+    trial: Option<plan_trial::Pair>,
     scope: String,
     last: u64,
     mounted: bool,
@@ -101,6 +106,8 @@ impl Session {
                 self.docs.insert(
                     page.target.clone(),
                     Document {
+                        #[cfg(test)]
+                        trial: None,
                         scope: String::new(),
                         last: 0,
                         mounted: false,
@@ -539,6 +546,10 @@ impl Session {
         if self.evaluate(page, &script, true)? != true {
             return Err(INVALID.into());
         }
+        #[cfg(test)]
+        if let Some(choice) = msg["selection"]["choice"].as_str() {
+            self.trial_mode(page, owner, choice != "native");
+        }
         Ok(())
     }
 
@@ -551,6 +562,8 @@ impl Session {
     }
 
     fn reset(&mut self, page: &Page) {
+        #[cfg(test)]
+        self.trial_stop(page);
         if let Some(doc) = self.docs.get_mut(&page.target).filter(|d| d.page == *page) {
             doc.mounted = false;
             doc.scope.clear();
@@ -827,6 +840,10 @@ impl<'a> Driver<'a> {
                 json!(self.owners.current)
             );
             for page in session.mounted() {
+                #[cfg(test)]
+                if session.trial_renew(&page, &script) {
+                    continue;
+                }
                 if session.evaluate(&page, &script, true) != Ok(Value::Bool(true)) {
                     session.reset(&page)
                 }
@@ -942,6 +959,13 @@ impl<'a> Driver<'a> {
             if enabled.is_some_and(|path| !path.is_file()) {
                 return Ok(());
             }
+            #[cfg(test)]
+            if std::env::var_os("THEME_TEST_PLAN_RECONNECT").is_some()
+                && fixture_url(&session.hub.host).is_some()
+                && std::fs::remove_file(self.dir.join("trial-disconnect")).is_ok()
+            {
+                return Err("试验主动丢弃本轮 Hub。".into());
+            }
             self.refresh_controls = true;
         }
         if session.retry.is_some_and(|at| at <= Instant::now()) {
@@ -958,6 +982,8 @@ impl Session {
         let mut error = None;
         let pages: Vec<_> = self.docs.values().map(|d| d.page.clone()).collect();
         for page in pages {
+            #[cfg(test)]
+            self.trial_stop(&page);
             if let Err(e) = self.register(&page, None) {
                 error = Some(e)
             }

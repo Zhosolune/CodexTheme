@@ -754,6 +754,8 @@ pub(crate) mod delivery {
             "mcp-notification",
             "CodexThemeReplay",
             "__themePilot",
+            "__themePlanTrial",
+            "THEME_TEST_PLAN",
             "THEME_TEST_HUB",
             "THEME_TEST_SAMPLE",
         ] {
