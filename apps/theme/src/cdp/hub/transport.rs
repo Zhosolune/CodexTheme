@@ -134,6 +134,8 @@ impl Drop for Quota {
 
 struct Outgoing {
     text: String,
+    #[cfg(test)]
+    following: Vec<(String, Arc<AtomicBool>)>,
     deadline: Instant,
     live: Arc<AtomicBool>,
     _quota: Quota,
@@ -193,11 +195,39 @@ impl Transport {
         let tx = if urgent { &self.urgent } else { &self.normal };
         tx.try_send(Outgoing {
             text,
+            #[cfg(test)]
+            following: Vec::new(),
             deadline,
             live,
             _quota,
         })
         .map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => BUSY,
+            mpsc::TrySendError::Disconnected(_) => CONNECT,
+        })?;
+        self.signal.notify()
+    }
+
+    /// 试验专用。整批共用一个队列槽和一次通知，逐帧保留独立的取消标记。
+    #[cfg(test)]
+    pub(super) fn trial_send(
+        &self,
+        mut frames: Vec<(String, Arc<AtomicBool>)>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let bytes = frames.iter().map(|f| f.0.len()).sum::<usize>();
+        if frames.is_empty() || frames.len() > 10 || bytes > 16 * 1024 {
+            return Err(BUSY.into());
+        }
+        let (text, live) = frames.remove(0);
+        let item = Outgoing {
+            text,
+            live,
+            following: frames,
+            deadline,
+            _quota: Quota::reserve(&self.bytes, bytes)?,
+        };
+        self.urgent.try_send(item).map_err(|e| match e {
             mpsc::TrySendError::Full(_) => BUSY,
             mpsc::TrySendError::Disconnected(_) => CONNECT,
         })?;
@@ -259,6 +289,28 @@ fn pump(
                 full_batch = false;
                 break;
             };
+            #[cfg(test)]
+            if !item.following.is_empty() {
+                // 仅在有界试验批次内暂存多个标准 WebSocket 帧，恢复原阈值后再读消息。
+                let original = io.socket.get_config().write_buffer_size;
+                io.socket.set_config(|c| c.write_buffer_size = 32 * 1024);
+                let mut bytes = 0;
+                for (text, live) in std::iter::once((item.text, item.live)).chain(item.following) {
+                    if item.deadline <= Instant::now() || !live.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    bytes += text.len();
+                    if io.socket.write(Message::text(text)).is_err() {
+                        return;
+                    }
+                }
+                if io.flush().is_err() {
+                    return;
+                }
+                io.socket.set_config(|c| c.write_buffer_size = original);
+                crate::cdp::sample::SENT.fetch_add(bytes as u64, Ordering::Relaxed);
+                continue;
+            }
             if item.deadline <= Instant::now() || !item.live.load(Ordering::Acquire) {
                 continue;
             }
@@ -341,6 +393,25 @@ mod tests {
     }
 
     #[test]
+    fn trial_frames_cancel_independently_and_flush_before_single_send() {
+        let (socket, mut peer) = pair();
+        let wire = Transport::start(socket).unwrap();
+        let frame = |n: usize, live| (n.to_string(), Arc::new(AtomicBool::new(live)));
+        let end = Instant::now() + Duration::from_secs(3);
+        // 首项已取消仍须检查后续帧，整批已过期则全部跳过。
+        wire.trial_send(vec![frame(0, true), frame(1, true)], Instant::now())
+            .unwrap();
+        let batch = (2..12).map(|i| frame(i, i % 2 != 0)).collect();
+        wire.trial_send(batch, end).unwrap();
+        for n in [3, 5, 7, 9, 11] {
+            assert_eq!(peer.read().unwrap(), Message::text(n.to_string()));
+        }
+        wire.send("tail".into(), true, end, Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        assert_eq!(peer.read().unwrap(), Message::text("tail"));
+    }
+
+    #[test]
     fn silent_socket_wakes_for_queue_ping_and_drop() {
         let (socket, mut peer) = pair();
         let wire = Transport::start(socket).unwrap();
@@ -377,6 +448,7 @@ mod tests {
             normal
                 .try_send(Outgoing {
                     text: n.to_string(),
+                    following: Vec::new(),
                     deadline: Instant::now() + if n == 0 { Duration::ZERO } else { IDLE },
                     live: Arc::new(AtomicBool::new(n != 1)),
                     _quota: Quota::reserve(&bytes, 2).unwrap(),

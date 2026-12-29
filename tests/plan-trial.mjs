@@ -289,7 +289,57 @@ async function lifecycle(host,client,windows){
   console.log('安全模式、换代、正常退出和服务突退自清通过');
 }
 
-process.env.THEME_TEST_PLAN='receive';
+// 延迟的是 Runtime.evaluate 的返回值，页面仍执行真实续期。计时采样不装此钩子。
+async function faults([a,b,c],client){
+  const channel="window[Symbol.for('local.codex.theme.studio.sheet')]?.channel";
+  const channels=()=>Promise.all([a,b,c].map(w=>w.call(true,channel)));
+  const initial=await channels();
+  assert.ok(initial.every(Boolean));
+  const hold=(w,iso,ms)=>w.call(iso,`void(window.__trialAck=v=>{
+    window.__began=performance.now();
+    return new Promise(resolve=>setTimeout(()=>{
+      window.__gave=performance.now();resolve(v);
+    },${ms}));
+  })`);
+  const waitUntil=async(test,ms)=>{
+    const end=performance.now()+ms;
+    do{if(await test())return;await delay(50)}while(performance.now()<end);
+    assert.fail('故障注入未达到预期状态');
+  };
+  const serial=async w=>(await stats(w))[0].serial;
+  await hold(a,true,400);await hold(a,false,0);
+  await waitUntil(async()=>await a.call(true,'!!window.__gave'),8500);
+  const [early,late]=await a.both('window.__gave');
+  assert.ok(late-early>=300);
+  const start=await serial(c);
+  // 隔离侧的成功不得替代默认侧的确认，反方向同样成立。
+  await hold(a,false,5500);await hold(b,true,5500);
+  await a.call(true,'delete window.__trialAck');
+  await waitUntil(async()=>await serial(c)>start,8000);
+  const t=performance.now();
+  const lateA=await a.both('!!'+root),lateB=await b.both('!!'+root);
+  assert.deepEqual([...lateA,...lateB],[true,true,true,true]);
+  await Promise.all([a.ready(false),b.ready(false)]);
+  const elapsed=performance.now()-t;
+  assert.ok(elapsed>=3300&&elapsed<5100,'两窗应共享一次请求期限，实测 '+elapsed);
+  const lateReply='window.__gave-window.__began>5000';
+  await waitUntil(async()=>await a.call(false,lateReply)&&await b.call(true,lateReply),3000);
+  await waitUntil(async()=>await serial(c)>=start+2,8500);
+  const healthyGapMs=Math.round(performance.now()-t);
+  assert.ok(healthyGapMs>=5500&&healthyGapMs<7500,'健康窗续期间隔异常 '+healthyGapMs);
+  assert.ok((await stats(c)).every(v=>!v.closed&&v.serial>=start+2));
+  assert.deepEqual(await channels(),initial);
+  await Promise.all([a.ready(false),b.ready(false)]);
+  await client.verify('theme',3);
+  console.log('乱序、双向部分超时、迟到丢弃及健康窗后续续期通过',
+    {reverseMs:Math.round(late-early),timeoutMs:Math.round(elapsed),healthyGapMs});
+  await client.close();
+}
+
+const inject=process.argv.includes('--faults');
+process.env.THEME_TEST_PLAN=process.argv.includes('--batch')||inject?'batch':'receive';
+if(inject)process.env.THEME_TEST_PLAN_FAULT='1';
+else delete process.env.THEME_TEST_PLAN_FAULT;
 process.env.THEME_TEST_PLAN_RECONNECT='1';
 await withHost({edge:true,service:true},async host=>{
   const client=await openClient(host,{service:false});
@@ -302,6 +352,7 @@ await withHost({edge:true,service:true},async host=>{
     windows.push(await attach(page));
   }
   assert.equal(new Set(windows.map(w=>w.epoch)).size,3);
+  if(inject)return faults(windows,client);
   await replay(windows);
   await isolation(windows);
   await filter(windows);

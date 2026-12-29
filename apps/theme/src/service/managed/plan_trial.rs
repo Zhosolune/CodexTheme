@@ -68,7 +68,7 @@ impl Session {
         }
         let receive = match std::env::var("THEME_TEST_PLAN").as_deref() {
             Ok("lease") => false,
-            Ok("receive") => true,
+            Ok("receive" | "batch") => true,
             _ => return,
         };
         if fixture_url(&self.hub.host).is_none() {
@@ -124,6 +124,136 @@ impl Session {
             }
         }
         self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+    }
+
+    /// 原生页或未挂载页继续走原续期路径，合批仅处理已配对的隔离夹具。
+    pub(super) fn trial_batches(
+        &mut self,
+        pages: Vec<Page>,
+        theme: &str,
+    ) -> Result<(Vec<Page>, Option<Instant>)> {
+        if std::env::var("THEME_TEST_PLAN").as_deref() != Ok("batch") {
+            return Ok((pages, None));
+        }
+        let mut ordinary = Vec::new();
+        let mut timed_out_at = None;
+        for group in pages.chunks(5) {
+            let mut pairs = Vec::new();
+            for page in group {
+                if let Some(pair) = self.take_trial(page) {
+                    pairs.push((page, pair));
+                } else {
+                    ordinary.push(page.clone());
+                }
+            }
+            if !pairs.is_empty()
+                && let Some(sent) = self.renew_group(pairs, theme)?
+            {
+                timed_out_at.get_or_insert(sent);
+            }
+        }
+        Ok((ordinary, timed_out_at))
+    }
+
+    // 两个相邻槽位对应同一文档的隔离侧和默认侧。应答只按 ID、页面和当前上下文匹配。
+    fn renew_group(
+        &mut self,
+        mut pairs: Vec<(&Page, Pair)>,
+        theme: &str,
+    ) -> Result<Option<Instant>> {
+        let faults = std::env::var_os("THEME_TEST_PLAN_FAULT").is_some();
+        let mut calls = Vec::with_capacity(pairs.len() * 2);
+        for (page, pair) in &mut pairs {
+            pair.serial += 1;
+            let renew = format!(
+                "window.__themePlanTrial?.renew('{}',{})===true",
+                pair.epoch, pair.serial
+            );
+            for (ctx, expression) in [
+                (&pair.isolated, format!("[{theme},{renew}]")),
+                (&pair.main, renew),
+            ] {
+                let mut params =
+                    json!({"uniqueContextId":ctx,"returnByValue":true,"expression":expression});
+                // 只在故障夹具中允许页面延后给出应答，计时样本与串行版的请求内容相同。
+                if faults {
+                    params["awaitPromise"] = json!(true);
+                    params["expression"] = json!(format!(
+                        "(v=>window.__trialAck?window.__trialAck(v):v)({expression})"
+                    ));
+                }
+                calls.push(((*page).clone(), params));
+            }
+        }
+        let sent = Instant::now();
+        let end = sent + Duration::from_secs(4);
+        let ids = self.hub.trial_submit(calls, end)?;
+        let mut answers = vec![None; ids.len()];
+        while Instant::now() < end
+            && answers
+                .iter()
+                .enumerate()
+                .any(|(i, a)| a.is_none() && self.hub.current(pairs[i / 2].0))
+        {
+            let Some(event) = self
+                .hub
+                .next(end.saturating_duration_since(Instant::now()))?
+            else {
+                break;
+            };
+            match event {
+                Event::Answer(page, id, result) => {
+                    if let Some(i) = ids.iter().position(|slot| *slot == id) {
+                        let (expected, pair) = &pairs[i / 2];
+                        if page == **expected && self.trial_current(expected, pair) {
+                            answers[i] = Some(
+                                result
+                                    .map(|mut r| r["result"]["value"].take())
+                                    .unwrap_or_default(),
+                            );
+                        } else {
+                            answers[i] = Some(Value::Null);
+                        }
+                    }
+                }
+                other => self.process(other),
+            }
+        }
+        let expired = Instant::now() >= end;
+        self.hub.trial_cancel(&ids);
+        let mut stops = Vec::new();
+        for ((page, pair), ack) in pairs.into_iter().zip(answers.as_chunks::<2>().0) {
+            if !self.hub.current(page) {
+                continue;
+            }
+            let isolated = ack[0].as_ref().unwrap_or(&Value::Null);
+            if isolated[0] == true
+                && isolated[1] == true
+                && ack[1].as_ref() == Some(&Value::Bool(true))
+                && self.trial_current(page, &pair)
+            {
+                self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+            } else {
+                // 单侧超时仅撤销本窗清单，不为其追加同步等待。只有主题明确失效才重挂。
+                for ctx in [&pair.main, &pair.isolated] {
+                    let stop = format!("window.__themePlanTrial?.stop('{}')", pair.epoch);
+                    stops.push((
+                        page.clone(),
+                        json!({"expression":stop,"uniqueContextId":ctx,"returnByValue":true}),
+                    ));
+                }
+                if isolated[0] == false {
+                    self.reset(page);
+                }
+            }
+        }
+        if !stops.is_empty() {
+            // 撤销应答由正常事件循环消化。断连或队列已满时仍有独立的 20 秒失联清理。
+            let _ = self
+                .hub
+                .trial_submit(stops, Instant::now() + Duration::from_secs(4));
+        }
+        Ok(expired.then_some(sent))
     }
 
     // 隔离侧搭乘原有续期。独立获取两侧确认，试验故障不触发主题重挂。

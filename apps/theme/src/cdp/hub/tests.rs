@@ -323,6 +323,107 @@ fn stale_navigation_timeout_and_new_connection() {
 }
 
 #[test]
+fn trial_batch_matches_reversed_replies_and_cancels_gaps() {
+    let (mut hub, server) = connect(|peer| {
+        peer.created("0", "page", FIXTURE);
+        peer.created("1", "page", FIXTURE);
+        peer.attach("0", "a");
+        peer.attach("1", "b");
+        // 收齐四帧后才发首个应答。刻意混入错会话、重复应答和逾期应答。
+        let frames: Vec<_> = (0..4).map(|_| peer.read("Runtime.evaluate")).collect();
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(f["params"]["uniqueContextId"], i.to_string());
+            assert_eq!(f["sessionId"], if i < 2 { "a" } else { "b" });
+        }
+        peer.send(json!({"id":frames[0]["id"],"sessionId":"b","result":{}}));
+        for i in [3, 3, 2, 0] {
+            let f = &frames[i];
+            peer.send(json!({"id":f["id"],"sessionId":f["sessionId"],"result":{"slot":i}}));
+        }
+        let next = peer.read("Runtime.enable");
+        peer.send(json!({"id":frames[1]["id"],"sessionId":"a","result":{}}));
+        peer.send(json!({"id":next["id"],"sessionId":"b","result":{}}));
+    });
+    let a = attached(&mut hub);
+    let b = attached(&mut hub);
+    let calls = (0..4)
+        .map(|i| {
+            (
+                if i < 2 { a.clone() } else { b.clone() },
+                json!({"uniqueContextId":i.to_string()}),
+            )
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let ids = hub.trial_submit(calls, deadline).unwrap();
+    assert_eq!(ids.len(), 4);
+    assert!(ids.iter().all(|id| hub.pending[id].deadline == deadline));
+    for i in [3, 2, 0] {
+        assert!(
+            matches!(hub.next(WAIT).unwrap(),Some(Event::Answer(page,id,Ok(v)))
+            if id==ids[i] && v["slot"]==i && page==if i<2{a.clone()}else{b.clone()})
+        );
+    }
+    assert!(
+        matches!(hub.next(WAIT).unwrap(),Some(Event::Answer(page,id,Err(e))) if page==a && id==ids[1] && e==TIMEOUT)
+    );
+    assert!(hub.pending.is_empty());
+    let id = hub.request(&b, "Runtime.enable", json!({}), true).unwrap();
+    assert!(
+        matches!(hub.next(WAIT).unwrap(),Some(Event::Answer(page,n,Ok(_))) if page==b && id==n)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn trial_batch_disconnect_rejects_previous_connection_and_oversized_groups() {
+    let (mut hub, server) = connect(|peer| {
+        peer.created("same", "page", FIXTURE);
+        peer.attach("same", "s");
+        let a = peer.read("Runtime.evaluate");
+        peer.read("Runtime.evaluate");
+        peer.send(json!({"id":a["id"],"sessionId":"s","result":{}}));
+        // 只交付第一侧，立即断开。后续连接复用页面与会话标识。
+    });
+    let old = attached(&mut hub);
+    let ids = hub
+        .trial_submit(vec![(old.clone(), json!({})); 2], Instant::now() + WAIT)
+        .unwrap();
+    assert!(matches!(hub.next(WAIT).unwrap(),Some(Event::Answer(_,id,Ok(_))) if id==ids[0]));
+    server.join().unwrap();
+    assert!(hub.next(WAIT).is_err());
+    drop(hub);
+    let (mut hub, server) = connect(|peer| {
+        peer.created("same", "page", FIXTURE);
+        peer.attach("same", "s");
+        for _ in 0..2 {
+            let call = peer.read("Runtime.evaluate");
+            assert_eq!(call["params"]["uniqueContextId"], "fresh");
+            peer.send(json!({"id":call["id"],"sessionId":"s","result":{}}));
+        }
+    });
+    let new = attached(&mut hub);
+    let good = (new.clone(), json!({"uniqueContextId":"fresh"}));
+    for invalid in [
+        vec![good.clone(), (old, json!({}))],
+        vec![good.clone(); 11],
+        vec![(new.clone(), json!({"expression":"x".repeat(16384)}))],
+    ] {
+        assert!(hub.trial_submit(invalid, Instant::now() + WAIT).is_err());
+        assert!(hub.pending.is_empty());
+    }
+    for expected in hub
+        .trial_submit(vec![good; 2], Instant::now() + WAIT)
+        .unwrap()
+    {
+        assert!(
+            matches!(hub.next(WAIT).unwrap(),Some(Event::Answer(page,id,Ok(_))) if page==new && id==expected)
+        );
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn cancelled_attach_is_detached_and_pressure_is_explicit() {
     let (tx, rx) = mpsc::channel();
     let (mut hub, server) = connect(move |peer| {

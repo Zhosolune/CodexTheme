@@ -1,5 +1,11 @@
 # 操作记录
 
+## 2026-12-29 21:11 · 新增、修改 · 任务清单双世界续期合批试验
+
+- `apps/theme/src/cdp/hub.rs`、`apps/theme/src/cdp/hub/transport.rs`、`apps/theme/src/service/managed.rs`、`apps/theme/src/service/managed/plan_trial.rs` 在测试构建按最多五窗集中提交双侧续期，逐条独立确认。部分超时轮从发出时计算下次期限，健康窗口续期间距实测从 9.97 秒恢复至 6.05 秒。
+- `apps/theme/src/cdp/hub/tests.rs`、`tests/plan-trial.mjs`、`tests/plan-scaling.mjs` 增加取消、乱序、迟到、批中断连、健康窗保活和多窗采样。`docs/testing.md`、`docs/plans/动态任务清单-第二阶段合批续期验证.md` 记录同场对照。相对串行，1、3、5 窗空闲就绪中位数分别下降 41.8%、77.2%、80.1%。
+- 已测试。ETW 36 段共 718 轮，事件及缓冲丢失为零。超时修正后复跑三窗故障与生命周期、五窗短测、格式、Clippy、Rust、核心、完整 UI、桌面静默及非测试构建检查。未打包，未部署。后续需验证异常等待对外部控制延迟的影响。
+
 ## 2026-12-29 20:46 · 新增、修改 · 回复内任务清单第二阶段试验
 
 - `apps/theme/src/service/managed.rs`、`apps/theme/src/service/managed/plan_trial.rs`、`tests/plan-world.mjs`、`tests/plan-trial.mjs` 新增仅隔离测试启用的预过滤、快照增量、终态和独立续期，核对第一阶段三窗 70 条通知。修正超额拒收时单侧提前淘汰，验证同文档重连、安装回滚、单侧失联、正常退出与冻结恢复。

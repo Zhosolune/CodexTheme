@@ -839,7 +839,10 @@ impl<'a> Driver<'a> {
                 "(()=>{{const s=window[Symbol.for('local.codex.theme.studio.sheet')];return s?.owner==={}&&!!s.panel?.snapshot&&s.renew?.()===true}})()",
                 json!(self.owners.current)
             );
-            for page in session.mounted() {
+            let pages = session.mounted();
+            #[cfg(test)]
+            let (pages, timed_out_at) = session.trial_batches(pages, &script)?;
+            for page in pages {
                 #[cfg(test)]
                 if session.trial_renew(&page, &script) {
                     continue;
@@ -848,7 +851,11 @@ impl<'a> Driver<'a> {
                     session.reset(&page)
                 }
             }
-            self.renew = Instant::now() + Duration::from_secs(6);
+            let renewed = Instant::now();
+            // 试验批次若等满应答期限，健康窗口早已续期，避免在其周期上再叠加超时。
+            #[cfg(test)]
+            let renewed = timed_out_at.unwrap_or(renewed);
+            self.renew = renewed + Duration::from_secs(6);
         }
         if session.changed {
             session.changed = false;

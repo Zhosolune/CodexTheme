@@ -218,6 +218,51 @@ impl Hub {
         )
     }
 
+    /// 仅供隔离试验，先校验整批，再按独立命令 ID 和会话注册同一截止时间。
+    #[cfg(test)]
+    pub(crate) fn trial_submit(
+        &mut self,
+        calls: Vec<(Page, Value)>,
+        deadline: Instant,
+    ) -> Result<Vec<u64>> {
+        if calls.is_empty() || calls.len() > 10 || self.pending.len() + calls.len() > LIMIT {
+            return Err(BUSY.into());
+        }
+        if calls.iter().any(|(page, _)| !self.current(page)) || deadline <= Instant::now() {
+            return Err(STALE.into());
+        }
+        let mut slots = Vec::with_capacity(calls.len());
+        let mut frames = Vec::with_capacity(calls.len());
+        for (page, params) in calls {
+            let id = self.sequence();
+            let live = Arc::new(AtomicBool::new(true));
+            let body = json!({"id":id,"method":"Runtime.evaluate","sessionId":page.session,"params":params});
+            frames.push((body.to_string(), live.clone()));
+            slots.push((
+                id,
+                Pending {
+                    action: Action::Request(page),
+                    deadline,
+                    live,
+                },
+            ));
+        }
+        self.wire.trial_send(frames, deadline)?;
+        let ids = slots.iter().map(|(id, _)| *id).collect();
+        self.pending.extend(slots);
+        Ok(ids)
+    }
+
+    /// 放弃尚未确认的命令，迟到应答沿用 Hub 的未知 ID 丢弃规则。
+    #[cfg(test)]
+    pub(crate) fn trial_cancel(&mut self, ids: &[u64]) {
+        for id in ids {
+            if let Some(slot) = self.pending.remove(id) {
+                slot.cancel();
+            }
+        }
+    }
+
     pub(crate) fn current(&self, page: &Page) -> bool {
         page.connection == self.generation
             && self.pages.get(&page.target) == Some(page)

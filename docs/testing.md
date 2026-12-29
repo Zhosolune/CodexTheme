@@ -88,6 +88,8 @@
 - 依次运行 `node tests/hub-events.mjs`、`node tests/window-latency.mjs` 和 `node tests/font-controls.mjs`。覆盖并发字段合并、写盘失败恢复、100 次双窗操作和两款更纱冷加载期间连续切换、进入安全模式、旧字体撤销。
 - 运行 `node tests/preload.mjs` 核对两种主题各 20 次首帧、同表接管和退出清理。`node tests/card-pilot.mjs` 保留早期最小渲染与共享标记对照。
 - 运行 `node tests/plan-trial.mjs` 在独立无头 Edge 三窗回放第一阶段的匿名事件顺序，检查预过滤、快照、终态、容量、同文档重连、单侧丢续期和失联自清。仅该命令显式启用试验和断连注入。含两次真实的 20 秒期限等待，无需登录，不生成卡片。调度对照见[第二阶段实测](plans/动态任务清单-第二阶段验证.md)。
+- 加 `--batch` 对同一套三窗场景启用合批续期。另跑 `node tests/plan-trial.mjs --batch --faults`，检查同窗逆序、不同窗口分别缺少一侧应答、迟到结果、健康窗口续期和主题通道稳定。故障模式只为该命令开启，切勿用于正常计时。
+- 单服务扩展性用 `node tests/plan-scaling.mjs --mode batch --windows 5 --quick`。窗口数可选 1、3、5，模式可选 `base`（关闭试验）、`serial`（串行）、`batch`（合批）。去掉 `--quick` 后测一段外观页和三段空闲，每段稳定 4 秒再测 120 秒。加 `--sync` 时输出 `READY` 和本次测试服务 PID，等待标准输入 `go` 统一起跑。驱动只输出管道计数与时间戳，内核 ETW 另行启动。对照旧版本时将同一脚本放到对应临时导出的 `tests/`，各用独立构建目录，详见[合批续期验证](plans/动态任务清单-第二阶段合批续期验证.md)。
 - 跨版验证需要先将 v0.5.0 的安装包及更新资源保存在 `dist/v0.5.0/`，再构建当前包。运行 `cargo test --locked -p codex-theme --lib isolated_delivery_upgrade -- --ignored`。临时目录使用实际发行文件，模拟最终注册和验活超时，不启动已安装的服务。
 - 运行 `cargo test --offline --locked -p codex-theme --bin CodexThemeService isolated_store_hub -- --ignored --nocapture` 验证离线 Store。首次核实进程、包身份、监听和文档后，正式挂载和撤销均走 Hub，诊断使用独立只读连接。
 
