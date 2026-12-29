@@ -10,11 +10,11 @@ import {previewUrl} from './frontend-ui.mjs';
 const {values:args}=parseArgs({options:{mode:{type:'string'},windows:{type:'string'},
   quick:{type:'boolean'},sync:{type:'boolean'}}});
 const n=Number(args.windows),mode=args.mode;
-assert.ok([1,3,5].includes(n)&&['base','serial','batch'].includes(mode));
+assert.ok([1,3,5].includes(n)&&['base','serial','batch','async'].includes(mode));
 delete process.env.THEME_TEST_PLAN_FAULT;
 delete process.env.THEME_TEST_PLAN_RECONNECT;
 if(mode==='base')delete process.env.THEME_TEST_PLAN;
-else process.env.THEME_TEST_PLAN=mode==='serial'?'receive':'batch';
+else process.env.THEME_TEST_PLAN=mode==='serial'?'receive':mode;
 
 // 只在区间边界读取原服务的管道计数器。
 function sample(child){

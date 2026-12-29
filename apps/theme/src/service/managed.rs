@@ -184,6 +184,9 @@ impl Session {
                     }
                 }
             }
+            #[cfg(test)]
+            Event::Answer(page, id, result) => self.trial_answer(&page, id, result),
+            #[cfg(not(test))]
             Event::Answer(..) => {}
         }
     }

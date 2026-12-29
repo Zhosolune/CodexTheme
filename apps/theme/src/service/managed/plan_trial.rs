@@ -9,6 +9,13 @@ pub(super) struct Pair {
     isolated: String,
     main: String,
     serial: u64,
+    pending: Option<Confirmations>,
+}
+
+// 每个文档最多一轮，顺序固定为隔离侧、默认侧。期限和会话校验由 Hub 统一负责。
+struct Confirmations {
+    ids: [u64; 2],
+    accepted: [bool; 2],
 }
 
 impl Session {
@@ -57,6 +64,9 @@ impl Session {
 
     pub(super) fn trial_stop(&mut self, page: &Page) {
         if let Some(pair) = self.take_trial(page) {
+            if let Some(wait) = &pair.pending {
+                self.hub.trial_cancel(&wait.ids);
+            }
             self.trial_close(page, &pair);
         }
     }
@@ -68,7 +78,7 @@ impl Session {
         }
         let receive = match std::env::var("THEME_TEST_PLAN").as_deref() {
             Ok("lease") => false,
-            Ok("receive" | "batch") => true,
+            Ok("receive" | "batch" | "async") => true,
             _ => return,
         };
         if fixture_url(&self.hub.host).is_none() {
@@ -90,6 +100,7 @@ impl Session {
             isolated: world.unique.clone(),
             main: main.unique.clone(),
             serial: 0,
+            pending: None,
         };
         // 同文档短断连仅恢复本服务持有的原配对，两侧代次及序号须完全一致。
         let probe = format!("window.__themePlanTrial?.resume({})", json!(owner));
@@ -132,22 +143,30 @@ impl Session {
         pages: Vec<Page>,
         theme: &str,
     ) -> Result<(Vec<Page>, Option<Instant>)> {
-        if std::env::var("THEME_TEST_PLAN").as_deref() != Ok("batch") {
-            return Ok((pages, None));
-        }
+        let asynchronous = match std::env::var("THEME_TEST_PLAN").as_deref() {
+            Ok("batch") => false,
+            Ok("async") => true,
+            _ => return Ok((pages, None)),
+        };
         let mut ordinary = Vec::new();
         let mut timed_out_at = None;
         for group in pages.chunks(5) {
             let mut pairs = Vec::new();
             for page in group {
                 if let Some(pair) = self.take_trial(page) {
+                    // 异常长暂停后不得覆盖尚未完成的旧轮次，先撤销旧代次。
+                    if pair.pending.is_some() {
+                        self.abandon_trial(page, &pair);
+                        ordinary.push(page.clone());
+                        continue;
+                    }
                     pairs.push((page, pair));
                 } else {
                     ordinary.push(page.clone());
                 }
             }
             if !pairs.is_empty()
-                && let Some(sent) = self.renew_group(pairs, theme)?
+                && let Some(sent) = self.renew_group(pairs, theme, asynchronous)?
             {
                 timed_out_at.get_or_insert(sent);
             }
@@ -160,6 +179,7 @@ impl Session {
         &mut self,
         mut pairs: Vec<(&Page, Pair)>,
         theme: &str,
+        asynchronous: bool,
     ) -> Result<Option<Instant>> {
         let faults = std::env::var_os("THEME_TEST_PLAN_FAULT").is_some();
         let mut calls = Vec::with_capacity(pairs.len() * 2);
@@ -188,6 +208,17 @@ impl Session {
         let sent = Instant::now();
         let end = sent + Duration::from_secs(4);
         let ids = self.hub.trial_submit(calls, end)?;
+        if asynchronous {
+            // 入队期间不驱动路由。返回主循环前将两个 ID 绑定到原文档，等待普通 Answer。
+            for ((page, mut pair), ids) in pairs.into_iter().zip(ids.as_chunks::<2>().0) {
+                pair.pending = Some(Confirmations {
+                    ids: *ids,
+                    accepted: [false; 2],
+                });
+                self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
+            }
+            return Ok(None);
+        }
         let mut answers = vec![None; ids.len()];
         while Instant::now() < end
             && answers
@@ -235,13 +266,7 @@ impl Session {
                 self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
             } else {
                 // 单侧超时仅撤销本窗清单，不为其追加同步等待。只有主题明确失效才重挂。
-                for ctx in [&pair.main, &pair.isolated] {
-                    let stop = format!("window.__themePlanTrial?.stop('{}')", pair.epoch);
-                    stops.push((
-                        page.clone(),
-                        json!({"expression":stop,"uniqueContextId":ctx,"returnByValue":true}),
-                    ));
-                }
+                stops.extend(Self::stop_calls(page, &pair));
                 if isolated[0] == false {
                     self.reset(page);
                 }
@@ -254,6 +279,68 @@ impl Session {
                 .trial_submit(stops, Instant::now() + Duration::from_secs(4));
         }
         Ok(expired.then_some(sent))
+    }
+
+    fn stop_calls(page: &Page, pair: &Pair) -> [(Page, Value); 2] {
+        let stop = format!("window.__themePlanTrial?.stop('{}')", pair.epoch);
+        [&pair.main, &pair.isolated].map(|ctx| {
+            (
+                page.clone(),
+                json!({"expression":stop,"uniqueContextId":ctx,"returnByValue":true}),
+            )
+        })
+    }
+
+    // 不在事件处理栈中同步调用页面，避免再次等待失效侧和递归处理应答。
+    fn abandon_trial(&mut self, page: &Page, pair: &Pair) {
+        if let Some(wait) = &pair.pending {
+            self.hub.trial_cancel(&wait.ids);
+        }
+        if self.hub.current(page) {
+            let _ = self.hub.trial_submit(
+                Self::stop_calls(page, pair).into(),
+                Instant::now() + Duration::from_secs(4),
+            );
+        }
+    }
+
+    /// 普通驱动和嵌套同步调用都可能先读到确认。只消费原页面、原配对的在途 ID。
+    pub(super) fn trial_answer(&mut self, page: &Page, id: u64, result: Result<Value>) {
+        let Some(pair) = self.docs.get(&page.target).and_then(|d| d.trial.as_ref()) else {
+            return;
+        };
+        let Some(side) = pair
+            .pending
+            .as_ref()
+            .and_then(|p| p.ids.iter().position(|&i| i == id))
+        else {
+            return;
+        };
+        let current = self.trial_current(page, pair);
+        let Some(mut pair) = self.take_trial(page) else {
+            return;
+        };
+        let value = result
+            .map(|mut r| r["result"]["value"].take())
+            .unwrap_or_default();
+        let ok = if side == 0 {
+            value[0] == true && value[1] == true
+        } else {
+            value == true
+        };
+        if !current || !ok {
+            self.abandon_trial(page, &pair);
+            if current && side == 0 && value[0] == false {
+                self.reset(page);
+            }
+            return;
+        }
+        let wait = pair.pending.as_mut().unwrap();
+        wait.accepted[side] = true;
+        if wait.accepted == [true, true] {
+            pair.pending = None
+        }
+        self.docs.get_mut(&page.target).unwrap().trial = Some(pair);
     }
 
     // 隔离侧搭乘原有续期。独立获取两侧确认，试验故障不触发主题重挂。

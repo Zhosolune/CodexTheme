@@ -337,7 +337,7 @@ async function faults([a,b,c],client){
 }
 
 const inject=process.argv.includes('--faults');
-process.env.THEME_TEST_PLAN=process.argv.includes('--batch')||inject?'batch':'receive';
+process.env.THEME_TEST_PLAN=process.argv.includes('--async')?'async':process.argv.includes('--batch')||inject?'batch':'receive';
 if(inject)process.env.THEME_TEST_PLAN_FAULT='1';
 else delete process.env.THEME_TEST_PLAN_FAULT;
 process.env.THEME_TEST_PLAN_RECONNECT='1';

@@ -1,5 +1,11 @@
 # 操作记录
 
+## 2026-12-29 21:33 · 新增、修改 · 任务清单异常控制延迟专项
+
+- `apps/theme/src/service/managed.rs`、`apps/theme/src/service/managed/plan_trial.rs` 在独立测试构建中复用 Hub 应答与到期事件，按当前文档管理双侧确认和撤销。保留合批发送、6 秒续期、20 秒失联自清与同步对照。
+- `tests/plan-control.mjs`、`tests/plan-trial.mjs`、`tests/plan-scaling.mjs` 覆盖挂起单侧应答期间的停服、外部开关、安全模式、关闭、重载和销毁。`docs/testing.md`、`docs/plans/动态任务清单-第二阶段异常控制延迟验证.md` 记录 42 项主对照、6 项互换窗口补测和 24 段正常调度。挂起约 1.5 秒后触发停服，实测同步 2,505.53 ms，异步 13.15 ms。
+- 已测试。ETW 事件及缓冲丢失为零，480 轮均完成配对。三窗故障与生命周期、格式、Clippy、工作区 Rust、核心、性能、完整 UI、桌面静默、非测试目标标记检查均通过。仅模拟续期应答延后，渲染进程真正卡死时的同步清理耗时未测。
+
 ## 2026-12-29 21:11 · 新增、修改 · 任务清单双世界续期合批试验
 
 - `apps/theme/src/cdp/hub.rs`、`apps/theme/src/cdp/hub/transport.rs`、`apps/theme/src/service/managed.rs`、`apps/theme/src/service/managed/plan_trial.rs` 在测试构建按最多五窗集中提交双侧续期，逐条独立确认。部分超时轮从发出时计算下次期限，健康窗口续期间距实测从 9.97 秒恢复至 6.05 秒。
