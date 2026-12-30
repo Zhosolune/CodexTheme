@@ -28,6 +28,15 @@ enum Page {
     Removed,
 }
 
+impl Page {
+    fn back(self) -> Self {
+        match self {
+            Self::Confirm(Action::Link(false)) => Self::Settings,
+            _ => Self::Home,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Go(Page),
@@ -194,7 +203,7 @@ impl Model {
             self.error = true;
             self.message = reason;
             if matches!(self.page, Page::Confirm(_)) {
-                self.page = Page::Home;
+                self.page = self.page.back();
             }
             return;
         }

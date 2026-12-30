@@ -1,7 +1,7 @@
 //! 原生消息循环和双缓冲绘制。窗口过程只读取不可变场景，所有状态变更回到外层消息循环。
 use super::{
     Event, Model, Page, Report, Result, Snapshot,
-    view::{self, Area, Button, Layout, Scene, Style},
+    view::{self, Area, Button, Layout, Scene},
 };
 use std::{
     cell::RefCell,
@@ -15,7 +15,9 @@ use windows_sys::{
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{DRAWITEMSTRUCT, EM_SETMARGINS, EM_SETSEL, ODS_FOCUS, ODS_SELECTED},
+            Controls::{
+                DRAWITEMSTRUCT, EM_SETMARGINS, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+            },
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -127,7 +129,7 @@ impl Painter {
         self.draw(Area(0, 0, view::WIDTH, view::HEIGHT), |canvas| {
             canvas.scene(scene)
         });
-        // 原生图标与焦点框在 EndDraw 之后叠加，避免被缓冲区覆盖。
+        // 原生图标在 EndDraw 之后叠加，避免被缓冲区覆盖。
         for part in &scene.parts {
             if let view::Part::Logo(area) = part {
                 let r = rect(*area, self.dpi);
@@ -159,16 +161,8 @@ impl Painter {
             }
         }
     }
-    fn button(&self, b: &Button, pressed: bool, focus: bool, hover: bool) {
-        self.draw(b.rect, |canvas| canvas.button(b, pressed, focus, hover));
-        let Area(_, _, width, height) = b.rect;
-        if focus {
-            let r = rect(Area(4, 4, width - 8, height - 8), self.dpi);
-            // SAFETY: 焦点矩形在当前按钮绘图区域内。
-            unsafe {
-                DrawFocusRect(self.dc, &r);
-            }
-        }
+    fn button(&self, b: &Button, state: u32, hover: bool) {
+        self.draw(b.rect, |canvas| canvas.button(b, state, hover));
     }
 }
 
@@ -241,6 +235,7 @@ impl Canvas<'_> {
             | match layout {
                 Layout::Center | Layout::Icon => DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 Layout::Title | Layout::Left => DT_SINGLELINE | DT_VCENTER,
+                Layout::Right => DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
                 Layout::Block => DT_WORDBREAK,
             };
         let text = wide(text);
@@ -271,53 +266,70 @@ impl Canvas<'_> {
         }
         Ok(())
     }
-    fn button(
-        &self,
-        b: &Button,
-        pressed: bool,
-        focus: bool,
-        hover: bool,
-    ) -> windows_api::core::Result<()> {
+    fn button(&self, b: &Button, state: u32, hover: bool) -> windows_api::core::Result<()> {
         use view::*;
-        let Area(x, _, width, height) = b.rect;
+        let Area(_, _, width, height) = b.rect;
         let whole = Area(0, 0, width, height);
-        let nav = x < 192;
+        let nav = matches!(b.style, Style::Nav | Style::Selected);
+        let disabled = state & ODS_DISABLED != 0;
+        let focus = !disabled && state & ODS_FOCUS != 0;
+        let pressed = !disabled && state & ODS_SELECTED != 0;
+        let hover = !disabled && hover;
         self.fill(whole, if nav { RAIL } else { PAPER }, 0);
         let (bg, fg) = match b.style {
+            _ if disabled => (RAIL, MUTED),
+            Style::Primary if pressed => (0x30398e, PAPER),
+            Style::Destructive if pressed => (0x81212e, PAPER),
+            _ if pressed => (0xdce2fb, INK),
             Style::Selected => (PALE, ACCENT),
             Style::Nav if hover => (0xe8ebf6, INK),
             Style::Nav => (RAIL, MUTED),
-            Style::Primary => (if hover { 0x4233b8 } else { ACCENT }, PAPER),
+            Style::Primary => (if hover { 0x3742ad } else { ACCENT }, PAPER),
             Style::Destructive => (if hover { 0x992535 } else { DANGER }, PAPER),
-            Style::Switch(true) => (0xe1f5ef, 0x006d59),
-            Style::Switch(false) => (RAIL, MUTED),
-            Style::Secondary => (if hover { RAIL } else { PAPER }, INK),
+            Style::Switch { .. } | Style::Secondary => (if hover { SURFACE } else { PAPER }, INK),
         };
-        self.fill(
-            whole,
-            if focus {
+        let inset = |pad| Area(pad, pad, width - 2 * pad, height - 2 * pad);
+        if focus {
+            self.fill(whole, ACCENT, 9);
+            self.fill(inset(2), PAPER, 7);
+            self.fill(inset(4), bg, 5);
+        } else if b.style == Style::Secondary && !disabled {
+            self.fill(whole, if hover { MUTED } else { OUTLINE }, 8);
+            self.fill(inset(1), bg, 7);
+        } else {
+            self.fill(whole, bg, 8);
+        }
+        if let Style::Switch { on: value, note } = b.style {
+            self.label(
+                Area(8, 0, 28, height),
+                &b.glyph.to_string(),
+                20,
+                MUTED,
+                Layout::Icon,
+            )?;
+            self.label(Area(52, 20, 400, 26), &b.caption, 16, fg, Layout::Left)?;
+            self.label(Area(52, 50, 400, 24), note, 14, MUTED, Layout::Left)?;
+            self.label(
+                Area(456, 0, 58, height),
+                on(value),
+                13,
+                MUTED,
+                Layout::Center,
+            )?;
+            let track = if disabled {
+                OUTLINE
+            } else if value {
                 ACCENT
-            } else if b.style == Style::Secondary {
-                LINE
             } else {
-                bg
-            },
-            9,
-        );
-        let pad = if focus { 2 } else { 1 };
-        self.fill(
-            Area(pad, pad, width - 2 * pad, height - 2 * pad),
-            if pressed {
-                if fg == PAPER { 0x332789 } else { 0xd9dbf7 }
+                MUTED
+            };
+            self.fill(Area(526, 37, 40, 22), track, 11);
+            if value {
+                self.fill(Area(547, 40, 16, 16), PAPER, 8);
             } else {
-                bg
-            },
-            8,
-        );
-        if let Style::Switch(on) = b.style {
-            self.fill(Area(9, 12, 30, 16), if on { 0x03876f } else { 0x8390a5 }, 8);
-            self.fill(Area(if on { 25 } else { 11 }, 14, 12, 12), PAPER, 6);
-            self.label(Area(42, 0, 56, height), &b.caption, 13, fg, Layout::Center)?;
+                self.fill(Area(527, 38, 38, 20), bg, 10);
+                self.fill(Area(530, 41, 14, 14), track, 7);
+            }
         } else if nav {
             self.label(
                 Area(13, 0, 25, height),
@@ -399,12 +411,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             dc: item.hDC,
                             dpi: *dpi,
                         }
-                        .button(
-                            b,
-                            item.itemState & ODS_SELECTED != 0,
-                            item.itemState & ODS_FOCUS != 0,
-                            hover,
-                        );
+                        .button(b, item.itemState, hover);
                     }
                 });
                 return 1;
@@ -415,8 +422,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CTLCOLORSTATIC => {
                 let dc = wp as HDC;
                 SetTextColor(dc, color(view::INK));
-                SetBkColor(dc, color(view::RAIL));
-                SetDCBrushColor(dc, color(view::RAIL));
+                SetBkColor(dc, color(view::SURFACE));
+                SetDCBrushColor(dc, color(view::SURFACE));
                 return GetStockObject(DC_BRUSH) as _;
             }
             WM_DPICHANGED if lp != 0 => {
@@ -500,6 +507,7 @@ struct Window {
     controls: Vec<HWND>,
     face: HFONT,
     hover: HWND,
+    setting_focus: Option<usize>,
 }
 impl Window {
     fn create(title: &str) -> Result<Self> {
@@ -539,6 +547,7 @@ impl Window {
                 controls: vec![],
                 face: ptr::null_mut(),
                 hover: ptr::null_mut(),
+                setting_focus: None,
             })
         }
     }
@@ -593,28 +602,39 @@ impl Window {
         // SAFETY: 重建控件时暂停重绘，避免页面切换过程中出现半绘制帧。
         unsafe {
             let active = GetFocus();
-            let prior = if self.controls.contains(&active) {
+            let mut prior = if self.controls.contains(&active) {
                 GetDlgCtrlID(active) as usize
             } else {
                 0
             };
+            // 设置保存和二次确认都会重建控件。返回后将焦点交还原设置行。
+            if !matches!(
+                m.page,
+                Page::Settings | Page::Confirm(super::Action::Link(false))
+            ) {
+                self.setting_focus = None;
+            } else if let Some(index) = prior.checked_sub(FIRST)
+                && FRAME.with_borrow(|(old, _)| {
+                    old.buttons
+                        .get(index)
+                        .is_some_and(|b| matches!(b.style, view::Style::Switch { .. }))
+                })
+            {
+                self.setting_focus = Some(prior);
+            }
+            if !locked
+                && m.page == Page::Settings
+                && let Some(id) = self.setting_focus.take()
+            {
+                prior = id;
+            }
             let visible = IsWindowVisible(self.hwnd) != 0;
             if visible {
                 SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
             }
             self.clear();
             for (idx, b) in scene.buttons.iter().enumerate() {
-                let caption = if matches!(b.style, Style::Switch(_)) {
-                    let name = match b.event {
-                        Event::Run(super::Action::Login(_)) => "登录自动启动",
-                        Event::Run(super::Action::Safe(_)) => "安全模式",
-                        _ => "原版图标联动",
-                    };
-                    format!("{name}，{}", b.caption)
-                } else {
-                    b.caption.clone()
-                };
-                let child = self.control(b.rect, FIRST + idx, &caption, false)?;
+                let child = self.control(b.rect, FIRST + idx, &b.accessible_name(), false)?;
                 if locked {
                     EnableWindow(child, 0);
                 }
@@ -784,7 +804,7 @@ pub(super) fn run(mut m: Model) -> Result<()> {
                     if matches!(m.page, Page::Home | Page::Removed | Page::Welcome) {
                         break;
                     }
-                    m.page = Page::Home;
+                    m.page = m.page.back();
                     m.message.clear();
                     win.draw(&m)?;
                 }

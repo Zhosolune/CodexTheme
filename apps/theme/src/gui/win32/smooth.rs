@@ -171,6 +171,8 @@ impl Renderer {
             }
             if matches!(layout, Layout::Center | Layout::Icon) {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            } else if matches!(layout, Layout::Right) {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             }
             if !matches!(layout, Layout::Icon) {
                 let ellipsis = self.fonts.CreateEllipsisTrimmingSign(&format)?;

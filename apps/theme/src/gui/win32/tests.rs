@@ -69,7 +69,15 @@ fn render(model: &Model, dpi: i32) -> Vec<u8> {
             }
             assert!(r.right - r.left > px(b.caption.chars().count() as i32 * 14, dpi));
             SetViewportOrgEx(dc, r.left, r.top, ptr::null_mut());
-            p.button(b, false, false, false);
+            p.button(
+                b,
+                if model.busy.is_some() {
+                    ODS_DISABLED
+                } else {
+                    0
+                },
+                false,
+            );
         }
         GdiFlush();
         let data =
@@ -94,17 +102,17 @@ fn smooth_edges_at_each_dpi() {
             })
         };
         // 圆点和主按钮左上角应有覆盖率介于前景与背景之间的像素。
-        for area in [Area(248, 143, 12, 12), Area(224, 279, 9, 9)] {
+        for area in [Area(250, 134, 10, 10), Area(224, 272, 8, 8)] {
             let blended = region(area)
-                .filter(|&i| (90..220).contains(&pixels[i + 2]))
+                .filter(|&i| (90..200).contains(&pixels[i + 2]))
                 .count();
             assert!(blended >= 3, "{dpi} {area:?} 过渡像素 {blended}");
         }
         // 深蓝文字和图标在浅色背景上，灰度抗锯齿不会产生红色溢边。
         for area in [
-            Area(224, 28, 560, 39),
-            Area(224, 71, 560, 24),
-            Area(27, 105, 25, 43),
+            Area(224, 24, 560, 38),
+            Area(224, 64, 560, 24),
+            Area(25, 104, 25, 44),
         ] {
             let mut ink = 0;
             let mut blended = 0;
@@ -155,7 +163,7 @@ fn headless_pages_and_dpi() {
                         .as_chunks::<4>()
                         .0
                         .iter()
-                        .any(|p| p[..3] == [251, 245, 243]),
+                        .any(|p| p[..3] == view::RAIL.to_le_bytes()[..3]),
                     "{page:?} {dpi}"
                 );
                 assert!(
@@ -172,6 +180,72 @@ fn headless_pages_and_dpi() {
             }
         }
     }
+}
+
+#[test]
+fn settings_rows_keep_names_actions_and_positions() {
+    let mut win = Window::create("Codex Theme 设置行测试").unwrap();
+    let mut m = sample(true);
+    m.page = Page::Settings;
+    win.draw(&m).unwrap();
+    let scene = Scene::build(&m);
+    for (caption, expected) in [
+        ("登录自动启动，已开启", Event::Run(Action::Login(false))),
+        (
+            "原版图标联动，已开启",
+            Event::Go(Page::Confirm(Action::Link(false))),
+        ),
+        ("安全模式，已关闭", Event::Run(Action::Safe(true))),
+    ] {
+        let idx = scene
+            .buttons
+            .iter()
+            .position(|b| b.accessible_name() == caption)
+            .unwrap();
+        let child = win.controls[idx];
+        let mut name = [0; 64];
+        let mut bounds = RECT::default();
+        // SAFETY: 只读取隐藏窗口的原生按钮，不提交设置变更。
+        unsafe {
+            let n = GetWindowTextW(child, name.as_mut_ptr(), name.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&name[..n as usize]), caption);
+            assert_ne!(GetClientRect(child, &mut bounds), 0);
+        }
+        assert!(bounds.right >= px(560, win.dpi) && bounds.bottom >= px(94, win.dpi));
+        assert_eq!(win.event(FIRST + idx, child as LPARAM), Some(expected));
+    }
+    m.busy = Some(Event::Run(Action::Login(false)));
+    win.draw(&m).unwrap();
+    let busy = Scene::build(&m);
+    assert_eq!(busy.buttons.len(), scene.buttons.len());
+    for (idx, b) in busy.buttons.iter().enumerate() {
+        let before = rect(scene.buttons[idx].rect, win.dpi);
+        let after = rect(b.rect, win.dpi);
+        assert_eq!(
+            (before.left, before.top, before.right, before.bottom),
+            (after.left, after.top, after.right, after.bottom)
+        );
+        // SAFETY: 控件仍归本测试窗口所有。
+        assert_eq!(unsafe { IsWindowEnabled(win.controls[idx]) }, 0);
+    }
+    m.busy = None;
+    m.page = Page::Confirm(Action::Link(false));
+    let confirm = Scene::build(&m);
+    assert_eq!(m.page.back(), Page::Settings);
+    assert_eq!(
+        confirm
+            .buttons
+            .iter()
+            .find(|b| b.caption == "取消")
+            .unwrap()
+            .event,
+        Event::Go(Page::Settings)
+    );
+    assert_eq!(
+        confirm.buttons.last().unwrap().event,
+        Event::Run(Action::Link(false))
+    );
+    assert_eq!(Page::Confirm(Action::Stop).back(), Page::Home);
 }
 
 #[test]
@@ -238,10 +312,18 @@ fn render_previews() {
     for (name, installed, page, dpi) in [
         ("install", false, Page::Home, 96),
         ("manage", true, Page::Home, 96),
+        ("manager", true, Page::Home, 96),
+        ("settings", true, Page::Settings, 96),
         ("settings-125", true, Page::Settings, 120),
+        ("confirm", true, Page::Confirm(Action::Stop), 96),
+        ("welcome", true, Page::Welcome, 96),
     ] {
         let mut model = sample(installed);
         model.page = page;
+        if name == "manager" {
+            model.payload = None;
+            model.snapshot.backup = false;
+        }
         let pixels = render(&model, dpi);
         let mut f = std::fs::File::create_new(dir.join(format!("{name}.bmp"))).unwrap();
         f.write_all(b"BM").unwrap();
