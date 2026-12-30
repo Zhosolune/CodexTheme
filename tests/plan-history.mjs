@@ -266,7 +266,7 @@ await withHost(isolated,async host=>{
   await page.getByText(/待确认/).waitFor({timeout:3000});
   await card(page,'待确认',false);
   await fixture(page,'a','5');
-  await page.locator('[data-plan-card] button').filter({hasText:'中断'}).waitFor({timeout:3000});
+  await page.getByRole('button',{name:/任务清单，中断/}).waitFor({timeout:3000});
   await card(page,'中断',false);
   assert.deepEqual([link.metrics.reads,link.metrics.events,link.metrics.batches],[3,0,0]);
   // 重启后有时只收到终态，仍要保留已恢复的最后一份计划。

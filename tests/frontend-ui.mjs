@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {presets,stylesheet} from '../packages/theme-core/theme.mjs';
+import {luminance,presets,stylesheet} from '../packages/theme-core/theme.mjs';
 import {checkAdjacentBlocks,checkEmoji,checkFileIcons,checkMarkdown} from './layout.mjs';
 
 export const previewUrl=new URL('./fixtures/client.html',import.meta.url).href;
@@ -224,8 +224,74 @@ async function checkSidebarUpdate(page){
   }
 }
 
+// 目录和浮层不在同一个子树。模拟宿主用变量绘制刻度、预览边线和书签，保留其他提示框作对照。
+async function checkMessageNavigation(page){
+  await page.setContent(`<style>
+    :root{--color-codex-description:#686868;--color-surface-elevated-secondary:white;--color-text-tertiary:#999}
+    nav span,.summary,.text-codex-description{color:var(--color-codex-description)}
+    nav span::after{content:"";background-color:currentColor}
+    nav button:is([aria-current=true],:hover,:focus-visible,[data-scrub-target]) span{color:var(--color-text)}
+    .preview{background:var(--color-surface-elevated-secondary);color:var(--color-text);border:1px solid var(--color-border);border-radius:12px}
+    .preview button{color:var(--color-text-tertiary)}
+    .preview button[aria-pressed=true]{color:var(--color-text);background:var(--color-background-secondary-ghost-hover)}
+  </style>
+  <nav data-thread-user-message-navigation-rail-list>
+    <button><span>普通</span></button><button aria-current="true"><span>当前</span></button>
+    <button data-scrub-target><span>拖动</span></button><button><span data-bookmarked>书签</span></button>
+  </nav>
+  <div role="dialog" data-slot="popover-content" aria-labelledby="turn-marker">
+    <div class="preview" data-thread-user-message-navigation-tooltip-preview>
+      <div>问题 <button aria-pressed="false">收藏</button></div>
+      <div class="summary" data-markdown-text-style="small">回复</div><div class="text-codex-description">附件</div>
+    </div>
+  </div>
+  <div role="tooltip" class="text-codex-description">其他提示</div>`);
+  const card=page.locator('.preview'),bookmark=card.locator('button'),wrapper=page.locator('[data-slot]');
+  const skin=await page.addStyleTag({content:'/* 导航主题 */'});
+  const apply=(theme,panel)=>skin.evaluate((el,css)=>el.textContent=css,stylesheet({css:'',...theme},{panel}));
+  const color=el=>el.evaluate(node=>getComputedStyle(node).color);
+  const rgb=hex=>'rgb('+hex.slice(1).match(/../g).map(v=>parseInt(v,16)).join(', ')+')';
+  const snapshot=()=>page.evaluate(()=>{
+    const read=(s,pseudo)=>getComputedStyle(document.querySelector(s),pseudo);
+    const card=read('.preview');
+    return [read('nav span').color,read('[aria-current] span').color,read('[data-scrub-target] span').color,
+      read('[data-bookmarked]','::after').backgroundColor,read('[data-slot]').backgroundColor,card.backgroundColor,
+      card.color,card.borderColor,card.borderRadius,read('.summary').color,read('.preview .text-codex-description').color,
+      read('.preview button').color,read('body > .text-codex-description').color];
+  });
+  const baseline=await snapshot();
+  for(const p of presets){
+    const {muted,accent,menu,menuText,line}=p.colors;
+    await apply(p,true);
+    const values=await snapshot(),description=values[9];
+    const ink='#'+description.match(/\d+/g).map(v=>Number(v).toString(16).padStart(2,'0')).join('');
+    const ratio=hex=>(luminance(hex)+.05)/(luminance(menu)+.05);
+    assert.ok(Math.max(ratio(ink),1/ratio(ink))>=4.5,p.name+' 预览摘要对比度');
+    if(Math.max(ratio(muted),1/ratio(muted))>=4.5)assert.equal(description,rgb(muted),p.name);
+    assert.deepEqual(values,[rgb(muted),rgb(accent),rgb(accent),rgb(accent),'rgba(0, 0, 0, 0)',rgb(menu),
+      rgb(menuText),rgb(line),'12px',description,description,description,baseline.at(-1)],p.name);
+    await bookmark.evaluate(el=>el.setAttribute('aria-pressed','true'));
+    assert.equal(await color(bookmark),rgb(accent),p.name);
+    await bookmark.evaluate(el=>el.setAttribute('aria-pressed','false'));
+  }
+  await wrapper.evaluate(el=>el.setAttribute('role','tooltip'));
+  await apply({...presets[0],appearance:{menu:{radius:6}}},false);
+  assert.equal(await card.evaluate(el=>getComputedStyle(el).borderRadius),'6px');
+  await bookmark.hover();
+  assert.equal(await color(bookmark),rgb(presets[0].colors.accent));
+  await page.mouse.move(0,0);
+  await page.keyboard.press('Tab');
+  assert.equal(await color(page.locator('nav span').first()),rgb(presets[0].colors.accent));
+  await page.locator('nav button').first().blur();
+  await apply({partial:true,colors:{chat:'#112233'}},true);
+  assert.deepEqual(await snapshot(),baseline);
+  await skin.evaluate(el=>el.remove());
+  assert.deepEqual(await snapshot(),baseline);
+}
+
 /** 使用空白文档测试 Markdown 和工具栏遮挡，无需工作室或原生服务。 */
 export async function testLayout(page){
+  await checkMessageNavigation(page);
   await checkSidebarUpdate(page);
   await checkMarkdown(page);
   await checkReplyLayout(page);

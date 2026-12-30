@@ -308,7 +308,10 @@ function composerSelectors(chrome){
   const input=':is(.composer-surface-chrome, [data-home-feed-composer] [data-composer-body], [data-composer-surface-variant]:not([data-home-feed-composer] *):not('+chrome+'))';
   return {input,send:':is([data-composer-trailing-controls],'+input+') .bg-composer-primary:not([data-composer-voice-start])'};
 }
-const popup=':is([role="menu"],[role="listbox"],[role="dialog"],[role="alertdialog"],dialog[open])';
+// 消息目录预览可由 tooltip 或带书签的 dialog 定位。只给内层卡片绘制菜单，避免外层底色露出方角。
+const navigationPreview='[data-thread-user-message-navigation-tooltip-preview]';
+const dialog='[role="dialog"]:not(:where([data-slot="popover-content"][aria-labelledby$="-marker"]))';
+const popup=`:is([role="menu"],[role="listbox"],${dialog},[role="alertdialog"],dialog[open],${navigationPreview})`;
 const flatSide='html[data-codex-window-type="electron"] [data-app-shell-frame][data-app-shell-page-surface="true"] [data-sidebar-navigation-root]';
 const shell='[data-app-shell-frame][data-app-shell-application-menu-bar="true"]';
 const docked=shell+'[data-app-shell-responsive-sidebar="false"][data-app-shell-sidebar-open="true"]';
@@ -722,6 +725,17 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send},par
   rule(popup+', [role="dialog"] .unified-search-surface',
     paint('menu','--menu-background-color --color-surface-elevated --color-surface-elevated-secondary background-color')+
     paint('menuText','--color-text --color-text-emphasis color')+paint('line','border-color'));
+  // 刻度由宿主根据当前项、鼠标和键盘状态切换变量，保持原有透明度和伸缩动画。
+  const rail='[data-thread-user-message-navigation-rail-list]';
+  rule(rail,paint('muted','--color-codex-description')+paint('accent','--color-text'));
+  rule(rail+' [data-bookmarked]::after',paint('accent','background-color'));
+  // 摘要的底色取自菜单，可能比正文区更暗或更亮。仅在完整主题的预览内补偿对比度。
+  const description=partial?c.muted:readable(c.muted,c.menu);
+  rule(navigationPreview,
+    (description?set('--color-codex-description',description)+set('--color-text-tertiary',description):'')+
+    paint('line','--color-border')+paint('hover','--color-background-secondary-ghost-hover'));
+  rule(':where('+navigationPreview+' button[aria-pressed]:is([aria-pressed="true"],:enabled:hover,:focus-visible))',
+    paint('accent','color'));
 
   // 顶部菜单和侧栏共用底色，标题左上角只随对话区圆角的显式设置改变。
   const opacity=appearance.side?.opacity??100;

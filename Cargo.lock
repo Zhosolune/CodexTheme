@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "codex-theme"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "base64",
  "embed-resource",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "theme-core"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "base64",
  "png",

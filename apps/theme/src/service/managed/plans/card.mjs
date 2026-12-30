@@ -1,4 +1,4 @@
-/** 在唯一匹配的轮次首条用户消息下渲染清单，按文档和回复保留交互状态。 */
+/** 运行时跟随首条用户消息，结束后跟随同一轮的用时入口。按文档和回复保留交互状态。 */
 export function planCards(states,alive,nativeRoot=null,inspect=null){
   const native=!!nativeRoot;
   const scope=native?document:document.querySelector('[data-plan-fixture]');
@@ -6,8 +6,10 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   if(native&&nativeRoot!==document&&!nativeRoot.matches('[data-app-action-timeline-scroll]'))throw Error('原生时间线不匹配');
   const sheet=document.createElement('style');
   sheet.textContent=`
-    [data-plan-card]{
+    [data-plan-card],[data-plan-archive-toggle]{
       --plan-accent:var(--studio-accent,var(--app-color-background-accent,AccentColor));
+    }
+    [data-plan-card]{
       --plan-line:color-mix(in srgb,currentColor 13%,transparent);
       color:var(--studio-text,inherit);font:inherit;font-size:14px;line-height:1.55;
       border:1px solid var(--plan-line);border-radius:13px;min-width:0;max-width:100%;
@@ -18,12 +20,12 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       text-align:left;font:inherit;font-size:13px;color:inherit;cursor:pointer;
       border:0;border-radius:12px;background:none;min-width:0;
     }
-    [data-plan-card] > button:hover{background:color-mix(in srgb,currentColor 5%,transparent)}
-    [data-plan-card] > button:focus-visible{outline:2px solid var(--plan-accent);outline-offset:2px}
-    [data-plan-card] [data-plan-icon]{display:block;flex:none;width:16px;height:16px;fill:none;stroke:currentColor;
+    :is([data-plan-card] > button,[data-plan-archive-toggle]):hover{background:color-mix(in srgb,currentColor 5%,transparent)}
+    :is([data-plan-card] > button,[data-plan-archive-toggle]):focus-visible{outline:2px solid var(--plan-accent);outline-offset:2px}
+    :is([data-plan-card],[data-plan-archive-toggle]) [data-plan-icon]{display:block;flex:none;width:16px;height:16px;fill:none;stroke:currentColor;
       stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
     [data-plan-card] > button [data-plan-icon]{opacity:.8;margin-right:-3px}
-    [data-plan-card] > button[aria-expanded="false"] [data-plan-icon]{transform:rotate(-90deg)}
+    :is([data-plan-card] > button,[data-plan-archive-toggle])[aria-expanded="false"] [data-plan-icon]{transform:rotate(-90deg)}
     [data-plan-card] > button b{font-weight:600;flex:0 1 auto;min-width:min(4em,100%)}
     [data-plan-card] > button small{font:inherit;opacity:.78;font-variant-numeric:tabular-nums;white-space:nowrap}
     [data-plan-card] > button span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;opacity:.75;min-width:0;flex:0 1 auto}
@@ -31,7 +33,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     [data-plan-card] > button i{height:4px;border-radius:4px;margin-left:auto;flex:0 1 68px;min-width:0;
       background:linear-gradient(to right,var(--plan-accent) var(--plan-done),var(--plan-line) var(--plan-done))}
     [data-plan-card] > ol{list-style:none;margin:0 13px;padding:8px 0 10px;border-top:1px solid var(--plan-line)}
-    [data-plan-card] > ol[hidden]{display:none!important}
+    [data-plan-card][hidden],[data-plan-card] > ol[hidden]{display:none!important}
     [data-plan-card] > ol > li{display:flex;gap:9px;align-items:flex-start;padding:3px 0;margin:0;white-space:pre-wrap}
     [data-plan-card] > ol [data-plan-icon]{margin-top:calc(.5lh - 8px)}
     [data-plan-card] [data-state="completed"]{opacity:.72}
@@ -42,7 +44,20 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     @media (prefers-reduced-motion:no-preference){
       [data-plan-card][data-end=""] [data-plan-icon="inProgress"]{animation:codex-theme-plan-spin 1s linear infinite}
     }
-    [data-plan-card][data-end="failed"] b{color:color-mix(in srgb,currentColor 35%,#ec625b)}
+    [data-plan-card][data-plan-archived]{border:0;background:none}
+    [data-plan-card][data-plan-archived] > ol{
+      margin:8px 0 0;padding:8px 13px 10px;border:1px solid var(--plan-line);border-radius:13px;
+      background:color-mix(in srgb,currentColor 3%,transparent);
+    }
+    button[data-plan-archive-toggle]{
+      display:inline-flex;vertical-align:top;align-items:center;gap:5px;width:auto;max-width:100%;
+      padding:0 4px;border:0;border-radius:5px;background:none;box-shadow:none;cursor:pointer;
+      color:var(--studio-muted,var(--color-text-secondary,inherit));font:inherit;white-space:nowrap;
+    }
+    [data-turn-disclosure-button] + [data-plan-archive-toggle]{margin-inline-start:12px}
+    [data-plan-archive-toggle] :is(b,small){font:inherit;font-variant-numeric:tabular-nums}
+    [data-plan-archive-toggle] [data-plan-icon]{order:1;opacity:.8;width:14px;height:14px}
+    [data-plan-archive-toggle] :is(i,span){display:none}
   `;
   document.head.append(sheet);
   // 两种原生进度栏共用同一任务入口。只隐藏任务部分，保留旁边的变更统计与其他操作。
@@ -85,6 +100,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   const unique=nodes=>nodes.length===1?nodes[0]:null;
   const same=(e,attr,value)=>e.getAttribute(attr)===value;
   const timeline='[data-app-action-timeline-scroll]';
+  const archived=s=>!!s?.end&&s.end!=='unconfirmed';
   // 服务重启后，旧快照没有终态，也可能一直等不到下一份计划。只在原生步骤栏
   // 仍能佐证同一份进度时临时恢复显示，不把推断写入实时缓存或历史库。
   let recovered;
@@ -206,6 +222,15 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       if(e.closest(body)!==transcript||e.closest('[hidden]'))continue;
       if(anchor.contains(e)||!(anchor.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING))return;
     }
+    // 用时行可能晚于终态挂载。只认本轮主分区，排除内嵌回复、其他活动折叠项及隐藏副本。
+    if(archived(states.get(key))){
+      const elapsed=unique(all(transcript,'button[data-turn-disclosure-button]').filter(e=>{
+        const section=e.closest('[data-turn-section]');
+        return section?.dataset.turnSection==='disclosure'&&section.closest(body)===transcript&&
+          e.closest(body)===transcript&&!e.closest('[hidden],[inert],[aria-hidden="true"]');
+      }));
+      if(elapsed)return {list,anchor:elapsed.parentElement,row,elapsed};
+    }
     return {list,anchor,row};
   }
 
@@ -247,7 +272,10 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       s.manual=!(s.manual??items.hidden);
       change(key);
     };
-    card.append(button,items);
+    // 原生按钮继续排在第一位，两个入口分别响应点击。步骤卡片独占下一行。
+    if(slot.elapsed)slot.elapsed.after(button);
+    else card.append(button);
+    card.append(items);
     slot.anchor.after(card);
     const view={...slot,card,items,button,label,count,summary,track,prev:[]};
     mounted.set(key,view);
@@ -257,6 +285,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     const view=mounted.get(key);
     if(!view)return;
     view.button.onclick=null;
+    if(view.elapsed)view.button.remove();
     view.card.remove();
     mounted.delete(key);
     counts.removed++;
@@ -267,11 +296,16 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     const result={failed:'失败',interrupted:'中断',completed:'回复完成',unconfirmed:'待确认'}[s.end]??'执行中';
     const folded=s.manual??(s.end==='completed'&&done===s.plan.length);
     view.folded=folded;
-    // 正常进度由步骤和计数表达。提前结束时仍展示实际终态，避免误认任务已全部完成。
-    const title=s.end&&(s.end!=='completed'||done!==s.plan.length)?'任务清单 · '+result:'任务清单';
+    const title=s.end==='unconfirmed'?'任务清单 · 待确认':'任务清单';
     const count=done+'/'+s.plan.length;
     const summary=folded&&!s.end?s.plan.find(p=>p.status==='inProgress')?.step??'':'';
-    if(view.card.dataset.end!==(s.end??''))view.card.dataset.end=s.end??'';
+    if(view.card.dataset.end!==(s.end??'')){
+      view.card.dataset.end=s.end??'';
+      view.card.toggleAttribute('data-plan-archived',archived(s));
+      button.toggleAttribute('data-plan-archive-toggle',archived(s));
+      if(archived(s)&&s.end!=='completed')button.title=result;
+    }
+    if(view.elapsed&&view.card.hidden!==folded)view.card.hidden=folded;
     if(view.label.textContent!==title)view.label.textContent=title;
     if(view.count.textContent!==count){
       view.count.textContent=count;
@@ -348,7 +382,8 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       forget(key);
       const s=states.get(key),old=mounted.get(key);
       const slot=s&&locate(key);
-      const reuse=slot&&old&&old.anchor===slot.anchor&&slot.anchor.nextElementSibling===old.card;
+      const reuse=slot&&old&&old.anchor===slot.anchor&&slot.anchor.nextElementSibling===old.card&&
+        old.elapsed===slot.elapsed&&(!slot.elapsed||slot.elapsed.nextElementSibling===old.button);
       if(!old&&!slot)continue;
       // Store 已按虚拟行的实测高度保持阅读位置。再次补偿会导致双倍位移。
       if(native){
@@ -370,8 +405,13 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }
     dirty.clear();
     for(const {key,slot,reuse,old,s,initialHeight} of jobs){
+      const refocus=!reuse&&old?.button===document.activeElement;
       if(!reuse)remove(key);
-      if(slot)draw(reuse?old:create(key,slot),key===recovered?{...s,end:null}:s);
+      if(slot){
+        const view=reuse?old:create(key,slot);
+        draw(view,key===recovered?{...s,end:null}:s);
+        if(refocus)view.button.focus({preventScroll:true});
+      }
       if(initialHeight)checkTop(key,initialHeight);
     }
     if(native)replaceNative([...mounted].some(([key,v])=>v.list===nativeList&&
@@ -412,6 +452,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   }
   // 仅观察局部归属、虚拟行及锚点。忽略正文流式文本、组件自己的子树与插入操作。
   const attrs=['data-plan-timeline','data-app-action-timeline-scroll','data-in-progress-fixed-content','data-turn-key','data-virtualized-turn','data-content-search-turn-key',
+    'data-turn-section','data-turn-disclosure-button',
     'data-turn-transcript','data-user-message-bubble','data-turn-response','data-turn-activity-window','data-sidebar-archive-thread-id',
     'data-app-action-sidebar-thread-host-id','data-above-composer-conversation-id'];
   const markers=attrs.map(a=>'['+a+']').join(',');
@@ -429,9 +470,9 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       if(native&&!roots&&(c.attributeName==='data-app-action-timeline-scroll'||
         [...c.addedNodes,...c.removedNodes].some(rootChanged)))roots=true;
       if(structural)continue;
-      if(c.type==='attributes'&&(!['style','class'].includes(c.attributeName)||c.target.matches(markers))||
+      if(c.type==='attributes'&&(!['style','class','aria-hidden'].includes(c.attributeName)||c.target.matches(markers))||
          [...c.addedNodes,...c.removedNodes].some(relevant)||
-         [...c.removedNodes].some(e=>[...mounted.values()].some(v=>v.card===e))){
+         [...c.removedNodes].some(e=>[...mounted.values()].some(v=>v.card===e||v.button===e))){
         structural=true;
       }
     }
@@ -441,7 +482,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   function observe(){
     if(!observing){
       if(native)trackTabs();
-      observer.observe(scope,{subtree:true,childList:true,attributes:true,attributeFilter:[...attrs,...(native?['hidden','inert']:visibility)]});
+      observer.observe(scope,{subtree:true,childList:true,attributes:true,attributeFilter:[...attrs,...(native?['hidden','inert','aria-hidden']:visibility)]});
       document.addEventListener('visibilitychange',visibilityChanged);
       observing=true;
     }

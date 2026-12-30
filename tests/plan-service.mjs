@@ -33,13 +33,85 @@ async function emit(page,events){
 async function check(page,expected,folded){
   await page.waitForFunction(([selector,expected,folded])=>{
     const all=document.querySelectorAll(selector);
-    return all.length===1&&all[0].lastChild.hidden===folded&&
-      (expected==='回复完成'?all[0].dataset.end==='completed':all[0].firstChild.textContent.includes(expected));
+    if(all.length!==1||all[0].lastChild.hidden!==folded)return false;
+    const end={回复完成:'completed',失败:'failed',中断:'interrupted'}[expected];
+    return end?all[0].dataset.end===end&&all[0].firstChild.ariaLabel.includes(expected):
+      all[0].firstChild.textContent.includes(expected);
   },[selector,expected,folded],{timeout:6000});
   const card=page.locator(selector);
   assert.equal(await card.locator('button').getAttribute('aria-expanded'),String(!folded));
   assert.equal(await card.locator('img').count(),0);
   assert.ok(await card.evaluate(c=>c.scrollWidth<=c.clientWidth+1&&c.previousElementSibling.querySelector('[data-user-message-bubble]')!==null));
+}
+
+// 宿主可先渲染活动摘要，也可能等到历史恢复后才挂载用时按钮。两个入口各自控制自己的内容。
+async function checkArchive(page){
+  await show(page,'a','archive');
+  await page.evaluate(()=>{
+    const turn=document.querySelector('[data-turn-transcript]');
+    turn.querySelector('[data-turn-activity-window]').insertAdjacentHTML('beforebegin',`
+      <div data-turn-section="disclosure" id="duration">
+        <div style="font:14px/22px sans-serif;color:#656965">
+          <button style="display:inline-flex;vertical-align:top" data-turn-disclosure-button aria-expanded="false">用时 3 分钟 12 秒 ›</button>
+        </div>
+      </div>
+      <div data-turn-section="recap"><button data-turn-disclosure-button>其他活动</button></div>
+      <div data-turn-transcript><div data-turn-section="disclosure"><button data-turn-disclosure-button>内嵌</button></div></div>`);
+    const elapsed=document.querySelector('#duration button');
+    elapsed.onclick=()=>elapsed.ariaExpanded=String(elapsed.ariaExpanded!=='true');
+  });
+  const card=page.locator(selector),toggle=page.locator('[data-plan-archive-toggle]');
+  const elapsed=page.locator('#duration [data-turn-disclosure-button]');
+  const attached=page.locator('#duration [data-turn-disclosure-button] + [data-plan-archive-toggle]');
+  await emit(page,[['archive','ccc']]);
+  await check(page,'3/3',false);
+  assert.equal(await toggle.count(),0,'全部步骤完成但尚未结束时保留实时卡片');
+  await emit(page,[['archive','completed']]);
+  await attached.waitFor({timeout:3000});
+  assert.equal(await toggle.count(),1);
+  assert.equal(await card.isVisible(),false);
+  assert.deepEqual(await toggle.evaluate(e=>{
+    const a=e.previousElementSibling.getBoundingClientRect(),b=e.getBoundingClientRect();
+    const style=getComputedStyle(e);
+    return [e.innerText.replace(/\s+/g,''),e.ariaExpanded,b.left>a.right,Math.abs(a.y-b.y)<1,
+      style.borderWidth,style.boxShadow,e.querySelector('i').checkVisibility(),e.querySelector('svg').checkVisibility()];
+  }),['任务清单3/3','false',true,true,'0px','none',false,true]);
+  const background=()=>toggle.evaluate(e=>getComputedStyle(e).backgroundColor);
+  await page.mouse.move(0,0);
+  const before=await background();
+  await toggle.hover();
+  assert.notEqual(await background(),before);
+  await toggle.click();
+  await card.waitFor({timeout:3000});
+  assert.equal(await elapsed.getAttribute('aria-expanded'),'false');
+  assert.deepEqual(await card.evaluate(e=>{
+    const list=e.querySelector('ol'),row=e.previousElementSibling,button=row.querySelector('[data-plan-archive-toggle]');
+    return [e.children.length,list.children.length,list.id===button.getAttribute('aria-controls'),button.ariaExpanded,
+      list.getBoundingClientRect().top>=row.getBoundingClientRect().bottom,getComputedStyle(list).borderRadius];
+  }),[1,3,true,'true',true,'13px']);
+  await elapsed.click();
+  assert.equal(await elapsed.getAttribute('aria-expanded'),'true');
+  assert.equal(await card.isVisible(),true);
+  await toggle.press('Space');
+  await card.waitFor({state:'hidden',timeout:3000});
+  await toggle.press('Enter');
+  await card.waitFor({timeout:3000});
+  // 原生用时入口暂时撤销、重新挂载或仅替换按钮时不能丢失折叠选择或出现双入口。
+  await elapsed.evaluate(el=>el.removeAttribute('data-turn-disclosure-button'));
+  await check(page,'3/3',false);
+  assert.equal(await card.locator('[data-plan-archive-toggle]').count(),1);
+  assert.equal(await toggle.evaluate(el=>el===document.activeElement),true);
+  await page.locator('#duration button').evaluate(el=>el.setAttribute('data-turn-disclosure-button',''));
+  await attached.waitFor({timeout:3000});
+  await page.locator('#duration').evaluate(el=>el.setAttribute('aria-hidden','true'));
+  await check(page,'3/3',false);
+  await page.locator('#duration').evaluate(el=>el.removeAttribute('aria-hidden'));
+  await attached.waitFor({timeout:3000});
+  await elapsed.evaluate(el=>el.replaceWith(el.cloneNode(true)));
+  await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  assert.equal(await attached.count(),1);
+  assert.equal(await toggle.count(),1);
+  assert.equal(await card.isVisible(),true);
 }
 
 // 服务重启后只有未决快照，宿主仍显示本轮的第 4 / 4 步，没有新的计划通知。
@@ -253,6 +325,13 @@ await withHost({service:true},async host=>{
   await show(page,'b');await check(page,'中断',false);
   assert.equal(await spinning(),false);
   await show(page);await check(page,'3/3',false);
+  await checkArchive(page);
+  await toggle.click({timeout:4000});
+  await page.waitForFunction(()=>!window.__codexThemePlans,undefined,{timeout:4000});
+  assert.equal(await page.locator('[data-plan-archive-toggle]').count(),0);
+  assert.equal(await page.locator('#duration button').count(),1);
+  await toggle.click({timeout:4000});
+  await page.waitForFunction(()=>!!document.querySelector('#duration [data-plan-archive-toggle]'),undefined,{timeout:4000});
   await client.close();
   const data=await readFile(join(host.folder,'.local','data','task-plans.db'));
   assert.ok(!data.includes('PRIVATE_FIXTURE_SENTINEL'));
