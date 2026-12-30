@@ -30,7 +30,19 @@ fn sample(installed: bool) -> Model {
 }
 
 fn render(model: &Model, dpi: i32) -> Vec<u8> {
-    let scene = Scene::build(model);
+    render_focused(model, dpi, None)
+}
+
+fn render_focused(model: &Model, dpi: i32, focused: Option<&str>) -> Vec<u8> {
+    let mut scene = Scene::build(model);
+    let mut window = None;
+    if scene.document.is_some() {
+        let mut win = Window::create("文档预览").unwrap();
+        win.dpi = dpi;
+        win.draw(model).unwrap();
+        scene.thumb = FRAME.with_borrow(|(scene, _)| scene.thumb);
+        window = Some(win);
+    }
     let width = px(view::WIDTH, dpi);
     let height = px(view::HEIGHT, dpi);
     // SAFETY: 32 位 DIB 由本测试独占，复制后再释放画布。
@@ -53,6 +65,18 @@ fn render(model: &Model, dpi: i32) -> Vec<u8> {
         let old = SelectObject(dc, bmp);
         let p = Painter { dc, dpi };
         p.scene(&scene);
+        if let Some(win) = window.as_ref() {
+            let saved = SaveDC(dc);
+            let r = rect(scene.document.as_ref().unwrap().0, dpi);
+            SetViewportOrgEx(dc, r.left, r.top, ptr::null_mut());
+            SendMessageW(
+                GetDlgItem(win.hwnd, DOC as _),
+                WM_PRINTCLIENT,
+                dc as _,
+                PRF_CLIENT as _,
+            );
+            RestoreDC(dc, saved);
+        }
         for (idx, b) in scene.buttons.iter().enumerate() {
             let r = rect(b.rect, dpi);
             assert!(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height);
@@ -73,6 +97,8 @@ fn render(model: &Model, dpi: i32) -> Vec<u8> {
                 b,
                 if model.busy.is_some() {
                     ODS_DISABLED
+                } else if Some(b.caption.as_str()) == focused {
+                    ODS_FOCUS
                 } else {
                     0
                 },
@@ -87,6 +113,60 @@ fn render(model: &Model, dpi: i32) -> Vec<u8> {
         DeleteDC(dc);
         data
     }
+}
+
+#[test]
+fn mouse_return_does_not_leave_a_focus_ring() {
+    let m = sample(true);
+    let plain = render(&m, 96);
+    let returned = || render_focused(&m, 96, Some("程序维护"));
+    input_mode(WM_KEYDOWN, VK_TAB as usize);
+    assert!(returned() != plain, "键盘切换时须显示焦点环");
+    input_mode(WM_LBUTTONDOWN, 0);
+    assert!(returned() == plain, "鼠标返回后不应留下焦点环");
+}
+
+#[test]
+fn about_separates_installed_binary_and_published_versions() {
+    let mut m = sample(true);
+    m.page = Page::About;
+    m.snapshot.version = Some("0.9.0".into());
+    let labels = |model: &Model| {
+        let scene = Scene::build(model);
+        assert!(scene.buttons.iter().any(|b| b.event == Event::Latest));
+        scene
+            .parts
+            .into_iter()
+            .filter_map(|p| match p {
+                view::Part::Text(_, t, _, _, _) => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let before = labels(&m);
+    assert!(before.contains("已安装服务 v0.9.0") && before.contains("尚未检查"));
+    assert!(before.contains(&format!("当前安装包 v{}", release::CURRENT)));
+    m.payload = None;
+    for (v, hint) in [
+        ("0.10.0", "有新版本"),
+        ("0.9.0", "已是最新"),
+        ("0.8.0", "本机版本较新"),
+    ] {
+        m.latest = Some(Ok(v.into()));
+        let result = labels(&m);
+        assert!(
+            result.contains("当前管理器")
+                && result.contains(hint)
+                && result.contains(&format!("最新正式版 v{v}"))
+        );
+    }
+    m.latest = Some(Err("无法连接".into()));
+    assert!(labels(&m).contains("无法连接") && !labels(&m).contains("已是最新"));
+    m.snapshot.version = None;
+    assert!(labels(&m).contains("版本未知"));
+    m.snapshot.present = false;
+    assert!(labels(&m).contains("未安装"));
 }
 
 #[test]
@@ -115,7 +195,7 @@ fn smooth_edges_at_each_dpi() {
                 .count();
             assert!(blended >= 3, "{dpi} {area:?} 过渡像素 {blended}");
         }
-        // 深蓝文字和图标在浅色背景上，灰度抗锯齿不会产生红色溢边。
+        // 深色文字和图标在浅色背景上，灰度抗锯齿不会产生红色溢边。
         for area in [
             Area(88, 18, 244, 36),
             Area(105, 57, 256, 42),
@@ -353,7 +433,23 @@ fn hidden_controls_route_commands_without_showing_window() {
         );
         m.page = Page::Help;
         win.draw(&m).unwrap();
-        assert!(GetWindowTextLengthW(GetDlgItem(win.hwnd, DOC as i32)) > 300);
+        let help = Scene::build(&m);
+        assert!(help.document.unwrap().1.contains("第一次连接"));
+        assert_eq!(help.buttons.len(), 7);
+        let first = GetWindowTextLengthW(GetDlgItem(win.hwnd, DOC as i32));
+        m.topic = 4;
+        win.draw(&m).unwrap();
+        assert!(
+            Scene::build(&m)
+                .document
+                .unwrap()
+                .1
+                .contains("diagnostics.db")
+        );
+        assert_ne!(
+            GetWindowTextLengthW(GetDlgItem(win.hwnd, DOC as i32)),
+            first
+        );
         assert_eq!(IsWindowVisible(win.hwnd), 0);
     }
 }
@@ -371,11 +467,21 @@ fn render_previews() {
         ("manage-125", true, Page::Home, 120),
         ("stopped", true, Page::Home, 96),
         ("about", true, Page::About, 96),
+        ("help", true, Page::Help, 96),
+        ("help-125", true, Page::Help, 120),
+        ("diagnostics", true, Page::Diagnostics, 96),
         ("confirm", true, Page::Confirm(Action::Stop), 96),
         ("welcome", true, Page::Welcome, 96),
     ] {
         let mut model = sample(installed);
         model.page = page;
+        if page == Page::Diagnostics {
+            model.report.text = format!(
+                "2026-12-30 15:41:28   ·   服务 v{}\r\n面板与主题样式已生效\r\n\r\n【正常】 常驻服务正在运行。\r\n\r\n【正常】 已启用登录自动启动。\r\n\r\n【正常】 已启用自动连接。\r\n\r\n【正常】 官方启动别名可用。\r\n\r\n【正常】 商店客户端有适配样本。\r\n\r\n【正常】 已连接 ChatGPT。",
+                release::CURRENT
+            );
+            model.report.older = vec!["旧报告".into(); 3];
+        }
         if name == "manager" {
             model.payload = None;
             model.snapshot.backup = false;

@@ -291,14 +291,27 @@ fn isolated_manager_windows() {
         assert!(window(&desk, None).is_null(), "仍有管理或托盘窗口");
     };
     check();
+    let mut previous = None;
     for exe in [&setup, &manager] {
         let app = start(exe, "", root, &mut name);
         let (hwnd, _) = button(&desk, &app, "重启服务");
+        click(&desk, &app, "关于软件");
+        button(&desk, &app, "检查更新");
+        click(&desk, &app, "返回");
         click(&desk, &app, "运行诊断");
         button(&desk, &app, "复制报告");
         // SAFETY: 只读取刚完成诊断的测试窗口中的报告控件。
         let report = control_text(unsafe { GetDlgItem(hwnd, 80) });
         assert!(report.contains("常驻服务正在运行"), "{report}");
+        assert!(report.starts_with(|c: char| c.is_ascii_digit()));
+        assert!(report.contains(&format!("服务 v{}", release::CURRENT)));
+        if let Some(older) = previous {
+            click(&desk, &app, "上一份");
+            button(&desk, &app, "下一份");
+            // SAFETY: 读取同一临时安装中由上一次检查保存的报告。
+            assert_eq!(control_text(unsafe { GetDlgItem(hwnd, 80) }), older);
+        }
+        previous = Some(report);
         close(app, hwnd);
         check();
     }

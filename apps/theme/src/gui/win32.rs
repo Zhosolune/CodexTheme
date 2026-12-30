@@ -4,7 +4,7 @@ use super::{
     view::{self, Area, Button, Layout, Scene},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -36,6 +36,24 @@ const DOC: usize = 80;
 const FAILED: &str = "无法创建管理界面，请检查 Windows 桌面环境。";
 thread_local! {
     static FRAME:RefCell<(Scene,i32)>=RefCell::new((Scene::default(),96));
+    static KEYBOARD: Cell<bool> = const { Cell::new(false) };
+}
+
+// 焦点仍交还原按钮，只有键盘导航需要绘制外框。必须先于 IsDialogMessageW 更新。
+fn input_mode(message: u32, key: WPARAM) -> bool {
+    let keyboard = match message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN => false,
+        WM_KEYDOWN
+            if matches!(
+                key as u16,
+                VK_TAB | VK_RETURN | VK_ESCAPE | VK_SPACE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN
+            ) =>
+        {
+            true
+        }
+        _ => return false,
+    };
+    KEYBOARD.replace(keyboard) != keyboard
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -88,7 +106,7 @@ fn font(size: i32, layout: Layout, dpi: i32) -> HFONT {
             DEFAULT_CHARSET as _,
             0,
             0,
-            CLEARTYPE_QUALITY as _,
+            ANTIALIASED_QUALITY as _,
             0,
             if matches!(layout, Layout::Icon) {
                 w!("Segoe MDL2 Assets")
@@ -99,6 +117,7 @@ fn font(size: i32, layout: Layout, dpi: i32) -> HFONT {
     }
 }
 
+mod scroll;
 mod smooth;
 
 struct Painter {
@@ -264,6 +283,9 @@ impl Canvas<'_> {
                 Part::Logo(_) => {}
             }
         }
+        if let Some((area, active)) = scene.thumb {
+            self.fill(area, if active { MUTED } else { 0x8a8a8a }, 3);
+        }
         Ok(())
     }
     fn button(&self, b: &Button, state: u32, hover: bool) -> windows_api::core::Result<()> {
@@ -272,26 +294,27 @@ impl Canvas<'_> {
         let whole = Area(0, 0, width, height);
         let row = matches!(b.style, Style::Switch(_) | Style::Menu);
         let disabled = state & ODS_DISABLED != 0;
-        let focus = !disabled && state & ODS_FOCUS != 0;
+        let focus = !disabled && state & ODS_FOCUS != 0 && KEYBOARD.get();
         let pressed = !disabled && state & ODS_SELECTED != 0;
         let hover = !disabled && hover;
         let base = if row { PAPER } else { BACKGROUND };
         self.fill(whole, base, 0);
         let (bg, fg) = match b.style {
             _ if disabled => (base, MUTED),
-            Style::Primary if pressed => (0x30398e, PAPER),
-            Style::Destructive if pressed => (0x81212e, PAPER),
-            _ if pressed => (0xdde2f7, INK),
-            Style::Primary => (if hover { 0x3742ad } else { ACCENT }, PAPER),
-            Style::Destructive => (if hover { 0x992535 } else { DANGER }, PAPER),
+            Style::Primary if pressed => (0x005499, PAPER),
+            Style::Destructive if pressed => (0x79281f, PAPER),
+            _ if pressed => (0xdddddd, INK),
+            Style::Primary => (if hover { 0x005fb8 } else { ACCENT }, PAPER),
+            Style::Destructive => (if hover { 0x8b2d22 } else { DANGER }, PAPER),
             Style::Quiet => {
                 if hover {
-                    (0xe6e9f1, INK)
+                    (0xe9e9e9, INK)
                 } else {
                     (base, MUTED)
                 }
             }
             Style::Secondary => (PAPER, INK),
+            Style::Current => (0xe6e6e6, INK),
             Style::Switch(_) | Style::Menu => (
                 if hover { BACKGROUND } else { PAPER },
                 if b.event == Event::Go(Page::Confirm(super::Action::Uninstall)) {
@@ -303,14 +326,21 @@ impl Canvas<'_> {
         };
         let inset = |pad| Area(pad, pad, width - 2 * pad, height - 2 * pad);
         if focus {
-            self.fill(whole, ACCENT, 9);
-            self.fill(inset(2), PAPER, 7);
-            self.fill(inset(4), bg, 5);
+            self.fill(whole, ACCENT, 6);
+            self.fill(inset(2), PAPER, 4);
+            self.fill(inset(4), bg, 2);
         } else if b.style == Style::Secondary && !disabled {
-            self.fill(whole, if hover { MUTED } else { OUTLINE }, 8);
-            self.fill(inset(1), bg, 7);
+            self.fill(whole, if hover { MUTED } else { OUTLINE }, 5);
+            self.fill(inset(1), bg, 4);
         } else {
-            self.fill(whole, bg, 8);
+            self.fill(whole, bg, 5);
+        }
+        if b.style == Style::Current {
+            self.fill(
+                Area(if focus { 5 } else { 0 }, (height - 18) / 2, 3, 18),
+                ACCENT,
+                2,
+            );
         }
         if row {
             let icon = if fg == DANGER { DANGER } else { MUTED };
@@ -518,9 +548,11 @@ struct Window {
     hover: HWND,
     page: Page,
     pending_focus: Option<String>,
+    scroll: Option<scroll::Scroll>,
 }
 impl Window {
     fn create(title: &str) -> Result<Self> {
+        KEYBOARD.set(false);
         // SAFETY: 线程创建唯一窗口，并在同一线程销毁全部子控件。
         unsafe {
             let instance = GetModuleHandleW(ptr::null());
@@ -559,11 +591,13 @@ impl Window {
                 hover: ptr::null_mut(),
                 page: Page::Home,
                 pending_focus: None,
+                scroll: None,
             })
         }
     }
 
     fn clear(&mut self) {
+        self.scroll = None;
         // SAFETY: 所有句柄均只保存在当前窗口实例中，字体最后释放。
         unsafe {
             for child in self.controls.drain(..) {
@@ -579,7 +613,7 @@ impl Window {
     fn control(&mut self, area: Area, id: usize, text: &str, edit: bool) -> Result<HWND> {
         let rect = rect(area, self.dpi);
         let style = if edit {
-            WS_VSCROLL | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32
+            (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32
         } else {
             BS_OWNERDRAW as u32
         };
@@ -608,7 +642,7 @@ impl Window {
     }
 
     fn draw(&mut self, m: &Model) -> Result<()> {
-        let scene = Scene::build(m);
+        let mut scene = Scene::build(m);
         let locked = m.busy.is_some();
         // SAFETY: 重建控件时暂停重绘，避免页面切换过程中出现半绘制帧。
         unsafe {
@@ -663,11 +697,18 @@ impl Window {
                     EnableWindow(child, 0);
                 }
             }
-            if let Some((area, text)) = &scene.document {
-                self.face = font(15, Layout::Left, self.dpi);
-                let doc = self.control(*area, DOC, text, true)?;
+            if let Some(&(Area(x, y, w, h), ref text)) = scene.document.as_ref() {
+                self.face = font(16, Layout::Left, self.dpi);
+                let doc = self.control(Area(x, y, w - 16, h), DOC, text, true)?;
                 SendMessageW(doc, WM_SETFONT, self.face as usize, 0);
-                SendMessageW(doc, EM_SETMARGINS, 3, (px(12, self.dpi) * 65537) as isize);
+                SendMessageW(
+                    doc,
+                    EM_SETMARGINS,
+                    3,
+                    (px(12, self.dpi) + px(4, self.dpi) * 65536) as isize,
+                );
+                self.scroll = scroll::Scroll::new(doc, Area(x + w - 16, y, 16, h), self.face);
+                scene.thumb = self.scroll.as_ref().map(scroll::Scroll::thumb);
             }
             FRAME.with_borrow_mut(|frame| *frame = (scene, self.dpi));
             if visible {
@@ -744,6 +785,9 @@ fn dispatch(
                 *worker = Some(m.run(Event::Check));
             }
         }
+        Event::Latest => m.check_latest(),
+        Event::Topic(index) => m.topic = index,
+        Event::Record(index) => m.record = index,
         Event::Copy => {
             // SAFETY: 只复制当前页的只读诊断报告，使用系统文本框的 Unicode 剪贴板支持。
             unsafe {
@@ -782,9 +826,23 @@ pub(super) fn run(mut m: Model) -> Result<()> {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if input_mode(msg.message, msg.wParam) {
+                let focused = GetFocus();
+                if win.controls.contains(&focused) {
+                    InvalidateRect(focused, ptr::null(), 0);
+                }
+            }
+            if let Some(scroll) = &mut win.scroll
+                && scroll.handle(hwnd, win.dpi, &msg)
+            {
+                continue;
+            }
             match msg.message {
                 WM_TIMER if msg.hwnd == hwnd => {
                     win.hover();
+                    if m.poll_latest() {
+                        win.draw(&m)?;
+                    }
                     if worker.as_ref().is_some_and(JoinHandle::is_finished)
                         && let Some(job) = worker.take()
                     {

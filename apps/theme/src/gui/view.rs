@@ -1,18 +1,19 @@
 //! 紧凑的单窗工具面板。逻辑坐标按显示器 DPI 缩放，整行操作使用原生按钮。
 use super::{Action, Event, Mode, Model, Page};
 use crate::release;
+mod help;
 
 pub(super) const WIDTH: i32 = 624;
 pub(super) const HEIGHT: i32 = 416;
-pub(super) const INK: u32 = 0x202431;
-pub(super) const MUTED: u32 = 0x545f73;
-pub(super) const ACCENT: u32 = 0x4955c8;
-pub(super) const DANGER: u32 = 0xb12b3a;
+pub(super) const INK: u32 = 0x1a1a1a;
+pub(super) const MUTED: u32 = 0x606060;
+pub(super) const ACCENT: u32 = 0x0067c0;
+pub(super) const DANGER: u32 = 0xc42b1c;
 pub(super) const PAPER: u32 = 0xffffff;
-pub(super) const BACKGROUND: u32 = 0xf4f5f8;
-pub(super) const OUTLINE: u32 = 0xcbd0dc;
-const LINE: u32 = 0xe6e8ee;
-pub(super) const GOOD: u32 = 0x08755c;
+pub(super) const BACKGROUND: u32 = 0xf3f3f3;
+pub(super) const OUTLINE: u32 = 0xd6d6d6;
+const LINE: u32 = 0xe5e5e5;
+pub(super) const GOOD: u32 = 0x0f7b0f;
 
 const MARGIN: i32 = 24;
 const CONTENT: i32 = WIDTH - 2 * MARGIN;
@@ -28,6 +29,7 @@ pub(super) enum Style {
     Destructive,
     Switch(bool),
     Menu,
+    Current,
 }
 pub(super) struct Button {
     pub rect: Area,
@@ -67,6 +69,7 @@ pub(super) struct Scene {
     pub parts: Vec<Part>,
     pub buttons: Vec<Button>,
     pub document: Option<(Area, String)>,
+    pub thumb: Option<(Area, bool)>,
 }
 
 impl Scene {
@@ -103,7 +106,7 @@ impl Scene {
         self.button(Area(456, FOOTER, 144, 44), label, '\0', event, style);
     }
     fn document(&mut self, top: i32, bottom: i32, text: String) {
-        self.fill(Area(MARGIN, top, CONTENT, bottom - top), PAPER, 12);
+        self.fill(Area(MARGIN, top, CONTENT, bottom - top), PAPER, 8);
         self.document = Some((
             Area(MARGIN + 6, top + 16, CONTENT - 12, bottom - top - 32),
             text,
@@ -115,7 +118,7 @@ impl Scene {
         self.fill(
             Area(MARGIN, top, CONTENT, 16 + height * rows.len() as i32),
             PAPER,
-            14,
+            8,
         );
         for (index, &(caption, glyph, event, style)) in rows.iter().enumerate() {
             let y = top + 8 + height * index as i32;
@@ -152,6 +155,15 @@ impl Scene {
                 "服务已停止"
             },
         );
+        if let Some(version) = &s.version {
+            self.text(
+                Area(206, if status.is_empty() { 36 } else { 20 }, 136, 36),
+                format!("v{version}"),
+                14,
+                MUTED,
+                Layout::Left,
+            );
+        }
         if !status.is_empty() {
             let connected = s.running && status.starts_with("已连接");
             self.fill(Area(89, 63, 8, 8), if connected { GOOD } else { MUTED }, 4);
@@ -303,7 +315,7 @@ impl Scene {
             MUTED,
             Layout::Right,
         );
-        self.fill(Area(MARGIN, 92, CONTENT, 138), PAPER, 12);
+        self.fill(Area(MARGIN, 92, CONTENT, 138), PAPER, 8);
         self.text(Area(44, 104, 88, 34), "安装位置", 14, MUTED, Layout::Left);
         self.text(
             Area(140, 111, 440, 46),
@@ -340,6 +352,13 @@ impl Scene {
             Event::Go(Page::Help),
             Style::Quiet,
         );
+        self.button(
+            Area(264, FOOTER, 116, 44),
+            "关于软件",
+            '\u{e946}',
+            Event::Go(Page::About),
+            Style::Quiet,
+        );
         self.footer_action(
             "立即安装",
             Event::Run(Action::Install(Some(Mode::Full))),
@@ -350,7 +369,7 @@ impl Scene {
     fn welcome(&mut self) {
         self.parts.push(Part::Logo(Area(32, 30, 36, 36)));
         self.title(Area(84, 26, 420, 44), "安装成功");
-        self.fill(Area(MARGIN, 94, CONTENT, 212), PAPER, 12);
+        self.fill(Area(MARGIN, 94, CONTENT, 212), PAPER, 8);
         for (index, line) in [
             "保存工作，完全退出 ChatGPT（含系统托盘）。",
             "重新打开 ChatGPT。",
@@ -453,8 +472,35 @@ impl Scene {
         if m.busy.is_some() {
             return;
         }
-        // 正常报告的首行已包含结论，保留完整原文供复制。
-        if m.report.error && !m.report.text.contains(&m.report.title) {
+        if m.snapshot.present {
+            if m.record < m.report.older.len() {
+                self.button(
+                    Area(332, 18, 92, 44),
+                    "上一份",
+                    '\u{e76b}',
+                    Event::Record(m.record + 1),
+                    Style::Quiet,
+                );
+            }
+            let count = m.report.older.len() + 1;
+            self.text(
+                Area(424, 18, 84, 44),
+                format!("{} / {count}", count - m.record),
+                14,
+                MUTED,
+                Layout::Center,
+            );
+            if m.record > 0 {
+                self.button(
+                    Area(508, 18, 92, 44),
+                    "下一份",
+                    '\u{e76c}',
+                    Event::Record(m.record - 1),
+                    Style::Quiet,
+                );
+            }
+            self.document(80, 328, m.report.at(m.record).into());
+        } else if m.report.error {
             self.text(
                 Area(32, 76, 560, 32),
                 &m.report.title,
@@ -475,9 +521,13 @@ impl Scene {
         );
         self.text(
             Area(160, FOOTER, 280, 44),
-            &m.message,
+            match (m.report.unsaved, m.message.is_empty()) {
+                (true, true) => "未能保存本次记录",
+                (true, false) => "已复制，未能保存本次记录",
+                _ => &m.message,
+            },
             13,
-            GOOD,
+            if m.report.unsaved { DANGER } else { GOOD },
             Layout::Left,
         );
         self.footer_action("重新检查", Event::Check, Style::Secondary);
@@ -485,28 +535,87 @@ impl Scene {
 
     fn about(&mut self, m: &Model) {
         self.header("关于软件");
-        self.parts.push(Part::Logo(Area(36, 96, 36, 36)));
-        self.text(Area(88, 84, 500, 32), "Codex Theme", 18, INK, Layout::Left);
+        if m.checking.is_none() {
+            self.button(
+                Area(476, 18, 124, 44),
+                "检查更新",
+                '\u{e72c}',
+                Event::Latest,
+                Style::Secondary,
+            );
+        }
+        self.parts.push(Part::Logo(Area(32, 82, 32, 32)));
+        self.text(Area(76, 76, 240, 44), "Codex Theme", 18, INK, Layout::Left);
         self.text(
-            Area(88, 116, 500, 24),
-            format!("v{}   Windows {}", release::CURRENT, release::ARCH),
+            Area(344, 76, 248, 44),
+            format!("Windows {}", release::ARCH),
             14,
             MUTED,
-            Layout::Left,
+            Layout::Right,
         );
-        self.text(Area(32,164,560,72),
-            "适用于 Microsoft Store 版 ChatGPT 的第三方外观工具。\n服务通过本机调试端口连接，不改写官方安装文件。",
-            14,MUTED,Layout::Block);
-        self.text(Area(32, 234, 560, 24), "安装位置", 14, MUTED, Layout::Left);
+        self.fill(Area(MARGIN, 132, CONTENT, 156), PAPER, 8);
+        let installed = m.snapshot.version.as_deref();
+        let latest = if m.checking.is_some() {
+            "正在查询 GitHub…".into()
+        } else {
+            match &m.latest {
+                None => "尚未检查".into(),
+                Some(Err(reason)) => reason.clone(),
+                Some(Ok(v)) => {
+                    let hint = match installed.and_then(release::version) {
+                        Some(local) if Some(local) < release::version(v) => "   ·   有新版本",
+                        Some(local) if Some(local) > release::version(v) => "   ·   本机版本较新",
+                        Some(_) => "   ·   已是最新",
+                        None => "",
+                    };
+                    format!("v{v}{hint}")
+                }
+            }
+        };
+        let local = match installed {
+            Some(v) => format!("v{v}"),
+            None if m.snapshot.present => "版本未知".into(),
+            None => "未安装".into(),
+        };
+        for (i, (name, value)) in [
+            ("已安装服务", local),
+            (
+                if m.payload.is_some() {
+                    "当前安装包"
+                } else {
+                    "当前管理器"
+                },
+                format!("v{}", release::CURRENT),
+            ),
+            ("最新正式版", latest),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 132 + i as i32 * 52;
+            if i > 0 {
+                self.fill(Area(44, y, 536, 1), LINE, 0);
+            }
+            self.text(Area(44, y, 108, 52), name, 14, MUTED, Layout::Left);
+            let failed = i == 2 && m.checking.is_none() && matches!(m.latest, Some(Err(_)));
+            self.text(
+                Area(150, y, 430, 52),
+                value,
+                if failed { 14 } else { 15 },
+                if failed { DANGER } else { INK },
+                Layout::Right,
+            );
+        }
+        self.text(Area(32, 306, 80, 24), "安装位置", 14, MUTED, Layout::Left);
         self.text(
-            Area(32, 266, 560, 68),
+            Area(116, 308, 476, 48),
             m.root.display().to_string(),
-            15,
+            14,
             INK,
             Layout::Block,
         );
         self.text(
-            Area(32, 348, 560, 44),
+            Area(32, 356, 560, 36),
             "许可文件   第三方许可.txt   /   assets\\fonts\\OFL.txt",
             13,
             MUTED,
@@ -527,10 +636,7 @@ impl Scene {
             Page::Home => v.install(m),
             Page::Maintenance => v.maintenance(m),
             Page::Diagnostics => v.diagnostics(m),
-            Page::Help => {
-                v.header("使用帮助");
-                v.document(80, 392, HELP.replace('\n', "\r\n"));
-            }
+            Page::Help => v.help(m.topic),
             Page::About => v.about(m),
             Page::Welcome => v.welcome(),
             Page::Confirm(action) => v.confirm(action, m),
@@ -573,5 +679,3 @@ fn upgrade(m: &Model) -> bool {
         && m.snapshot.version.as_deref().and_then(release::version)
             < release::version(release::CURRENT)
 }
-
-const HELP: &str = "选择主题\n在 ChatGPT 中打开「设置 → Codex Theme → 全部主题」。首次连接保留官方配色。可导入可信的 .cdtheme 文件，关闭「主题美化」可恢复官方外观。\n\n后台服务\n关闭管理窗口不影响后台服务。可在主界面启动、重启或停止服务。登录自动启动只影响当前 Windows 用户。\n\n启动 ChatGPT 时自动连接\n完全退出 ChatGPT（含托盘），再从开始菜单或 Windows 搜索打开。自动连接可能在显示窗口前重开一次 ChatGPT，并开放本机调试端口。其他本机程序也可访问，请仅在可信电脑上启用。关闭自动连接后，完全退出 ChatGPT 才会关闭本次端口。\n\n排查问题\n看不到主题入口时，确认服务和自动连接已开启，再运行诊断。安全模式可暂停个人主题与样式，关闭后恢复。个人数据位于安装目录的 .local 文件夹。\n\n更新与卸载\n在 ChatGPT 设置中的 Codex Theme 检查更新，或打开新版安装包进入「程序维护」。也可在该页修复、回退或卸载。仅服务模式可用 codex-theme uninstall 卸载。";

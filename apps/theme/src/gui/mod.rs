@@ -1,4 +1,5 @@
 //! 安装器和桌面程序共享管理窗口。界面只提交明确动作，文件和系统入口由安装事务处理。
+mod reports;
 mod view;
 mod win32;
 
@@ -45,6 +46,9 @@ enum Event {
     Run(Action),
     Check,
     Copy,
+    Topic(usize),
+    Record(usize),
+    Latest,
     Close,
 }
 
@@ -94,6 +98,8 @@ struct Report {
     title: String,
     text: String,
     error: bool,
+    older: Vec<String>,
+    unsaved: bool,
 }
 
 impl Report {
@@ -129,15 +135,19 @@ impl Report {
             }
             .into()
         };
+        let version = value["version"]
+            .as_str()
+            .and_then(|v| release::version(v).map(|_| v))
+            .map_or_else(|| "版本未知".into(), |v| format!("v{v}"));
         let text = format!(
-            "Codex Theme v{}   ·   {title}\r\n\r\n{}",
-            value["version"].as_str().unwrap_or(release::CURRENT),
+            "服务 {version}\r\n{title}\r\n\r\n{}",
             lines.join("\r\n\r\n")
         );
         Self {
             title,
             text,
             error: errors > 0,
+            ..Self::default()
         }
     }
 }
@@ -153,6 +163,7 @@ fn preflight() -> Result<Report> {
         title,
         text,
         error: false,
+        ..Report::default()
     })
 }
 
@@ -163,12 +174,42 @@ struct Model {
     payload: Option<&'static [u8]>,
     snapshot: Snapshot,
     report: Report,
+    record: usize,
+    topic: usize,
+    latest: Option<Result<String>>,
+    checking: Option<JoinHandle<Result<String>>>,
     message: String,
     error: bool,
     busy: Option<Event>,
 }
 
 impl Model {
+    // 联网只由「检查更新」触发。查询不占用安装任务，允许随时返回和关闭。
+    fn check_latest(&mut self) {
+        if self.checking.is_none() {
+            let current = self.snapshot.version.clone();
+            self.checking = Some(thread::spawn(move || {
+                release::check(current.as_deref().unwrap_or(release::CURRENT)).map(|r| r.latest)
+            }));
+        }
+    }
+
+    fn poll_latest(&mut self) -> bool {
+        if self.checking.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(job) = self.checking.take()
+        {
+            self.latest = Some(
+                job.join()
+                    .unwrap_or_else(|_| Err("查询中断，请重试。".into())),
+            );
+            if self.page == Page::About {
+                self.snapshot = Snapshot::read(&self.root);
+                return true;
+            }
+        }
+        false
+    }
+
     fn run(&mut self, event: Event) -> JoinHandle<Result<Report>> {
         let root = self.root.clone();
         let payload = self.payload;
@@ -176,9 +217,7 @@ impl Model {
         self.message.clear();
         self.busy = Some(event);
         thread::spawn(move || match event {
-            Event::Check if installer::installed(&root) => {
-                installer::diagnose(&root, true).map(|v| Report::from_checks(&v))
-            }
+            Event::Check if installer::installed(&root) => Ok(Report::diagnose(&root)),
             Event::Check => preflight(),
             Event::Run(action) => {
                 installer::execute(&root, action, payload)?;
@@ -192,10 +231,12 @@ impl Model {
         let event = self.busy.take();
         self.snapshot = Snapshot::read(&self.root);
         if event == Some(Event::Check) {
+            self.record = 0;
             self.report = result.unwrap_or_else(|text| Report {
                 title: "检查未通过".into(),
                 text,
                 error: true,
+                ..Report::default()
             });
             return;
         }
