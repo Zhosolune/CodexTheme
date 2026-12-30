@@ -257,6 +257,19 @@ fn isolated_manager_windows() {
     fs::write(dir.join("no-login"), b"1").unwrap();
     let service = TestService(&dir);
     fs::write(root.join(".local/installed"), b"full").unwrap();
+    // 新安装包与旧服务的离线升级路径，测试只进入确认页，不修改服务。
+    fs::write(root.join(".local/version"), "0.1.0").unwrap();
+    let app = start(&setup, "", root, &mut name);
+    let (hwnd, _) = button(&desk, &app, "立即更新");
+    click(&desk, &app, "立即更新");
+    button(&desk, &app, "确认更新");
+    click(&desk, &app, "取消");
+    button(&desk, &app, "立即更新");
+    close(app, hwnd);
+    assert_eq!(
+        fs::read_to_string(root.join(".local/version")).unwrap(),
+        "0.1.0"
+    );
     fs::write(root.join(".local/version"), release::CURRENT).unwrap();
     for (exe, args, first, nav, after) in [
         (&setup, "", "启动服务", "使用帮助", "返回"),
@@ -264,8 +277,8 @@ fn isolated_manager_windows() {
             &manager,
             "--settings",
             "登录自动启动，已关闭",
+            "返回",
             "程序维护",
-            "修复安装",
         ),
         (&manager, "--uninstall", "确认卸载", "取消", "修复安装"),
     ] {
@@ -295,6 +308,10 @@ fn isolated_manager_windows() {
     for exe in [&setup, &manager] {
         let app = start(exe, "", root, &mut name);
         let (hwnd, _) = button(&desk, &app, "重启服务");
+        button(&desk, &app, "检查更新");
+        click(&desk, &app, "服务设置");
+        button(&desk, &app, "自动检查更新，已关闭");
+        click(&desk, &app, "返回");
         click(&desk, &app, "关于软件");
         button(&desk, &app, "检查更新");
         click(&desk, &app, "返回");

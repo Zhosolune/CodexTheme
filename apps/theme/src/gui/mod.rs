@@ -1,5 +1,6 @@
 //! 安装器和桌面程序共享管理窗口。界面只提交明确动作，文件和系统入口由安装事务处理。
 mod reports;
+mod updates;
 mod view;
 mod win32;
 
@@ -20,6 +21,7 @@ use std::{
 enum Page {
     #[default]
     Home,
+    Settings,
     Diagnostics,
     Maintenance,
     Help,
@@ -32,6 +34,7 @@ enum Page {
 impl Page {
     fn back(self) -> Self {
         match self {
+            Self::Confirm(Action::Link(false)) => Self::Settings,
             Self::Confirm(
                 Action::Uninstall | Action::Repair | Action::Rollback | Action::Install(_),
             ) => Self::Maintenance,
@@ -62,6 +65,8 @@ struct Snapshot {
     login: bool,
     linked: bool,
     safe: bool,
+    auto: bool,
+    cached: Option<release::Notice>,
     backup: bool,
 }
 
@@ -88,6 +93,8 @@ impl Snapshot {
             login: registration::login_matches(&root.join(crate::links::SERVICE)).unwrap_or(false),
             linked: fs::read(dir.join("start-menu")).is_ok_and(|v| v == b"1"),
             safe: dir.join("safe-mode").is_file(),
+            auto: dir.join("auto-check").is_file(),
+            cached: release::Notice::read(&dir),
             backup: folder.join(deployment::BACKUP).is_file(),
         }
     }
@@ -176,49 +183,30 @@ struct Model {
     report: Report,
     record: usize,
     topic: usize,
-    latest: Option<Result<String>>,
-    checking: Option<JoinHandle<Result<String>>>,
+    latest: Option<Result<release::Notice>>,
+    checking: Option<JoinHandle<Result<release::Notice>>>,
+    next_check: Option<std::time::Instant>,
+    target: Option<updates::Offer>,
     message: String,
     error: bool,
     busy: Option<Event>,
 }
 
 impl Model {
-    // 联网只由「检查更新」触发。查询不占用安装任务，允许随时返回和关闭。
-    fn check_latest(&mut self) {
-        if self.checking.is_none() {
-            let current = self.snapshot.version.clone();
-            self.checking = Some(thread::spawn(move || {
-                release::check(current.as_deref().unwrap_or(release::CURRENT)).map(|r| r.latest)
-            }));
-        }
-    }
-
-    fn poll_latest(&mut self) -> bool {
-        if self.checking.as_ref().is_some_and(JoinHandle::is_finished)
-            && let Some(job) = self.checking.take()
-        {
-            self.latest = Some(
-                job.join()
-                    .unwrap_or_else(|_| Err("查询中断，请重试。".into())),
-            );
-            if self.page == Page::About {
-                self.snapshot = Snapshot::read(&self.root);
-                return true;
-            }
-        }
-        false
-    }
-
     fn run(&mut self, event: Event) -> JoinHandle<Result<Report>> {
         let root = self.root.clone();
         let payload = self.payload;
         self.error = false;
         self.message.clear();
         self.busy = Some(event);
+        let target = self.target.clone();
         thread::spawn(move || match event {
             Event::Check if installer::installed(&root) => Ok(Report::diagnose(&root)),
             Event::Check => preflight(),
+            Event::Run(Action::Update) => {
+                target.ok_or("请重新检查更新。")?.apply(&root, payload)?;
+                Ok(Report::default())
+            }
             Event::Run(action) => {
                 installer::execute(&root, action, payload)?;
                 Ok(Report::default())
@@ -249,10 +237,14 @@ impl Model {
             return;
         }
         self.report = Report::default();
+        self.target = None;
         let Some(Event::Run(action)) = event else {
             return;
         };
         self.page = match action {
+            Action::Login(_) | Action::Link(_) | Action::Safe(_) | Action::AutoCheck(_) => {
+                Page::Settings
+            }
             Action::Install(Some(Mode::Full)) => Page::Welcome,
             Action::Uninstall => Page::Removed,
             _ => Page::Home,
@@ -282,8 +274,7 @@ pub fn open(root: Result<PathBuf>, payload: Option<&'static [u8]>, entry: Option
         let page = match entry {
             Some("--uninstall") => Page::Confirm(Action::Uninstall),
             Some("--diagnose") => Page::Diagnostics,
-            // 设置项已移到主页，兼容原设置入口。
-            Some("--settings") => Page::Home,
+            Some("--settings") if snapshot.present => Page::Settings,
             _ => Page::Home,
         };
         win32::run(Model {

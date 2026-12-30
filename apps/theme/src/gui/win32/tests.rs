@@ -2,6 +2,17 @@
 use super::*;
 use crate::{deployment::Mode, gui::Action, release};
 
+fn notice(v: &str) -> release::Notice {
+    release::Notice {
+        version: v.into(),
+        identity: Some(format!("{v}@sha256:{}", "a".repeat(64))),
+        checked: std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_secs(),
+    }
+}
+
 fn sample(installed: bool) -> Model {
     Model {
         root: r"C:\Users\Demo\.codex\codex-theme".into(),
@@ -153,7 +164,7 @@ fn about_separates_installed_binary_and_published_versions() {
         ("0.9.0", "已是最新"),
         ("0.8.0", "本机版本较新"),
     ] {
-        m.latest = Some(Ok(v.into()));
+        m.latest = Some(Ok(notice(v)));
         let result = labels(&m);
         assert!(
             result.contains("当前管理器")
@@ -172,7 +183,10 @@ fn about_separates_installed_binary_and_published_versions() {
 #[test]
 fn smooth_edges_at_each_dpi() {
     for dpi in [96, 120, 144, 192] {
-        let pixels = render(&sample(true), dpi);
+        let mut model = sample(true);
+        let pixels = render(&model, dpi);
+        model.page = Page::Settings;
+        let settings = render(&model, dpi);
         let width = px(view::WIDTH, dpi);
         let height = px(view::HEIGHT, dpi);
         let region = |area| {
@@ -181,17 +195,18 @@ fn smooth_edges_at_each_dpi() {
                 (r.left..r.right).map(move |x| ((height - 1 - y) * width + x) as usize * 4)
             })
         };
-        // 状态圆点和首个开关的左上角应有覆盖率介于前景与背景之间的像素。
-        for (area, ink, paper) in [
-            (Area(89, 63, 8, 8), view::GOOD, view::BACKGROUND),
-            (Area(540, 135, 11, 11), view::ACCENT, view::PAPER),
+        // 首页状态圆点、面板和设置开关的边缘都应有过渡像素。
+        for (area, ink, paper, buffer) in [
+            (Area(89, 63, 8, 8), view::GOOD, view::BACKGROUND, &pixels),
+            (Area(24, 104, 8, 8), view::PAPER, view::BACKGROUND, &pixels),
+            (Area(540, 113, 11, 11), view::ACCENT, view::PAPER, &settings),
         ] {
             // 排除接近纯色的像素，按当前配色检测红色通道的中间覆盖率。
-            let low = (ink >> 16) as u8;
-            let high = (paper >> 16) as u8;
+            let low = (ink.min(paper) >> 16) as u8;
+            let high = (ink.max(paper) >> 16) as u8;
             let margin = (high - low) / 8;
             let blended = region(area)
-                .filter(|&i| (low + margin..high - margin).contains(&pixels[i + 2]))
+                .filter(|&i| (low + margin..high - margin).contains(&buffer[i + 2]))
                 .count();
             assert!(blended >= 3, "{dpi} {area:?} 过渡像素 {blended}");
         }
@@ -199,7 +214,7 @@ fn smooth_edges_at_each_dpi() {
         for area in [
             Area(88, 18, 244, 36),
             Area(105, 57, 256, 42),
-            Area(40, 114, 28, 64),
+            Area(48, 124, 164, 26),
         ] {
             let mut ink = 0;
             let mut blended = 0;
@@ -223,6 +238,7 @@ fn headless_pages_and_dpi() {
         let mut m = sample(installed);
         for page in [
             Page::Home,
+            Page::Settings,
             Page::Diagnostics,
             Page::Maintenance,
             Page::Welcome,
@@ -286,8 +302,9 @@ fn home_and_maintenance_keep_their_own_actions() {
                 .iter()
                 .filter(|b| matches!(b.style, view::Style::Switch(_)))
                 .count(),
-            3
+            0
         );
+        assert!(has(Event::Go(Page::Settings)) && has(Event::Latest));
     }
     m.page = Page::Maintenance;
     for payload in [None, Some(b"sample".as_slice())] {
@@ -323,9 +340,95 @@ fn home_and_maintenance_keep_their_own_actions() {
 }
 
 #[test]
+fn home_prioritizes_available_updates_and_pins_the_confirmed_version() {
+    use crate::gui::updates::Offer;
+    let mut m = sample(true);
+    m.snapshot.version = Some("0.1.0".into());
+    assert_eq!(m.offer(), Some(Offer::Embedded));
+    m.snapshot.cached = Some(notice(release::CURRENT));
+    assert_eq!(m.offer(), Some(Offer::Embedded));
+    m.snapshot.cached = Some(notice("90.0.0"));
+    let original = m.offer().unwrap();
+    assert!(matches!(&original,Offer::Online{version,..} if version=="90.0.0"));
+    let home = Scene::build(&m);
+    let update = home
+        .buttons
+        .iter()
+        .find(|b| b.caption == "立即更新")
+        .unwrap();
+    assert_eq!(update.event, Event::Go(Page::Confirm(Action::Update)));
+    assert_eq!(update.style, view::Style::Primary);
+    assert_eq!(update.background, view::PAPER);
+    assert_eq!(
+        home.buttons
+            .iter()
+            .find(|b| b.event == Event::Latest)
+            .unwrap()
+            .background,
+        view::PAPER
+    );
+    for dpi in [96, 120, 144, 192] {
+        render(&m, dpi);
+    }
+    let root = tempfile::tempdir().unwrap();
+    m.root = root.path().to_owned();
+    let win = Window::create("版本确认测试").unwrap();
+    let mut worker = None;
+    dispatch(&win, &mut m, update.event, &mut worker);
+    assert!(worker.is_none());
+    m.snapshot.cached = Some(notice("91.0.0"));
+    assert_eq!(m.target, Some(original));
+    let confirm = Scene::build(&m);
+    assert!(
+        confirm
+            .parts
+            .iter()
+            .any(|p| matches!(p,view::Part::Text(_,s,..) if s.contains("90.0.0")))
+    );
+    assert_eq!(confirm.buttons[0].event, Event::Go(Page::Home));
+    assert_eq!(confirm.buttons[1].event, Event::Run(Action::Update));
+    dispatch(&win, &mut m, confirm.buttons[0].event, &mut worker);
+    assert!(m.target.is_none() && worker.is_none());
+}
+
+#[test]
+fn home_checks_only_when_enabled_and_never_claims_current_after_failure() {
+    let mut m = sample(true);
+    m.payload = None;
+    assert!(!m.automatic_due());
+    m.snapshot.auto = true;
+    assert_eq!(m.automatic_due(), !release::REPOSITORY.is_empty());
+    m.snapshot.cached = Some(notice(release::CURRENT));
+    assert!(!m.automatic_due() && m.offer().is_none());
+    let contains = |m: &Model, label: &str| {
+        Scene::build(m)
+            .parts
+            .iter()
+            .any(|p| matches!(p,view::Part::Text(_,s,..) if s.contains(label)))
+    };
+    assert!(contains(&m, "已是最新"));
+    m.snapshot.cached.as_mut().unwrap().checked = 1;
+    assert!(!contains(&m, "已是最新"));
+    assert_eq!(m.automatic_due(), !release::REPOSITORY.is_empty());
+    m.latest = Some(Err("离线".into()));
+    assert!(contains(&m, "离线") && !contains(&m, "已是最新"));
+    m.latest = None;
+    let mut unsigned = notice("90.0.0");
+    unsigned.identity = None;
+    m.snapshot.cached = Some(unsigned);
+    assert!(m.offer().is_none() && contains(&m, "使用新版安装包"));
+    m.snapshot.cached = Some(notice("90.0.0"));
+    m.snapshot.mode = None;
+    assert!(m.offer().is_none());
+    m.snapshot.version = None;
+    assert!(m.offer().is_none() && contains(&m, "本机版本未知"));
+}
+
+#[test]
 fn settings_rows_keep_names_actions_and_positions() {
     let mut win = Window::create("Codex Theme 设置行测试").unwrap();
     let mut m = sample(true);
+    m.page = Page::Settings;
     win.draw(&m).unwrap();
     let scene = Scene::build(&m);
     for (caption, expected) in [
@@ -335,6 +438,7 @@ fn settings_rows_keep_names_actions_and_positions() {
             Event::Go(Page::Confirm(Action::Link(false))),
         ),
         ("安全模式，已关闭", Event::Run(Action::Safe(true))),
+        ("自动检查更新，已关闭", Event::Run(Action::AutoCheck(true))),
     ] {
         let idx = scene
             .buttons
@@ -365,7 +469,7 @@ fn settings_rows_keep_names_actions_and_positions() {
     m.busy = None;
     m.page = Page::Confirm(Action::Link(false));
     let confirm = Scene::build(&m);
-    assert_eq!(m.page.back(), Page::Home);
+    assert_eq!(m.page.back(), Page::Settings);
     assert_eq!(
         confirm
             .buttons
@@ -373,7 +477,7 @@ fn settings_rows_keep_names_actions_and_positions() {
             .find(|b| b.caption == "取消")
             .unwrap()
             .event,
-        Event::Go(Page::Home)
+        Event::Go(Page::Settings)
     );
     assert_eq!(
         confirm.buttons.last().unwrap().event,
@@ -462,6 +566,11 @@ fn render_previews() {
     for (name, installed, page, dpi) in [
         ("install", false, Page::Home, 96),
         ("manage", true, Page::Home, 96),
+        ("settings", true, Page::Settings, 96),
+        ("upgrade", true, Page::Home, 96),
+        ("available", true, Page::Home, 96),
+        ("current", true, Page::Home, 96),
+        ("offline", true, Page::Home, 96),
         ("manager", true, Page::Home, 96),
         ("maintenance", true, Page::Maintenance, 96),
         ("manage-125", true, Page::Home, 120),
@@ -475,6 +584,21 @@ fn render_previews() {
     ] {
         let mut model = sample(installed);
         model.page = page;
+        match name {
+            "upgrade" => model.snapshot.version = Some("0.12.0".into()),
+            "available" => {
+                model.payload = None;
+                model.snapshot.version = Some("0.12.0".into());
+                model.latest = Some(Ok(notice(release::CURRENT)));
+            }
+            "current" => model.latest = Some(Ok(notice(release::CURRENT))),
+            "offline" => {
+                model.latest = Some(Err(
+                    "无法连接 GitHub Releases，请检查网络或使用离线安装包。".into(),
+                ))
+            }
+            _ => {}
+        }
         if page == Page::Diagnostics {
             model.report.text = format!(
                 "2026-12-30 15:41:28   ·   服务 v{}\r\n面板与主题样式已生效\r\n\r\n【正常】 常驻服务正在运行。\r\n\r\n【正常】 已启用登录自动启动。\r\n\r\n【正常】 已启用自动连接。\r\n\r\n【正常】 官方启动别名可用。\r\n\r\n【正常】 商店客户端有适配样本。\r\n\r\n【正常】 已连接 ChatGPT。",

@@ -87,6 +87,7 @@ pub enum Action {
     Login(bool),
     Link(bool),
     Safe(bool),
+    AutoCheck(bool),
 }
 
 impl Action {
@@ -152,6 +153,7 @@ fn remove(root: &Path, mode: Option<Mode>) -> Result<()> {
             deployment::REPAIR,
             maintenance::WORKER,
             "resident/last-update",
+            "resident/latest-release.json",
         ] {
             changes.remove(&folder.join(name))?;
         }
@@ -178,6 +180,7 @@ fn service_action(root: &Path, action: Action) -> Result<()> {
         Action::Login(on) => registration::set_login(root, on, changes),
         Action::Link(on) => maintenance::set(&dir, "start-menu", on),
         Action::Safe(on) => maintenance::set(&dir, "safe-mode", on),
+        Action::AutoCheck(on) => maintenance::set(&dir, "auto-check", on),
         Action::Start | Action::Stop | Action::Restart => {
             // 停止只影响本次登录。还原 enabled 后下次登录仍遵循用户设置。
             if action != Action::Start {

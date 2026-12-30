@@ -79,6 +79,7 @@ impl Controls {
             let task = self.pending.take().unwrap();
             match task.join().unwrap_or_else(|_| Err("版本检查失败。".into())) {
                 Ok(info) => {
+                    info.remember(dir);
                     self.message = if !info.newer {
                         "已是最新版本。".into()
                     } else {

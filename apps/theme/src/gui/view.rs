@@ -33,6 +33,7 @@ pub(super) enum Style {
 }
 pub(super) struct Button {
     pub rect: Area,
+    pub background: u32,
     pub caption: String,
     pub glyph: char,
     pub event: Event,
@@ -81,8 +82,27 @@ impl Scene {
             .push(Part::Text(rect, text.into(), size, color, layout));
     }
     fn button(&mut self, rect: Area, caption: &str, glyph: char, event: Event, style: Style) {
+        // 原生按钮自行绘制整块矩形，圆角外和透明按钮应延续所在面板的底色。
+        let Area(x, y, w, h) = rect;
+        let background = self
+            .parts
+            .iter()
+            .rev()
+            .find_map(|part| match part {
+                Part::Fill(Area(left, top, width, height), color, _)
+                    if x >= *left
+                        && y >= *top
+                        && x + w <= left + width
+                        && y + h <= top + height =>
+                {
+                    Some(*color)
+                }
+                _ => None,
+            })
+            .unwrap_or(BACKGROUND);
         self.buttons.push(Button {
             rect,
+            background,
             caption: caption.into(),
             glyph,
             event,
@@ -142,6 +162,8 @@ impl Scene {
             "正在处理…"
         } else if !m.message.is_empty() {
             &m.message
+        } else if !s.running {
+            "未连接 ChatGPT"
         } else if s.status.starts_with("已连接 · 在 ChatGPT 设置") {
             "已连接 ChatGPT"
         } else {
@@ -155,10 +177,10 @@ impl Scene {
                 "服务已停止"
             },
         );
-        if let Some(version) = &s.version {
+        if s.safe {
             self.text(
                 Area(206, if status.is_empty() { 36 } else { 20 }, 136, 36),
-                format!("v{version}"),
+                "安全模式",
                 14,
                 MUTED,
                 Layout::Left,
@@ -194,9 +216,33 @@ impl Scene {
             );
         }
 
+        self.versions(m);
+        for (i, (caption, glyph, page)) in [
+            ("运行诊断", '\u{e9d9}', Page::Diagnostics),
+            ("服务设置", '\u{e713}', Page::Settings),
+            ("程序维护", '\u{e90f}', Page::Maintenance),
+            ("使用帮助", '\u{e897}', Page::Help),
+            ("关于软件", '\u{e946}', Page::About),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.button(
+                Area(22 + i as i32 * 116, FOOTER, 116, 44),
+                caption,
+                glyph,
+                Event::Go(page),
+                Style::Quiet,
+            );
+        }
+    }
+
+    fn settings(&mut self, m: &Model) {
+        self.header("服务设置");
+        let s = &m.snapshot;
         self.rows(
-            104,
-            68,
+            80,
+            72,
             &[
                 (
                     "登录自动启动",
@@ -215,6 +261,12 @@ impl Scene {
                     Style::Switch(s.linked),
                 ),
                 (
+                    "自动检查更新",
+                    '\u{e72c}',
+                    Event::Run(Action::AutoCheck(!s.auto)),
+                    Style::Switch(s.auto),
+                ),
+                (
                     "安全模式",
                     '\u{ea18}',
                     Event::Run(Action::Safe(!s.safe)),
@@ -222,21 +274,100 @@ impl Scene {
                 ),
             ],
         );
-        for (i, (caption, glyph, page)) in [
-            ("运行诊断", '\u{e9d9}', Page::Diagnostics),
-            ("程序维护", '\u{e90f}', Page::Maintenance),
-            ("使用帮助", '\u{e897}', Page::Help),
-            ("关于软件", '\u{e946}', Page::About),
+    }
+
+    fn versions(&mut self, m: &Model) {
+        let s = &m.snapshot;
+        let offer = m.offer();
+        let latest = m.notice();
+        self.fill(Area(MARGIN, 104, CONTENT, 220), PAPER, 8);
+        let installed = s
+            .version
+            .as_ref()
+            .map_or_else(|| "未知".into(), |v| format!("v{v}"));
+        let published = latest.map_or_else(|| "—".into(), |n| format!("v{}", n.version));
+        for (i, (label, value)) in [
+            ("已安装服务", installed),
+            (
+                if m.payload.is_some() {
+                    "当前安装包"
+                } else {
+                    "当前管理器"
+                },
+                format!("v{}", release::CURRENT),
+            ),
+            (
+                if latest.is_some_and(|n| !n.fresh())
+                    || (latest.is_some() && matches!(m.latest, Some(Err(_))))
+                {
+                    "上次检查版本"
+                } else {
+                    "最新正式版"
+                },
+                published,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
+            let x = 48 + 184 * i as i32;
+            self.text(Area(x, 124, 164, 26), label, 14, MUTED, Layout::Left);
+            self.text(Area(x, 153, 164, 38), value, 20, INK, Layout::Left);
+        }
+        self.fill(Area(48, 208, 528, 1), LINE, 0);
+        let (icon, color, heading, detail) = update_status(m, offer.as_ref());
+        self.text(
+            Area(44, 244, 36, 44),
+            icon.to_string(),
+            23,
+            color,
+            Layout::Icon,
+        );
+        self.text(
+            Area(
+                92,
+                if detail.is_empty() { 244 } else { 228 },
+                if offer.is_some() { 232 } else { 328 },
+                44,
+            ),
+            heading,
+            17,
+            color,
+            Layout::Left,
+        );
+        if !detail.is_empty() {
+            self.text(
+                Area(92, 268, if offer.is_some() { 232 } else { 338 }, 44),
+                detail,
+                13,
+                MUTED,
+                Layout::Block,
+            );
+        }
+        if offer.is_some() {
+            if m.checking.is_none() {
+                self.button(
+                    Area(328, 244, 104, 44),
+                    "检查更新",
+                    '\0',
+                    Event::Latest,
+                    Style::Quiet,
+                );
+            }
             self.button(
-                Area(MARGIN + i as i32 * 144, FOOTER, 144, 44),
-                caption,
-                glyph,
-                Event::Go(page),
-                Style::Quiet,
+                Area(440, 244, 136, 44),
+                "立即更新",
+                '\0',
+                Event::Go(Page::Confirm(Action::Update)),
+                Style::Primary,
+            );
+        } else if m.checking.is_none() {
+            self.button(
+                Area(440, 244, 136, 44),
+                "检查更新",
+                '\0',
+                Event::Latest,
+                Style::Secondary,
             );
         }
     }
@@ -400,7 +531,17 @@ impl Scene {
 
     fn confirm(&mut self, action: Action, m: &Model) {
         use Action::*;
+        let update;
         let (title, detail, yes) = match action {
+            Update => {
+                let target = m.target.as_ref().expect("进入确认页前固定更新目标");
+                update = format!(
+                    "{} v{}。更新会重启服务，保留安装模式和个人设置。",
+                    target.description(),
+                    target.version()
+                );
+                ("更新服务？", update.as_str(), "确认更新")
+            }
             Stop => (
                 "停止服务？",
                 "已连接的窗口将恢复官方外观。登录启动设置保持不变。",
@@ -558,10 +699,12 @@ impl Scene {
         let latest = if m.checking.is_some() {
             "正在查询 GitHub…".into()
         } else {
-            match &m.latest {
-                None => "尚未检查".into(),
-                Some(Err(reason)) => reason.clone(),
-                Some(Ok(v)) => {
+            match (&m.latest, m.notice()) {
+                (Some(Err(reason)), _) => reason.clone(),
+                (_, None) => "尚未检查".into(),
+                (_, Some(info)) if !info.fresh() => format!("v{}   ·   上次检查", info.version),
+                (_, Some(info)) => {
+                    let v = &info.version;
                     let hint = match installed.and_then(release::version) {
                         Some(local) if Some(local) < release::version(v) => "   ·   有新版本",
                         Some(local) if Some(local) > release::version(v) => "   ·   本机版本较新",
@@ -634,6 +777,7 @@ impl Scene {
         match m.page {
             Page::Home if m.snapshot.present => v.home(m),
             Page::Home => v.install(m),
+            Page::Settings => v.settings(m),
             Page::Maintenance => v.maintenance(m),
             Page::Diagnostics => v.diagnostics(m),
             Page::Help => v.help(m.topic),
@@ -653,11 +797,12 @@ impl Scene {
             }
         }
         if let Some(task) = m.busy
-            && !(m.page == Page::Home && m.snapshot.present)
+            && !(matches!(m.page, Page::Home | Page::Settings) && m.snapshot.present)
         {
             let label = match task {
                 Event::Check => "正在检查环境…",
                 Event::Run(Action::Uninstall) => "正在卸载…",
+                Event::Run(Action::Update) => "正在校验并更新服务…",
                 Event::Run(Action::Install(_)) => "正在安装并验证…",
                 _ => "正在处理…",
             };
@@ -678,4 +823,63 @@ fn upgrade(m: &Model) -> bool {
     m.payload.is_some()
         && m.snapshot.version.as_deref().and_then(release::version)
             < release::version(release::CURRENT)
+}
+
+fn update_status(m: &Model, offer: Option<&super::updates::Offer>) -> (char, u32, String, String) {
+    use super::updates::Offer;
+    if let Some(target) = offer {
+        let detail = match target {
+            _ if m.checking.is_some() => "正在检查最新正式版…",
+            Offer::Embedded if matches!(m.latest, Some(Err(_))) => "在线检查失败，可使用安装包更新",
+            Offer::Embedded => "可使用当前安装包离线更新",
+            Offer::Online { .. } if matches!(m.latest, Some(Err(_))) => {
+                "上次检查发现新版，当前查询失败"
+            }
+            Offer::Online { .. } => "来自 GitHub 正式版",
+        };
+        return (
+            '\u{e896}',
+            ACCENT,
+            format!("发现新版本 v{}", target.version()),
+            detail.into(),
+        );
+    }
+    if m.checking.is_some() {
+        return ('\u{e72c}', INK, "正在查询最新正式版".into(), String::new());
+    }
+    if let Some(Err(reason)) = &m.latest {
+        return ('\u{e946}', INK, "未获取到最新版本".into(), reason.clone());
+    }
+    let Some(n) = m.notice() else {
+        return (
+            '\u{e72c}',
+            INK,
+            "尚未检查更新".into(),
+            if m.snapshot.auto {
+                String::new()
+            } else {
+                "自动检查已关闭".into()
+            },
+        );
+    };
+    let Some(installed) = m.snapshot.version.as_deref().and_then(release::version) else {
+        return (
+            '\u{e946}',
+            INK,
+            "本机版本未知".into(),
+            "请使用完整安装包修复".into(),
+        );
+    };
+    let (icon, color, heading, detail) = match release::version(&n.version) {
+        Some(v) if v > installed => (
+            '\u{e946}',
+            ACCENT,
+            "有新版本可用",
+            "暂不支持在线更新，请使用新版安装包",
+        ),
+        _ if !n.fresh() => ('\u{e72c}', INK, "需要重新检查更新", ""),
+        Some(v) if v < installed => ('\u{e73e}', INK, "本机版本较新", ""),
+        _ => ('\u{e73e}', INK, "已是最新版本", ""),
+    };
+    (icon, color, heading.into(), detail.into())
 }

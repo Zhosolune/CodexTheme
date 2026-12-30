@@ -297,7 +297,7 @@ impl Canvas<'_> {
         let focus = !disabled && state & ODS_FOCUS != 0 && KEYBOARD.get();
         let pressed = !disabled && state & ODS_SELECTED != 0;
         let hover = !disabled && hover;
-        let base = if row { PAPER } else { BACKGROUND };
+        let base = b.background;
         self.fill(whole, base, 0);
         let (bg, fg) = match b.style {
             _ if disabled => (base, MUTED),
@@ -779,6 +779,12 @@ fn dispatch(
     m.error = false;
     match event {
         Event::Go(page) => {
+            if page == Page::Confirm(super::Action::Update) {
+                let Some(target) = m.offer() else { return };
+                m.target = Some(target);
+            } else {
+                m.target = None;
+            }
             m.page = page;
             m.snapshot = Snapshot::read(&m.root);
             if page == Page::Diagnostics {
@@ -815,6 +821,9 @@ pub(super) fn run(mut m: Model) -> Result<()> {
     } else {
         None
     };
+    if m.automatic_due() {
+        m.check_latest();
+    }
     win.draw(&m)?;
     let hwnd = win.hwnd;
     let mut refreshed = Instant::now();
@@ -840,7 +849,10 @@ pub(super) fn run(mut m: Model) -> Result<()> {
             match msg.message {
                 WM_TIMER if msg.hwnd == hwnd => {
                     win.hover();
-                    if m.poll_latest() {
+                    if m.automatic_due() {
+                        m.check_latest();
+                        win.draw(&m)?;
+                    } else if m.poll_latest() {
                         win.draw(&m)?;
                     }
                     if worker.as_ref().is_some_and(JoinHandle::is_finished)
@@ -859,6 +871,10 @@ pub(super) fn run(mut m: Model) -> Result<()> {
                         refreshed = Instant::now();
                         let next = Snapshot::read(&m.root);
                         if next != m.snapshot || !m.message.is_empty() {
+                            if next.cached != m.snapshot.cached && next.cached.is_some() {
+                                // 后台服务可能刚完成检查，用新结果替换上次查询失败的消息。
+                                m.latest = None;
+                            }
                             m.message.clear();
                             m.snapshot = next;
                             win.draw(&m)?;
@@ -891,6 +907,7 @@ pub(super) fn run(mut m: Model) -> Result<()> {
                         break;
                     }
                     m.page = m.page.back();
+                    m.target = None;
                     m.message.clear();
                     win.draw(&m)?;
                 }

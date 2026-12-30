@@ -108,6 +108,74 @@ pub struct Release {
     assets: Vec<Asset>,
 }
 
+/// 管理窗口只缓存版本和校验标识。实际安装始终在持锁后重查固定发布源。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub version: String,
+    pub identity: Option<String>,
+    pub checked: u64,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl Notice {
+    pub fn fresh(&self) -> bool {
+        now()
+            .checked_sub(self.checked)
+            .is_some_and(|age| age < 86400)
+    }
+
+    pub fn read(dir: &Path) -> Option<Self> {
+        let path = dir.join("latest-release.json");
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 1024 {
+            return None;
+        }
+        let info: Self = serde_json::from_slice(&changes::read(&path).ok()??).ok()?;
+        version(&info.version)?;
+        if let Some(id) = &info.identity {
+            let digest = id.strip_prefix(&format!("{}@sha256:", info.version))?;
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+        }
+        Some(info)
+    }
+}
+
+impl Release {
+    pub(crate) fn notice(&self) -> Notice {
+        Notice {
+            version: self.latest.clone(),
+            identity: self.identity().ok(),
+            checked: now(),
+        }
+    }
+
+    /// 为同一安装的服务和桌面管理器共享检查结果。缓存失败不影响当前检查。
+    pub fn remember(&self, dir: &Path) {
+        use std::os::windows::fs::MetadataExt;
+        if !dir.ends_with(".local/resident") || !dir.join("enabled").is_file() {
+            return;
+        }
+        for path in dir.ancestors().take(2) {
+            if !std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+            {
+                return;
+            }
+        }
+        if let Ok(data) = serde_json::to_vec(&self.notice()) {
+            let _ = crate::storage::atomic_write(&dir.join("latest-release.json"), &data);
+        }
+    }
+}
+
 fn asset(assets: &[Asset], kind: &str) -> Result<Asset> {
     let name = format!("CodexTheme-{kind}-{ARCH}.zip");
     let mut matches = assets.iter().filter(|a| a.name == name);
@@ -304,6 +372,31 @@ mod tests {
     fn info(version: &str, update: &[u8], fonts: &[u8]) -> Value {
         json!({"tag_name":format!("v{version}"),"body":"<p>说明</p>","draft":false,"prerelease":false,"immutable":true,
           "assets":[item("Update",1,update),item("Fonts",2,fonts)]})
+    }
+
+    #[test]
+    fn cache_only_shares_release_metadata_and_rejects_invalid_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".local/resident");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("enabled"), b"1").unwrap();
+        let release = parse(
+            info("1.10.0", b"bundle", b"fonts").to_string().as_bytes(),
+            "1.9.0",
+        )
+        .unwrap();
+        release.remember(&dir);
+        let mut cached = Notice::read(&dir).unwrap();
+        assert!(cached.fresh());
+        assert_eq!(cached.identity, Some(release.identity().unwrap()));
+        let path = dir.join("latest-release.json");
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("http") && !raw.contains("说明"));
+        cached.version = "2.0.0".into();
+        fs::write(&path, serde_json::to_vec(&cached).unwrap()).unwrap();
+        assert!(Notice::read(&dir).is_none());
+        fs::write(&path, b"broken").unwrap();
+        assert!(Notice::read(&dir).is_none());
     }
 
     #[test]
