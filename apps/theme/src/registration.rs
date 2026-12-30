@@ -9,11 +9,13 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
     thread,
     time::Duration,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// 检查当前目录的主题服务是否持有独占锁。
 pub fn service_running(dir: &Path) -> bool {
@@ -31,7 +33,7 @@ pub fn status(folder: &Path) -> Value {
     let label = if running {
         fs::read_to_string(dir.join("status")).unwrap_or("常驻服务启动中".into())
     } else if installed {
-        "服务已停止，请点击修复".into()
+        "服务已停止，可在服务概览中启动。".into()
     } else {
         "登录后自动应用主题".into()
     };
@@ -283,6 +285,30 @@ pub fn resume(folder: &Path) -> Result<()> {
     launch(folder, false, None)
 }
 
+// Stdio::null() 只替换子进程的标准流。Windows 还会复制可继承的原始管道句柄，
+// 导致管理程序退出后，等待 JSON 结束的父进程仍被服务阻塞。
+fn isolate_pipes() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    // SAFETY: 仅取消本进程标准管道的隐式继承，不关闭句柄，管理程序仍可正常输出。
+    unsafe {
+        for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(stream);
+            if !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err("无法隔离管理程序的标准管道。".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 // 新服务需持锁并写入新的会话标记，避免把初始化中途退出当作安装成功。
 fn launch(folder: &Path, require_owner: bool, version: Option<&str>) -> Result<()> {
     let dir = folder.join("resident");
@@ -297,9 +323,10 @@ fn launch(folder: &Path, require_owner: bool, version: Option<&str>) -> Result<(
     let owner = dir.join("owner");
     let previous = fs::read_to_string(&owner).ok();
     let mut command = Command::new(root.join(SERVICE));
-    // 常驻子进程不能持有 Agent 正在等待结束的 JSON 管道。
+    isolate_pipes()?;
     command
         .current_dir(root)
+        .creation_flags(CREATE_NO_WINDOW)
         .env_remove("CODEX_THEME_HEALTH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

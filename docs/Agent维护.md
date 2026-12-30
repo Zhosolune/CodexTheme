@@ -34,8 +34,8 @@ Get-FileHash -LiteralPath $setup -Algorithm SHA256
 
 | 目标 | 调用 | 后续处理 |
 | --- | --- | --- |
-| 仅服务安装 | `& $setup install --service-only --json` | 不安装管理窗口与托盘。旧写法 install 默认仅服务 |
-| 完整安装 | `& $setup install --full --json` | 添加图形管理窗口、开始菜单、托盘、卸载记录及离线修复材料 |
+| 仅服务安装 | `& $setup install --service-only --json` | 不安装独立管理窗口。旧写法 install 默认仅服务 |
+| 完整安装 | `& $setup install --full --json` | 添加图形管理窗口、开始菜单入口、卸载记录及离线修复材料。服务独立在后台运行，无托盘图标 |
 | 管理服务 | `& $cli restart --json` | 同样支持 start、stop。停止不更改下次登录行为 |
 | 登录启动 | `& $cli login off --json` | on 恢复，独立于原版图标联动 |
 | 读取维护状态 | `& $service status --json` | 不联网，检查配置、自动检查与备份 |

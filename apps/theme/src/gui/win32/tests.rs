@@ -4,7 +4,7 @@ use crate::{deployment::Mode, gui::Action, release};
 
 fn sample(installed: bool) -> Model {
     Model {
-        root: r"C:\Users\Demo\AppData\Local\Programs\CodexTheme".into(),
+        root: r"C:\Users\Demo\.codex\codex-theme".into(),
         payload: Some(b"sample"),
         snapshot: if installed {
             Snapshot {
@@ -92,6 +92,7 @@ fn headless_pages_and_dpi() {
             Page::Welcome,
             Page::Help,
             Page::About,
+            Page::Confirm(Action::Stop),
             Page::Confirm(Action::Uninstall),
             Page::Removed,
         ] {
@@ -118,6 +119,38 @@ fn headless_pages_and_dpi() {
                     "{page:?} {dpi}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn closing_the_manager_never_confirms_stop() {
+    let mut win = Window::create("Codex Theme 关闭测试").unwrap();
+    let mut m = sample(true);
+    m.payload = None;
+    for page in [Page::Home, Page::Confirm(Action::Stop)] {
+        m.page = page;
+        win.draw(&m).unwrap();
+        let stop = Scene::build(&m)
+            .buttons
+            .iter()
+            .position(|b| b.caption == "停止服务")
+            .unwrap();
+        let expected = if page == Page::Home {
+            Event::Go(Page::Confirm(Action::Stop))
+        } else {
+            Event::Run(Action::Stop)
+        };
+        assert_eq!(
+            win.event(FIRST + stop, win.controls[stop] as LPARAM),
+            Some(expected)
+        );
+        // SAFETY: 只读取本测试隐藏窗口的关闭事件，不执行停服动作。
+        unsafe {
+            SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+            let mut msg = MSG::default();
+            assert_ne!(PeekMessageW(&mut msg, win.hwnd, CLICK, CLICK, PM_REMOVE), 0);
+            assert_eq!(win.event(msg.wParam, msg.lParam), Some(Event::Close));
         }
     }
 }

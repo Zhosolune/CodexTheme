@@ -1073,15 +1073,13 @@ pub(super) fn run(
 ) -> Result<()> {
     let mut health = std::env::var_os("CODEX_THEME_HEALTH").is_some();
     let mut upgrade = edge.is_none() && !registration::migrated(dir, installation);
-    // 登录启动时，托盘、主题库与浏览器发现均不得阻塞原版入口监听。
+    // 登录启动时，主题库与浏览器发现均不得阻塞原版入口监听。
     let mut watch = if edge.is_none() && !health && dir.join("start-menu").is_file() {
         LaunchWatch::start(dir, installation).ok()
     } else {
         None
     };
     let mut driver = Driver::new(dir, installation)?;
-    let _tray =
-        (edge.is_none() && !cfg!(test)).then(|| folder.parent().and_then(crate::tray::Tray::start));
     let mut session = None::<Session>;
     let mut next = Instant::now();
     let mut fast_until = next;

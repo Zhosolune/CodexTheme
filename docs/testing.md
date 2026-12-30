@@ -22,9 +22,9 @@
 ### 安装与诊断
 
 - `cargo test --locked -p codex-theme --lib gui::` 用内存画布检查 100%、125%、150%、200% 缩放的布局，在隐藏窗口验证按钮路由。测试使用模拟状态，不读取实际主题库。
-- 打包后可运行 `cargo test --locked -p codex-theme --bin CodexTheme-Setup isolated_manager_windows -- --ignored`。在独立不可见桌面启动发布版安装器与管理器，只导航到帮助、设置和取消卸载，不触发安装或停服。
+- 打包后运行 `cargo test --locked -p codex-theme --bin CodexTheme-Setup isolated_manager_windows -- --ignored`。在独立不可见桌面使用安装包、管理器和服务的临时副本，关闭原版联动与自动检查。核对帮助、设置和取消卸载，再从管理器启动服务，关窗后用安装包和管理器分别查看状态、运行诊断。每次关窗后检查服务仍持锁、会话标识不变、无管理或托盘窗口。确认停服后重开仍为已停止，启用记录保留。最后通过临时 CLI 执行 `start --json`，确认服务持锁期间就能读完输出并收到退出码。只启停测试目录内的服务，不写入系统入口。
 - `cargo test --locked -p codex-theme --lib volatile_login -- --ignored` 还会将命令行 PATH、卸载记录和登录项绑定到随机易失键，并把管理入口限定在临时目录。使用模拟程序文件测试完整版安装、修复、切换模式、冲突撤销、卸载与个人数据保留。
-- `verify_delivery` 还会在临时目录调用打包的 CLI 卸载仅服务副本，验证命令程序自行删除及个人配置保留。需能只读核对当前用户登录项，随机路径不匹配真实服务。
+- `verify_delivery` 还会在临时目录调用打包的 CLI 卸载仅服务副本，验证命令程序自行删除及个人配置保留。需能只读核对当前用户登录项，随机路径不匹配真实服务。安装包只在同目录服务和安装标记齐全时调用。卸载后用临时目录下重新放置的 CLI 检查重复卸载，避免安装包改用注册表登记位置。
 
 - `cargo test --locked -p codex-theme --lib verify_suspended_alias -- --ignored --nocapture` 走正式联动的候选进程创建和核验流程，仅回收本轮挂起进程。另用 `cargo test --locked -p codex-theme --lib real_alias_shortcuts -- --ignored` 在临时目录验证指向真实商店版本的六个旧入口、过期路径、AppsFolder 原件、回滚与还原，不触及现有快捷方式。
 - `cargo test --locked -p codex-theme --bin CodexThemeService isolated_store_updater -- --ignored --nocapture` 通过官方别名启动独立、未登录的联网实例，等待宿主的后台更新检查，最长 360 秒。只汇总本轮更新器事件和官方清单响应，临时网络日志随目录清理。该项不触发手动安装或重启。清单 HTTP 成功表示更新器已发出请求并收到响应，是否有可用更新以明确的检查结果为准。

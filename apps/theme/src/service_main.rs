@@ -5,7 +5,6 @@ pub mod cdp;
 mod controls;
 mod diagnostics;
 mod history;
-mod tray;
 mod wake;
 use codex_theme::{links, target, windows};
 pub mod service;

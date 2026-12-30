@@ -65,7 +65,7 @@ fn icon() -> Vec<u8> {
     data
 }
 
-/// 为安装器、管理器、控制台工具和托盘共用一个带版本的资源文件。
+/// 安装器、管理器、控制台工具和后台服务共用一个带版本的资源文件。
 pub fn compile(out: &Path) {
     println!("cargo:rerun-if-changed=resources.rs");
     let ico = out.join("theme.ico");

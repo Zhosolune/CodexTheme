@@ -93,6 +93,10 @@ fn verify_delivery() {
     fs::write(local.join("version"), release::CURRENT).unwrap();
     fs::write(resident.join("choice"), b"personal").unwrap();
     let call = |program: &Path, args: &[&str], code: i32| {
+        // 安装包会优先于环境变量查找注册表中的现有安装。只在同目录标记齐全时调用。
+        if program == installer {
+            assert!(cli.is_file() && resident.join("port").is_file());
+        }
         let result = std::process::Command::new(program)
             .current_dir(temp.path())
             .env("LOCALAPPDATA", temp.path())
@@ -154,7 +158,12 @@ fn verify_delivery() {
     call(&tool, &["uninstall"], 0);
     assert!(!tool.exists() && !cli.exists() && !local.join("installed").exists());
     assert_eq!(fs::read(resident.join("choice")).unwrap(), b"personal");
-    call(&installer, &["uninstall"], 1);
+    // 卸载已移除同目录标记。用只认自身 bin 上级目录的 CLI 校验重复卸载。
+    fs::write(&tool, bundle.file(CLI).unwrap()).unwrap();
+    let repeated = call(&tool, &["uninstall"], 1);
+    assert_eq!(repeated["error"], "未找到此目录的安装记录。");
+    assert!(tool.is_file());
+    assert_eq!(fs::read(resident.join("choice")).unwrap(), b"personal");
     let dir = temp.path().to_path_buf();
     temp.close().unwrap();
     assert!(!dir.exists());

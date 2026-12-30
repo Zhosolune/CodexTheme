@@ -1,8 +1,9 @@
 Codex Theme · Windows 当前用户安装版
 
-双击安装包，点击「立即安装」。完整版在开始菜单添加 Codex Theme，并随服务提供系统托盘入口。
-关闭管理窗口不会停止服务。使用「运行诊断」可复制脱敏报告。使用「服务设置」管理登录启动、原版联动和安全模式。
-只需要服务时在 PowerShell 运行 .\CodexTheme-Setup-x64.exe install --service-only | Out-Host，无管理窗口与托盘。
+双击安装包，点击「立即安装」。完整版在开始菜单添加 Codex Theme。
+关闭安装或管理窗口后，主题服务继续在后台运行，不显示托盘图标。从开始菜单打开 Codex Theme 或再次双击安装包即可查看状态。
+使用「运行诊断」可复制脱敏报告。「服务概览」可启动、重启或停止服务。「服务设置」可管理登录启动、原版联动和安全模式。
+只需要服务时在 PowerShell 运行 .\CodexTheme-Setup-x64.exe install --service-only | Out-Host，不安装独立管理窗口。
 全新安装默认使用 %USERPROFILE%\.codex\codex-theme。已设置绝对路径 CODEX_HOME 时使用其下的 codex-theme。旧版在原目录维护。
 两种模式都向当前用户 PATH 添加专用 bin 目录。新开终端即可使用 codex-theme 命令。
 同一时间只能在一个窗口确认导入主题。其他窗口可切换已有主题。确认、取消、离开 Codex Theme 设置页、关闭该窗口或等待 120 秒后，其他窗口可重新导入。

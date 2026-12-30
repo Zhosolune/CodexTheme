@@ -196,7 +196,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         "service",
         running,
         "常驻服务正在运行",
-        "常驻服务未运行，请运行安装器修复。",
+        "常驻服务未运行。可在「服务概览」点击「启动服务」，或运行 codex-theme start。",
     );
     let missing = ["sarasa", "slab", "inter", "google", "googleCode"]
         .into_iter()
