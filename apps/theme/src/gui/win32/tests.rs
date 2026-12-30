@@ -22,7 +22,7 @@ fn sample(installed: bool) -> Model {
             Snapshot::default()
         },
         report: Report {
-            title: "已找到 Microsoft Store 版 ChatGPT  26.1218.6710.0".into(),
+            title: "Microsoft Store 版  26.1218.6710.0".into(),
             ..Report::default()
         },
         ..Model::default()
@@ -101,18 +101,25 @@ fn smooth_edges_at_each_dpi() {
                 (r.left..r.right).map(move |x| ((height - 1 - y) * width + x) as usize * 4)
             })
         };
-        // 圆点和主按钮左上角应有覆盖率介于前景与背景之间的像素。
-        for area in [Area(250, 134, 10, 10), Area(224, 272, 8, 8)] {
+        // 状态圆点和首个开关的左上角应有覆盖率介于前景与背景之间的像素。
+        for (area, ink, paper) in [
+            (Area(89, 63, 8, 8), view::GOOD, view::BACKGROUND),
+            (Area(540, 135, 11, 11), view::ACCENT, view::PAPER),
+        ] {
+            // 排除接近纯色的像素，按当前配色检测红色通道的中间覆盖率。
+            let low = (ink >> 16) as u8;
+            let high = (paper >> 16) as u8;
+            let margin = (high - low) / 8;
             let blended = region(area)
-                .filter(|&i| (90..200).contains(&pixels[i + 2]))
+                .filter(|&i| (low + margin..high - margin).contains(&pixels[i + 2]))
                 .count();
             assert!(blended >= 3, "{dpi} {area:?} 过渡像素 {blended}");
         }
         // 深蓝文字和图标在浅色背景上，灰度抗锯齿不会产生红色溢边。
         for area in [
-            Area(224, 24, 560, 38),
-            Area(224, 64, 560, 24),
-            Area(25, 104, 25, 44),
+            Area(88, 18, 244, 36),
+            Area(105, 57, 256, 42),
+            Area(40, 114, 28, 64),
         ] {
             let mut ink = 0;
             let mut blended = 0;
@@ -137,7 +144,7 @@ fn headless_pages_and_dpi() {
         for page in [
             Page::Home,
             Page::Diagnostics,
-            Page::Settings,
+            Page::Maintenance,
             Page::Welcome,
             Page::Help,
             Page::About,
@@ -163,7 +170,7 @@ fn headless_pages_and_dpi() {
                         .as_chunks::<4>()
                         .0
                         .iter()
-                        .any(|p| p[..3] == view::RAIL.to_le_bytes()[..3]),
+                        .any(|p| p[..3] == view::BACKGROUND.to_le_bytes()[..3]),
                     "{page:?} {dpi}"
                 );
                 assert!(
@@ -183,16 +190,68 @@ fn headless_pages_and_dpi() {
 }
 
 #[test]
+fn home_and_maintenance_keep_their_own_actions() {
+    let mut m = sample(true);
+    for running in [false, true] {
+        m.snapshot.running = running;
+        let home = Scene::build(&m);
+        let has = |event| home.buttons.iter().any(|b| b.event == event);
+        assert!(has(Event::Go(Page::Maintenance)));
+        assert_eq!(has(Event::Run(Action::Start)), !running);
+        assert_eq!(has(Event::Run(Action::Restart)), running);
+        assert_eq!(has(Event::Go(Page::Confirm(Action::Stop))), running);
+        assert!(!has(Event::Go(Page::Confirm(Action::Uninstall))));
+        assert_eq!(
+            home.buttons
+                .iter()
+                .filter(|b| matches!(b.style, view::Style::Switch(_)))
+                .count(),
+            3
+        );
+    }
+    m.page = Page::Maintenance;
+    for payload in [None, Some(b"sample".as_slice())] {
+        for backup in [false, true] {
+            m.payload = payload;
+            m.snapshot.backup = backup;
+            let menu = Scene::build(&m);
+            let has = |action| {
+                menu.buttons
+                    .iter()
+                    .any(|b| b.event == Event::Go(Page::Confirm(action)))
+            };
+            assert!(has(Action::Repair) && has(Action::Uninstall));
+            assert_eq!(has(Action::Rollback), backup);
+            assert_eq!(
+                has(Action::Install(Some(Mode::ServiceOnly))),
+                payload.is_some()
+            );
+            assert_eq!(menu.buttons[0].event, Event::Go(Page::Home));
+            for button in &menu.buttons[1..] {
+                let Event::Go(Page::Confirm(action)) = button.event else {
+                    panic!("维护操作缺少确认")
+                };
+                m.page = Page::Confirm(action);
+                let confirm = Scene::build(&m);
+                assert_eq!(confirm.buttons[0].event, Event::Go(Page::Maintenance));
+                assert_eq!(confirm.buttons[1].event, Event::Run(action));
+                assert_eq!(m.page.back(), Page::Maintenance);
+                m.page = Page::Maintenance;
+            }
+        }
+    }
+}
+
+#[test]
 fn settings_rows_keep_names_actions_and_positions() {
     let mut win = Window::create("Codex Theme 设置行测试").unwrap();
     let mut m = sample(true);
-    m.page = Page::Settings;
     win.draw(&m).unwrap();
     let scene = Scene::build(&m);
     for (caption, expected) in [
         ("登录自动启动，已开启", Event::Run(Action::Login(false))),
         (
-            "原版图标联动，已开启",
+            "启动 ChatGPT 时自动连接，已开启",
             Event::Go(Page::Confirm(Action::Link(false))),
         ),
         ("安全模式，已关闭", Event::Run(Action::Safe(true))),
@@ -211,7 +270,7 @@ fn settings_rows_keep_names_actions_and_positions() {
             assert_eq!(String::from_utf16_lossy(&name[..n as usize]), caption);
             assert_ne!(GetClientRect(child, &mut bounds), 0);
         }
-        assert!(bounds.right >= px(560, win.dpi) && bounds.bottom >= px(94, win.dpi));
+        assert!(bounds.right >= px(560, win.dpi) && bounds.bottom >= px(63, win.dpi));
         assert_eq!(win.event(FIRST + idx, child as LPARAM), Some(expected));
     }
     m.busy = Some(Event::Run(Action::Login(false)));
@@ -219,19 +278,14 @@ fn settings_rows_keep_names_actions_and_positions() {
     let busy = Scene::build(&m);
     assert_eq!(busy.buttons.len(), scene.buttons.len());
     for (idx, b) in busy.buttons.iter().enumerate() {
-        let before = rect(scene.buttons[idx].rect, win.dpi);
-        let after = rect(b.rect, win.dpi);
-        assert_eq!(
-            (before.left, before.top, before.right, before.bottom),
-            (after.left, after.top, after.right, after.bottom)
-        );
+        assert_eq!(b.rect, scene.buttons[idx].rect);
         // SAFETY: 控件仍归本测试窗口所有。
         assert_eq!(unsafe { IsWindowEnabled(win.controls[idx]) }, 0);
     }
     m.busy = None;
     m.page = Page::Confirm(Action::Link(false));
     let confirm = Scene::build(&m);
-    assert_eq!(m.page.back(), Page::Settings);
+    assert_eq!(m.page.back(), Page::Home);
     assert_eq!(
         confirm
             .buttons
@@ -239,7 +293,7 @@ fn settings_rows_keep_names_actions_and_positions() {
             .find(|b| b.caption == "取消")
             .unwrap()
             .event,
-        Event::Go(Page::Settings)
+        Event::Go(Page::Home)
     );
     assert_eq!(
         confirm.buttons.last().unwrap().event,
@@ -313,8 +367,10 @@ fn render_previews() {
         ("install", false, Page::Home, 96),
         ("manage", true, Page::Home, 96),
         ("manager", true, Page::Home, 96),
-        ("settings", true, Page::Settings, 96),
-        ("settings-125", true, Page::Settings, 120),
+        ("maintenance", true, Page::Maintenance, 96),
+        ("manage-125", true, Page::Home, 120),
+        ("stopped", true, Page::Home, 96),
+        ("about", true, Page::About, 96),
         ("confirm", true, Page::Confirm(Action::Stop), 96),
         ("welcome", true, Page::Welcome, 96),
     ] {
@@ -323,6 +379,10 @@ fn render_previews() {
         if name == "manager" {
             model.payload = None;
             model.snapshot.backup = false;
+        }
+        if name == "stopped" {
+            model.snapshot.running = false;
+            model.snapshot.status.clear();
         }
         let pixels = render(&model, dpi);
         let mut f = std::fs::File::create_new(dir.join(format!("{name}.bmp"))).unwrap();

@@ -281,7 +281,7 @@ impl LaunchWatch {
                     }
                 }
             })
-            .map_err(|_| "无法启动原版图标检测线程。")?;
+            .map_err(|_| "无法监听 ChatGPT 启动。")?;
         Ok(Self {
             notice,
             stop,

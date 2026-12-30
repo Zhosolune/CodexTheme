@@ -20,7 +20,7 @@ enum Page {
     #[default]
     Home,
     Diagnostics,
-    Settings,
+    Maintenance,
     Help,
     About,
     Welcome,
@@ -31,7 +31,9 @@ enum Page {
 impl Page {
     fn back(self) -> Self {
         match self {
-            Self::Confirm(Action::Link(false)) => Self::Settings,
+            Self::Confirm(
+                Action::Uninstall | Action::Repair | Action::Rollback | Action::Install(_),
+            ) => Self::Maintenance,
             _ => Self::Home,
         }
     }
@@ -77,7 +79,7 @@ impl Snapshot {
                 fs::read_to_string(dir.join("status"))
                     .unwrap_or_else(|_| "正在连接 ChatGPT…".into())
             } else {
-                "启动服务后，从原版图标打开 ChatGPT。".into()
+                String::new()
             },
             login: registration::login_matches(&root.join(crate::links::SERVICE)).unwrap_or(false),
             linked: fs::read(dir.join("start-menu")).is_ok_and(|v| v == b"1"),
@@ -145,10 +147,8 @@ fn preflight() -> Result<Report> {
     let app = windows::locate()?;
     release::compatible(&app.version)?;
     windows::checked_alias(&app.exe)?;
-    let title = format!("已找到 Microsoft Store 版 ChatGPT  {}", app.version);
-    let text = format!(
-        "【正常】 {title}\r\n\r\n【正常】 官方启动别名可用。\r\n\r\n安装后可在此检查登录项、主题服务和客户端连接。"
-    );
+    let title = format!("Microsoft Store 版  {}", app.version);
+    let text = format!("【正常】 ChatGPT {title}\r\n\r\n【正常】 官方启动别名可用。");
     Ok(Report {
         title,
         text,
@@ -211,37 +211,18 @@ impl Model {
         let Some(Event::Run(action)) = event else {
             return;
         };
+        self.page = match action {
+            Action::Install(Some(Mode::Full)) => Page::Welcome,
+            Action::Uninstall => Page::Removed,
+            _ => Page::Home,
+        };
+        // 开关和启停结果由控件本身表示，只有界面上看不出变化的操作才短暂提示。
         self.message = match action {
-            Action::Install(Some(Mode::Full)) => {
-                self.page = Page::Welcome;
-                ""
-            }
-            Action::Uninstall => {
-                self.page = Page::Removed;
-                ""
-            }
-            Action::Install(_) => {
-                self.page = Page::Home;
-                "已切换为仅服务模式。"
-            }
-            Action::Repair | Action::Update => {
-                self.page = Page::Home;
-                "已修复安装并启动服务。"
-            }
-            Action::Rollback => {
-                self.page = Page::Home;
-                "已回退到上一版，个人设置已保留。"
-            }
-            Action::Stop => {
-                self.page = Page::Home;
-                "服务已停止，下次登录仍遵循登录启动设置。"
-            }
-            Action::Start => "主题服务已启动。",
-            Action::Restart => "已重新启动主题服务。",
-            Action::Login(_) | Action::Safe(_) | Action::Link(_) => {
-                self.page = Page::Settings;
-                "设置已保存。"
-            }
+            Action::Install(Some(Mode::ServiceOnly)) => "已切换为仅服务模式",
+            Action::Restart => "服务已重启",
+            Action::Repair | Action::Update => "程序文件已更新",
+            Action::Rollback => "已回退到上一版",
+            _ => "",
         }
         .into();
     }
@@ -260,7 +241,8 @@ pub fn open(root: Result<PathBuf>, payload: Option<&'static [u8]>, entry: Option
         let page = match entry {
             Some("--uninstall") => Page::Confirm(Action::Uninstall),
             Some("--diagnose") => Page::Diagnostics,
-            Some("--settings") => Page::Settings,
+            // 设置项已移到主页，兼容原设置入口。
+            Some("--settings") => Page::Home,
             _ => Page::Home,
         };
         win32::run(Model {

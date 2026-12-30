@@ -254,7 +254,7 @@ impl Canvas<'_> {
     }
     fn scene(&self, scene: &Scene) -> windows_api::core::Result<()> {
         use view::*;
-        self.fill(Area(0, 0, WIDTH, HEIGHT), PAPER, 0);
+        self.fill(Area(0, 0, WIDTH, HEIGHT), BACKGROUND, 0);
         for part in &scene.parts {
             match part {
                 Part::Fill(area, bg, r) => self.fill(*area, *bg, *r),
@@ -270,23 +270,36 @@ impl Canvas<'_> {
         use view::*;
         let Area(_, _, width, height) = b.rect;
         let whole = Area(0, 0, width, height);
-        let nav = matches!(b.style, Style::Nav | Style::Selected);
+        let row = matches!(b.style, Style::Switch(_) | Style::Menu);
         let disabled = state & ODS_DISABLED != 0;
         let focus = !disabled && state & ODS_FOCUS != 0;
         let pressed = !disabled && state & ODS_SELECTED != 0;
         let hover = !disabled && hover;
-        self.fill(whole, if nav { RAIL } else { PAPER }, 0);
+        let base = if row { PAPER } else { BACKGROUND };
+        self.fill(whole, base, 0);
         let (bg, fg) = match b.style {
-            _ if disabled => (RAIL, MUTED),
+            _ if disabled => (base, MUTED),
             Style::Primary if pressed => (0x30398e, PAPER),
             Style::Destructive if pressed => (0x81212e, PAPER),
-            _ if pressed => (0xdce2fb, INK),
-            Style::Selected => (PALE, ACCENT),
-            Style::Nav if hover => (0xe8ebf6, INK),
-            Style::Nav => (RAIL, MUTED),
+            _ if pressed => (0xdde2f7, INK),
             Style::Primary => (if hover { 0x3742ad } else { ACCENT }, PAPER),
             Style::Destructive => (if hover { 0x992535 } else { DANGER }, PAPER),
-            Style::Switch { .. } | Style::Secondary => (if hover { SURFACE } else { PAPER }, INK),
+            Style::Quiet => {
+                if hover {
+                    (0xe6e9f1, INK)
+                } else {
+                    (base, MUTED)
+                }
+            }
+            Style::Secondary => (PAPER, INK),
+            Style::Switch(_) | Style::Menu => (
+                if hover { BACKGROUND } else { PAPER },
+                if b.event == Event::Go(Page::Confirm(super::Action::Uninstall)) {
+                    DANGER
+                } else {
+                    INK
+                },
+            ),
         };
         let inset = |pad| Area(pad, pad, width - 2 * pad, height - 2 * pad);
         if focus {
@@ -299,63 +312,59 @@ impl Canvas<'_> {
         } else {
             self.fill(whole, bg, 8);
         }
-        if let Style::Switch { on: value, note } = b.style {
+        if row {
+            let icon = if fg == DANGER { DANGER } else { MUTED };
             self.label(
                 Area(8, 0, 28, height),
                 &b.glyph.to_string(),
-                20,
-                MUTED,
-                Layout::Icon,
-            )?;
-            self.label(Area(52, 20, 400, 26), &b.caption, 16, fg, Layout::Left)?;
-            self.label(Area(52, 50, 400, 24), note, 14, MUTED, Layout::Left)?;
-            self.label(
-                Area(456, 0, 58, height),
-                on(value),
-                13,
-                MUTED,
-                Layout::Center,
-            )?;
-            let track = if disabled {
-                OUTLINE
-            } else if value {
-                ACCENT
-            } else {
-                MUTED
-            };
-            self.fill(Area(526, 37, 40, 22), track, 11);
-            if value {
-                self.fill(Area(547, 40, 16, 16), PAPER, 8);
-            } else {
-                self.fill(Area(527, 38, 38, 20), bg, 10);
-                self.fill(Area(530, 41, 14, 14), track, 7);
-            }
-        } else if nav {
-            self.label(
-                Area(13, 0, 25, height),
-                &b.glyph.to_string(),
-                17,
-                fg,
+                18,
+                icon,
                 Layout::Icon,
             )?;
             self.label(
-                Area(50, 0, width - 52, height),
+                Area(48, 0, width - 124, height),
                 &b.caption,
                 15,
                 fg,
                 Layout::Left,
             )?;
+            if let Style::Switch(value) = b.style {
+                let x = width - 52;
+                let y = (height - 22) / 2;
+                let track = if disabled {
+                    OUTLINE
+                } else if value {
+                    ACCENT
+                } else {
+                    MUTED
+                };
+                self.fill(Area(x, y, 40, 22), track, 11);
+                if value {
+                    self.fill(Area(x + 21, y + 3, 16, 16), PAPER, 8);
+                } else {
+                    self.fill(Area(x + 1, y + 1, 38, 20), bg, 10);
+                    self.fill(Area(x + 4, y + 4, 14, 14), track, 7);
+                }
+            } else {
+                self.label(
+                    Area(width - 36, 0, 24, height),
+                    "\u{e76c}",
+                    13,
+                    MUTED,
+                    Layout::Icon,
+                )?;
+            }
         } else if b.glyph != '\0' {
-            let left = (width - b.caption.chars().count() as i32 * 15 - 25) / 2;
+            let left = (width - b.caption.chars().count() as i32 * 14 - 26) / 2;
             self.label(
-                Area(left, 0, 20, height),
+                Area(left, 0, 18, height),
                 &b.glyph.to_string(),
-                15,
+                16,
                 fg,
                 Layout::Icon,
             )?;
             self.label(
-                Area(left + 25, 0, width - left - 26, height),
+                Area(left + 26, 0, width - left - 26, height),
                 &b.caption,
                 14,
                 fg,
@@ -422,8 +431,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CTLCOLORSTATIC => {
                 let dc = wp as HDC;
                 SetTextColor(dc, color(view::INK));
-                SetBkColor(dc, color(view::SURFACE));
-                SetDCBrushColor(dc, color(view::SURFACE));
+                SetBkColor(dc, color(view::PAPER));
+                SetDCBrushColor(dc, color(view::PAPER));
                 return GetStockObject(DC_BRUSH) as _;
             }
             WM_DPICHANGED if lp != 0 => {
@@ -507,7 +516,8 @@ struct Window {
     controls: Vec<HWND>,
     face: HFONT,
     hover: HWND,
-    setting_focus: Option<usize>,
+    page: Page,
+    pending_focus: Option<String>,
 }
 impl Window {
     fn create(title: &str) -> Result<Self> {
@@ -547,7 +557,8 @@ impl Window {
                 controls: vec![],
                 face: ptr::null_mut(),
                 hover: ptr::null_mut(),
-                setting_focus: None,
+                page: Page::Home,
+                pending_focus: None,
             })
         }
     }
@@ -602,31 +613,44 @@ impl Window {
         // SAFETY: 重建控件时暂停重绘，避免页面切换过程中出现半绘制帧。
         unsafe {
             let active = GetFocus();
-            let mut prior = if self.controls.contains(&active) {
-                GetDlgCtrlID(active) as usize
-            } else {
-                0
-            };
-            // 设置保存和二次确认都会重建控件。返回后将焦点交还原设置行。
-            if !matches!(
-                m.page,
-                Page::Settings | Page::Confirm(super::Action::Link(false))
-            ) {
-                self.setting_focus = None;
-            } else if let Some(index) = prior.checked_sub(FIRST)
-                && FRAME.with_borrow(|(old, _)| {
-                    old.buttons
-                        .get(index)
-                        .is_some_and(|b| matches!(b.style, view::Style::Switch { .. }))
-                })
-            {
-                self.setting_focus = Some(prior);
+            let prior = self.controls.iter().position(|&hwnd| hwnd == active);
+            // 跨页返回时按原操作恢复焦点。后台刷新可能增删按钮，不能复用旧索引。
+            if locked && self.pending_focus.is_none() {
+                self.pending_focus = FRAME.with_borrow(|(old, _)| {
+                    prior
+                        .and_then(|i| old.buttons.get(i))
+                        .map(|b| b.caption.clone())
+                });
             }
-            if !locked
-                && m.page == Page::Settings
-                && let Some(id) = self.setting_focus.take()
-            {
-                prior = id;
+            let target = if matches!(m.page, Page::Confirm(_)) || m.error {
+                // 确认页第一个控件是取消。不能将焦点直接移到执行按钮。
+                (!scene.buttons.is_empty()).then_some(0)
+            } else if self.page != m.page {
+                scene
+                    .buttons
+                    .iter()
+                    .position(|b| b.event == Event::Go(self.page))
+                    .or_else(|| {
+                        scene
+                            .buttons
+                            .iter()
+                            .position(|b| b.event == Event::Go(Page::Home))
+                    })
+            } else {
+                FRAME.with_borrow(|(old, _)| {
+                    let caption = self
+                        .pending_focus
+                        .as_ref()
+                        .or_else(|| prior.and_then(|i| old.buttons.get(i)).map(|b| &b.caption));
+                    scene
+                        .buttons
+                        .iter()
+                        .position(|b| Some(&b.caption) == caption)
+                })
+            };
+            self.page = m.page;
+            if !locked {
+                self.pending_focus = None;
             }
             let visible = IsWindowVisible(self.hwnd) != 0;
             if visible {
@@ -655,18 +679,12 @@ impl Window {
                 ptr::null_mut(),
                 RDW_INVALIDATE | RDW_ALLCHILDREN,
             );
-            if !locked && visible && GetActiveWindow() == self.hwnd {
-                let target = if matches!(m.page, Page::Confirm(_)) {
-                    GetDlgItem(
-                        self.hwnd,
-                        (FIRST + self.controls.len().saturating_sub(2)) as i32,
-                    )
-                } else {
-                    GetDlgItem(self.hwnd, prior as i32)
-                };
-                if !target.is_null() {
-                    SetFocus(target);
-                }
+            if !locked
+                && visible
+                && GetActiveWindow() == self.hwnd
+                && let Some(index) = target
+            {
+                SetFocus(self.controls[index]);
             }
         }
         Ok(())
@@ -706,6 +724,7 @@ impl Drop for Window {
             KillTimer(self.hwnd, 1);
             DestroyWindow(self.hwnd);
         }
+        smooth::Renderer::release();
     }
 }
 
@@ -771,15 +790,18 @@ pub(super) fn run(mut m: Model) -> Result<()> {
                     {
                         let result = job.join().map_err(|_| "后台任务中断。")?;
                         m.finish(result);
+                        refreshed = Instant::now();
                         win.draw(&m)?;
                     } else if worker.is_none()
                         && m.page == Page::Home
                         && m.snapshot.present
+                        && !m.error
                         && refreshed.elapsed() >= Duration::from_secs(2)
                     {
                         refreshed = Instant::now();
                         let next = Snapshot::read(&m.root);
-                        if next != m.snapshot {
+                        if next != m.snapshot || !m.message.is_empty() {
+                            m.message.clear();
                             m.snapshot = next;
                             win.draw(&m)?;
                         }
@@ -801,6 +823,12 @@ pub(super) fn run(mut m: Model) -> Result<()> {
                     }
                 }
                 WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize && worker.is_none() => {
+                    if m.error {
+                        m.error = false;
+                        m.message.clear();
+                        win.draw(&m)?;
+                        continue;
+                    }
                     if matches!(m.page, Page::Home | Page::Removed | Page::Welcome) {
                         break;
                     }

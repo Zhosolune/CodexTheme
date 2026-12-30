@@ -21,8 +21,7 @@ use windows_sys::Win32::{
 const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
 const ALIAS_ERROR: &str =
     "官方 chatgpt-desktop.exe 别名缺失或不匹配，请检查 Windows 应用执行别名并修复商店应用。";
-pub const IDENTITY_ERROR: &str =
-    "ChatGPT 进程缺少正确的商店包身份或主应用标识，已暂停联动。请完全退出后从原版图标启动。";
+pub const IDENTITY_ERROR: &str = "ChatGPT 进程缺少正确的商店包身份或主应用标识，已暂停自动连接。请完全退出后从开始菜单启动 ChatGPT。";
 
 fn file_id(file: &fs::File) -> Option<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();

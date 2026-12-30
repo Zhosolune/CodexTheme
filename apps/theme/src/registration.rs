@@ -36,7 +36,7 @@ pub fn status(folder: &Path) -> Value {
     let label = if running {
         fs::read_to_string(dir.join("status")).unwrap_or("常驻服务启动中".into())
     } else if installed {
-        "服务已停止，可在服务概览中启动。".into()
+        "服务已停止，可在主界面启动。".into()
     } else {
         "登录后自动应用主题".into()
     };

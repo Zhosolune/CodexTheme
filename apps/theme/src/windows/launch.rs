@@ -297,7 +297,7 @@ impl Pending {
     fn resume(mut self) -> Result<()> {
         // SAFETY: 主线程属于本轮创建的挂起进程，未在其他地方恢复。
         if unsafe { ResumeThread(self.thread.as_raw_handle()) } != 1 {
-            return Err("无法继续启动 ChatGPT，请关闭原版图标联动后重试。".into());
+            return Err("无法继续启动 ChatGPT，请关闭自动连接后重试。".into());
         }
         self.started = true;
         Ok(())

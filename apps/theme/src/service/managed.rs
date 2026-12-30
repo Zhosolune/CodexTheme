@@ -1062,7 +1062,7 @@ fn discover(
     release::compatible(&current.version)?;
     let client = windows::existing(&current.exe, Target::Main)?;
     if client.as_ref().is_some_and(|v| !v.belongs_to(installation)) {
-        return Err("客户端属于其他主题服务安装，请完全退出后从原版图标重新打开。".into());
+        return Err("客户端属于其他主题服务安装，请完全退出后重新打开 ChatGPT。".into());
     }
     Ok(client)
 }
@@ -1158,7 +1158,7 @@ pub(super) fn run(
                 },
                 Ok(None) => status = Some("等待 ChatGPT 启动".into()),
                 Err(e) if e == windows::MAIN_BUSY => {
-                    status = Some("等待普通启动的 ChatGPT 完全退出后重开".into())
+                    status = Some("请完全退出并重新打开 ChatGPT".into())
                 }
                 Err(e) => status = Some(e),
             }

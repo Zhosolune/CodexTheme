@@ -259,8 +259,14 @@ fn isolated_manager_windows() {
     fs::write(root.join(".local/installed"), b"full").unwrap();
     fs::write(root.join(".local/version"), release::CURRENT).unwrap();
     for (exe, args, first, nav, after) in [
-        (&setup, "", "启动服务", "使用帮助", "服务概览"),
-        (&manager, "", "启动服务", "服务设置", "登录自动启动，已关闭"),
+        (&setup, "", "启动服务", "使用帮助", "返回"),
+        (
+            &manager,
+            "--settings",
+            "登录自动启动，已关闭",
+            "程序维护",
+            "修复安装",
+        ),
         (&manager, "--uninstall", "确认卸载", "取消", "修复安装"),
     ] {
         let app = start(exe, args, root, &mut name);

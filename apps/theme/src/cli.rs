@@ -73,7 +73,7 @@ fn main() {
             );
             if info["running"].is_boolean() {
                 println!(
-                    "主题服务  {}\n登录启动  {}\n原版联动  {}\n安全模式  {}",
+                    "主题服务  {}\n登录启动  {}\n自动连接  {}\n安全模式  {}",
                     if info["running"] == true {
                         "运行中"
                     } else {

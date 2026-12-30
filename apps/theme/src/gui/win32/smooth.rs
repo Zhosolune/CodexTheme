@@ -34,6 +34,11 @@ fn bounds(r: super::RECT) -> D2D_RECT_F {
 }
 
 impl Renderer {
+    /// 在 UI 线程仍正常运行时释放绘图资源，避免在进程卸载 DLL 时析构 DirectWrite。
+    pub(super) fn release() {
+        RENDERER.with_borrow_mut(|slot| *slot = None);
+    }
+
     fn new() -> Result<Self> {
         // SAFETY: 工厂及其资源仅在创建它们的 UI 线程上使用。坐标已按窗口 DPI 换算为像素。
         unsafe {

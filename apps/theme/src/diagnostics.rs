@@ -85,7 +85,7 @@ pub(crate) fn probe(
     installation: u16,
 ) -> Result<(usize, &'static str)> {
     if !client.belongs_to(installation) {
-        return Err("启动标识与当前安装不一致，请从原版图标重新打开客户端。".into());
+        return Err("启动标识与当前安装不一致，请完全退出后重新打开 ChatGPT。".into());
     }
     let owner = fs::read_to_string(dir.join("owner"))
         .ok()
@@ -196,7 +196,7 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         "service",
         running,
         "常驻服务正在运行",
-        "常驻服务未运行。可在「服务概览」点击「启动服务」，或运行 codex-theme start。",
+        "常驻服务未运行。可在主界面点击「启动服务」，或运行 codex-theme start。",
     );
     let missing = ["sarasa", "slab", "inter", "google", "googleCode"]
         .into_iter()
@@ -273,16 +273,16 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         "startMenu",
         if menu { "ok" } else { "warn" },
         if menu {
-            "已启用原版图标冷启动联动"
+            "已开启「启动 ChatGPT 时自动连接」"
         } else {
-            "原版联动已关闭，普通启动不会加载主题。执行 start-menu on 可启用。"
+            "自动连接已关闭。可在主界面开启，或执行 codex-theme start-menu on。"
         },
     );
     if thread::spawn(links::pinned_warning).join().unwrap_or(false) {
         report.push(
             "taskbar",
             "warn",
-            "任务栏固定入口仍带旧版联动参数，请从原版图标重新固定。",
+            "任务栏固定入口仍带旧版联动参数，请取消固定，再从开始菜单重新固定 ChatGPT。",
         );
     }
     if let Some(last) = windows::last_launch(&dir) {
@@ -340,12 +340,12 @@ fn diagnose(root: &Path, verify: bool) -> Report {
         Ok(Some(_)) => report.push(
             "connection",
             "error",
-            "启动标识不一致，请完全退出后从原版图标打开。",
+            "启动标识不一致，请完全退出后重新打开 ChatGPT。",
         ),
         Ok(None) => report.push(
             "connection",
             if verify { "error" } else { "warn" },
-            "客户端尚未运行，请从原版图标启动后执行 verify。",
+            "客户端尚未运行，请启动 ChatGPT 后执行 verify。",
         ),
         Err(reason) if reason == windows::IDENTITY_ERROR => {
             report.push("connection", "error", "身份检查未通过，已跳过窗口连接。")
