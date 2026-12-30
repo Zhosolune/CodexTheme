@@ -5,7 +5,7 @@ export function planView(epoch,alive,render){
   const valid=(x,n)=>typeof x==='string'&&x.length<=n&&!!x.trim();
   const all=(root,selector)=>[...root.querySelectorAll(selector)];
   const keyOf=(host,thread,turn)=>JSON.stringify([host,thread,turn]);
-  let serial=0,active=new Set(),bytes=0;
+  let serial=0,active=new Set(),bytes=0,paused=false;
   const cards=render(display,alive,document,inspect);
 
   function remember(key,row){
@@ -61,7 +61,7 @@ export function planView(epoch,alive,render){
       const turns=missing.slice(i,i+32),id=++serial;
       pending.set(id,new Set(turns.map(turn=>keyOf(host,thread,turn))));
       if(pending.size>8)pending.delete(pending.keys().next().value);
-      send({op:'read',id,host,thread,turns});
+      if(!paused)send({op:'read',id,host,thread,turns});
     }
   }
 
@@ -87,10 +87,26 @@ export function planView(epoch,alive,render){
       if(!victim)return;
       evict(victim);
     }
-    const row={plan,end,size};
+    const row={plan,end,size,unsaved:paused};
     bytes+=size;live.set(key,row);
-    send({op:'save',host,thread,turn,plan,end});
+    if(!paused)send({op:'save',host,thread,turn,plan,end});
     show(key,row);
+  }
+
+  // 复用现有容量限制。只补交断开期间变动的最新快照，以及仍在当前列表的在途查询。
+  function reconnect(){
+    paused=false;
+    for(const [key,row] of live){
+      if(!row.unsaved)continue;
+      const [host,thread,turn]=JSON.parse(key);
+      send({op:'save',host,thread,turn,plan:row.plan,end:row.end});
+      row.unsaved=false;
+    }
+    for(const [id,keys] of pending){
+      const rows=[...keys].map(key=>JSON.parse(key));
+      const [host,thread]=rows[0];
+      send({op:'read',id,host,thread,turns:rows.map(r=>r[2])});
+    }
   }
 
   function restore(id,rows){
@@ -110,7 +126,7 @@ export function planView(epoch,alive,render){
     }
     return true;
   }
-  return {update,restore,close(){
+  return {update,restore,pause(){paused=true},reconnect,close(){
     cards.close();active.clear();display.clear();live.clear();pending.clear();manual.clear();late.clear();
   }};
 }

@@ -127,10 +127,38 @@ impl Session {
         }
     }
 
-    pub(super) fn plan_mode(&mut self, page: &Page, owner: &str, active: bool) {
+    // 重启仍撤销面板和绑定，只把两侧代次一致的清单留在原文档的短租约内。
+    // 先暂停隔离侧的磁盘请求，默认世界继续投影通知，不向它传递服务归属。
+    pub(super) fn park_plans(&mut self, page: &Page, owner: &str) -> bool {
+        let Some(pair) = self.docs.get(&page.target).and_then(|d| d.plans.as_ref()) else {
+            return false;
+        };
+        if !production() || !self.plan_current(page, pair) {
+            return false;
+        }
+        let (epoch, serial) = (pair.epoch, pair.serial);
+        let contexts = [pair.isolated.clone(), pair.main.clone()];
+        for (ctx, token) in contexts.iter().zip([json!(owner), Value::Null]) {
+            let script = format!("window.__codexThemePlans?.park('{epoch}',{serial},{token})");
+            if self.plan_call(page, ctx, &script) != true {
+                return false;
+            }
+        }
+        if let Some(pair) = self.take_plans(page)
+            && let Some(wait) = pair.pending
+        {
+            self.hub.cancel_batch(&wait.ids);
+        }
+        true
+    }
+
+    pub(super) fn plan_mode(&mut self, page: &Page, owners: &handoff::Owners, active: bool) {
         if !active {
             self.plan_stop(page);
-            return;
+            // 交接期间可能进入安全模式或关闭清单，立即撤销已知前任留下的配对。
+            if owners.previous.is_empty() || !production() {
+                return;
+            }
         }
         #[cfg(test)]
         if fixture_url(&self.hub.host).is_none()
@@ -159,8 +187,14 @@ impl Session {
             serial: 0,
             pending: None,
         };
-        // 同文档短断连仅恢复本服务持有的原配对，两侧代次及序号须完全一致。
-        let probe = format!("window.{}?.resume({})", api(), json!(owner));
+        // 除同服务短断连外，只接管隔离侧主动交接、且属于本安装前任的原配对。
+        let owner = &owners.current;
+        let probe = format!(
+            "window.{}?.resume({},{})",
+            api(),
+            json!(owner),
+            json!(owners.previous)
+        );
         let prior = self.plan_call(page, &pair.isolated, &probe);
         if let (Some(epoch), Some(serial)) = (
             prior[0].as_str().and_then(|s| Uuid::parse_str(s).ok()),
@@ -168,15 +202,27 @@ impl Session {
         ) {
             pair.epoch = epoch;
             pair.serial = serial;
-            let check = format!("window.{}?.matches('{epoch}',{serial})", api());
-            if self.plan_current(page, &pair)
+            let parked = prior[2] == true;
+            let check = format!("window.{}?.matches('{epoch}',{serial},{parked})", api());
+            if active
+                && self.plan_current(page, &pair)
                 && self.plan_call(page, &pair.main, &check) == true
                 && self.plan_current(page, &pair)
             {
                 self.docs.get_mut(&page.target).unwrap().plans = Some(pair);
+                // 先登记配对再恢复绑定投递，确保断开期间的通知能通过代次检查。
+                if parked
+                    && self.evaluate(page, "window.__codexThemePlans?.start()", true)
+                        != Ok(Value::Bool(true))
+                {
+                    self.plan_stop(page);
+                }
             } else {
                 self.plan_close(page, &pair);
             }
+            return;
+        }
+        if !active {
             return;
         }
         for (default, ctx) in [(false, &pair.isolated), (true, &pair.main)] {

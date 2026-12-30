@@ -17,6 +17,9 @@ use std::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+/// 只在显式重启的暂停阶段存在，内容限定为即将退出的服务归属。
+pub const RESTART_PLANS: &str = "restart-plans";
+
 /// 检查当前目录的主题服务是否持有独占锁。
 pub fn service_running(dir: &Path) -> bool {
     fs::File::options()
@@ -156,6 +159,20 @@ fn finish_upgrade(
 
 /// 在同一事务内暂停服务。停止等待超时则交给调用方逆序还原启用标记。
 pub(crate) fn suspend(dir: &Path, changes: &mut Changes) -> Result<()> {
+    suspend_for_action(dir, changes, false)
+}
+
+pub(crate) fn suspend_for_action(dir: &Path, changes: &mut Changes, restart: bool) -> Result<()> {
+    let marker = dir.join(RESTART_PLANS);
+    if restart
+        && let Ok(owner) = fs::read_to_string(dir.join("owner"))
+        && uuid::Uuid::parse_str(&owner).is_ok()
+    {
+        changes.write(&marker, owner.as_bytes())?;
+    } else {
+        // 即便上次管理命令被中断，主动停服、升级或卸载也不能误用残留的重启请求。
+        changes.remove(&marker)?;
+    }
     changes.remove(&dir.join("enabled"))?;
     for _ in 0..140 {
         if !service_running(dir) {
@@ -166,7 +183,7 @@ pub(crate) fn suspend(dir: &Path, changes: &mut Changes) -> Result<()> {
     if service_running(dir) {
         return Err("服务正在清理样式，请稍后重试。".into());
     }
-    Ok(())
+    changes.remove(&marker)
 }
 
 // 停服后只清理本安装的登录项。新装且无旧记录时无需访问 Shell。

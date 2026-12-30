@@ -183,7 +183,7 @@ fn service_action(root: &Path, action: Action) -> Result<()> {
             if action != Action::Start {
                 let enabled =
                     fs::read(dir.join("enabled")).map_err(|_| "缺少服务启用记录，请修复安装。")?;
-                registration::suspend(&dir, changes)?;
+                registration::suspend_for_action(&dir, changes, action == Action::Restart)?;
                 changes.write(&dir.join("enabled"), &enabled)?;
             }
             if action != Action::Stop {

@@ -554,17 +554,17 @@ impl Session {
         Ok(())
     }
 
-    fn push(&mut self, page: &Page, owner: &str, mut msg: Value) -> Result<()> {
+    fn push(&mut self, page: &Page, owners: &handoff::Owners, mut msg: Value) -> Result<()> {
         let doc = self.docs.get(&page.target).ok_or(INVALID)?;
         msg["scope"] = json!(doc.scope);
-        msg["owner"] = json!(owner);
+        msg["owner"] = json!(owners.current);
         let script =
             format!("window[Symbol.for('local.codex.theme.studio.sheet')]?.panel?.snapshot({msg})");
         if self.evaluate(page, &script, true)? != true {
             return Err(INVALID.into());
         }
         if let Some(active) = msg["selection"]["taskPlans"].as_bool() {
-            self.plan_mode(page, owner, active);
+            self.plan_mode(page, owners, active);
         }
         Ok(())
     }
@@ -639,7 +639,7 @@ impl<'a> Driver<'a> {
     }
 
     fn deliver(&self, session: &mut Session, page: &Page, message: Value) {
-        if session.push(page, &self.owners.current, message).is_err() {
+        if session.push(page, &self.owners, message).is_err() {
             session.reset(page)
         }
     }
@@ -823,7 +823,7 @@ impl<'a> Driver<'a> {
         }
         let mut initial = self.state.message();
         initial["importBusy"] = json!(self.catalog.importing().is_some());
-        session.push(page, owner, initial)?;
+        session.push(page, &self.owners, initial)?;
         session.docs.get_mut(&page.target).ok_or(INVALID)?.mounted = true;
         Ok(())
     }
@@ -865,7 +865,7 @@ impl<'a> Driver<'a> {
                     session.reset(&page)
                 } else if self.state.plans && plans::production() {
                     // 一侧租约失效时，等下一次原有主题续期成功后再恢复清单。
-                    session.plan_mode(&page, &self.owners.current, true);
+                    session.plan_mode(&page, &self.owners, true);
                 }
             }
             let renewed = Instant::now();
@@ -1006,11 +1006,13 @@ impl<'a> Driver<'a> {
 
 impl Session {
     // 清理完成前继续持有安装锁。失败时保留交接记录，其他窗口仍要尝试撤销。
-    fn shutdown(mut self, owner: &str) -> Result<()> {
+    fn shutdown(mut self, owner: &str, restarting: bool) -> Result<()> {
         let mut error = None;
         let pages: Vec<_> = self.docs.values().map(|d| d.page.clone()).collect();
         for page in pages {
-            self.plan_stop(&page);
+            if !restarting || !self.park_plans(&page, owner) {
+                self.plan_stop(&page);
+            }
             if let Err(e) = self.register(&page, None) {
                 error = Some(e)
             }
@@ -1082,7 +1084,12 @@ pub(super) fn run(
     let mut driver = Driver::new(dir, installation)?;
     let mut session = None::<Session>;
     let mut next = Instant::now();
-    let mut fast_until = next;
+    // 由客户端内触发重启时，启动命令退出前不能连接，交接初期尽快复核一次。
+    let mut fast_until = if driver.owners.previous.is_empty() {
+        next
+    } else {
+        next + Duration::from_secs(1)
+    };
     let mut watch_retry = next;
     let mut failures = 0u32;
     let mut last = String::new();
@@ -1219,13 +1226,15 @@ pub(super) fn run(
         }
     }
     drop(watch);
+    let restarting = fs::read_to_string(dir.join(registration::RESTART_PLANS))
+        .is_ok_and(|owner| owner == driver.owners.current);
     if let Some(active) = session {
-        active.shutdown(&driver.owners.current)?;
+        active.shutdown(&driver.owners.current, restarting)?;
     }
     for name in ["ready", "status"] {
         let _ = fs::remove_file(dir.join(name));
     }
-    if !uncertain && driver.owners.previous.is_empty() {
+    if !restarting && !uncertain && driver.owners.previous.is_empty() {
         for name in ["owner", "handoff.json"] {
             let _ = fs::remove_file(dir.join(name));
         }
@@ -1390,7 +1399,7 @@ impl<'a> Harness<'a> {
             }
             for p in pages {
                 self.session
-                    .push(&p, &self.driver.owners.current, self.driver.state.message())?;
+                    .push(&p, &self.driver.owners, self.driver.state.message())?;
             }
             if crate::diagnostics::probe(self.host(), self.driver.dir, self.installation).is_ok() {
                 return Ok(());
@@ -1421,7 +1430,7 @@ impl<'a> Harness<'a> {
     pub fn close(self) -> Result<()> {
         let client = Instance::attach(self.host().pid, self.host().port)?;
         let ids = pages(&client)?;
-        self.session.shutdown(&self.driver.owners.current)?;
+        self.session.shutdown(&self.driver.owners.current, false)?;
         for result in cdp::send(&client,&ids,"getComputedStyle(document.documentElement).getPropertyValue('--codex-theme-ready').trim()".into(),true)?{assert_eq!(result?,"");}
         Ok(())
     }

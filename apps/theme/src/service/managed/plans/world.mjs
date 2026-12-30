@@ -8,7 +8,7 @@ export function planWorld(epoch,owner,mount){
   const encoder=new TextEncoder();
   const valid=(s,n)=>typeof s==='string'&&s.length<=n&&!!s.trim();
   const within=s=>typeof s==='string'&&s.length<=32768&&encoder.encode(s).length<=32768;
-  let until=0,serial=0,timer,closed=false,view;
+  let until=0,serial=0,timer,closed=false,parked=false,view;
   // 只读取两种通知的必要字段。再次投影跨世界数据，不信任页面提供的对象。
   function project(host,thread,turn,plan,end){
     if(!valid(host,64)||!valid(thread,100)||!valid(turn,100))return;
@@ -69,8 +69,24 @@ export function planWorld(epoch,owner,mount){
   }
   const api={
     epoch,stop,
-    resume(token){return !main&&owner===token&&alive()?[epoch,serial]:null},
-    matches(key,n){return key===epoch&&n===serial&&alive()},
+    park(key,n,token){
+      if(key!==epoch||n!==serial||owner!==token||!alive()||(!main&&!view))return false;
+      parked=true;view?.pause();arm();
+      return true;
+    },
+    resume(token,previous=[]){
+      if(main||!alive())return null;
+      if(owner!==token){
+        if(!parked||!previous.includes(owner))return null;
+        owner=token;
+      }
+      return [epoch,serial,parked];
+    },
+    matches(key,n,take=false){
+      if(key!==epoch||n!==serial||!alive()||take!==parked)return false;
+      if(parked){parked=false;arm()}
+      return true;
+    },
     renew(key,n){
       if(key!==epoch||!Number.isSafeInteger(n)||n<=serial||!alive())return false;
       serial=n;arm();return true;
@@ -80,6 +96,7 @@ export function planWorld(epoch,owner,mount){
     api.start=()=>{
       if(!alive())return false;
       view??=mount(epoch,alive);
+      if(parked){view.reconnect();parked=false;arm()}
       return true;
     };
     api.restore=(key,id,rows)=>key===epoch&&alive()&&view?.restore(id,rows);

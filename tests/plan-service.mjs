@@ -1,7 +1,7 @@
 // 正式接收器、隔离世界、服务工作线程与 SQLite 走同一条链，不注入测试渲染器。
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {readFile} from 'node:fs/promises';
+import {readFile,unlink,writeFile} from 'node:fs/promises';
 import {withHost} from './host.mjs';
 import {openClient} from './service-ui.mjs';
 import {previewUrl} from './frontend-ui.mjs';
@@ -43,7 +43,7 @@ async function check(page,expected,folded){
 }
 
 // 服务重启后只有未决快照，宿主仍显示本轮的第 4 / 4 步，没有新的计划通知。
-async function checkRecovery(page,restart){
+async function checkRecovery(page,restart,handover){
   const card=page.locator(selector),icon=card.locator('[data-plan-icon="inProgress"]');
   const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
   const state=async(end,spinning=false)=>{
@@ -105,6 +105,38 @@ async function checkRecovery(page,restart){
   await restart();
   await check(page,'3/4',false);
   await state('',true);
+  // 显式重启时即使旧服务已经退出，也必须沿用原来的卡片、动画和原生入口遮盖。
+  await emit(page,[['4','ccci']]);
+  await page.evaluate(()=>{
+    const card=document.querySelector('[data-plan-card]');
+    const icon=card.querySelector('[data-plan-icon="inProgress"]'),animation=icon.getAnimations()[0];
+    let frames=0,failed=0,prev=animation.currentTime,id;
+    function sample(){
+      frames++;
+      if(!card.isConnected||!icon.checkVisibility()||animation!==icon.getAnimations()[0]||
+         animation.playState!=='running'||animation.currentTime<prev||
+         ['nativeStep','nativeTip'].some(n=>document.getElementById(n).checkVisibility()))failed++;
+      prev=animation.currentTime;
+      id=requestAnimationFrame(sample);
+    }
+    sample();
+    window.finishRestart=()=>{cancelAnimationFrame(id);return {frames,failed}};
+  });
+  await handover(async()=>{
+    await check(page,'3/4',false);
+    await state('',true);
+    // 断开期间的另一轮通知仍应进入本地历史，首次读取也不能因绑定断开而丢失。
+    await emit(page,[['gap','ci'],['gap','completed']]);
+    await page.evaluate(()=>window.planDOM.list.prepend(window.planDOM.row('2')));
+    await frame();
+  });
+  await page.waitForFunction(()=>!!document.querySelector('[data-plan-card][data-end="failed"]'),undefined,{timeout:4000});
+  await page.locator('[data-turn-key="history-2"]').evaluate(e=>e.remove());
+  await check(page,'3/4',false);
+  await state('',true);
+  const samples=await page.evaluate(()=>window.finishRestart());
+  assert.ok(samples.frames>2);
+  assert.equal(samples.failed,0,'交接全程没有卡片丢失、动画重建或原生任务入口闪现');
   await emit(page,[['4','interrupted']]);
   await check(page,'中断',false);
   await state('interrupted');
@@ -236,17 +268,48 @@ await withHost({service:true},async host=>{
   await show(fresh,'a','2');await check(fresh,'失败',false);
   await show(fresh,'b');await check(fresh,'中断',false);
   await show(fresh,'a','4');await check(fresh,'待确认',false);
+  const resident=join(host.folder,'.local','resident');
+  async function pauseForRestart(){
+    const marker=join(resident,'restart-plans');
+    await writeFile(marker,await readFile(join(resident,'owner')));
+    await service.stop();
+    await unlink(marker);
+  }
   await checkRecovery(fresh,async()=>{
     await service.stop();
     assert.equal(await fresh.locator(selector).count(),0);
     assert.equal(await fresh.locator('#nativeStep').isVisible(),true);
     assert.equal(await fresh.locator('#nativeTip').isVisible(),true);
     service=await host.startService();
+  },async gap=>{
+    await pauseForRestart();
+    await gap();
+    service=await host.startService();
   });
+  await service.stop();
+  assert.equal(await fresh.locator(selector).count(),0);
+  service=await host.startService();
+  await show(fresh,'a','gap');await check(fresh,'回复完成',false);
   await show(fresh,'a','3');
   await fresh.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   assert.equal(await fresh.locator(selector).count(),0);
+  await show(fresh,'a','4');await check(fresh,'中断',false);
+  // 新进程启动前关闭清单，不能继续沿用老配对。
+  await pauseForRestart();
+  assert.equal(await fresh.locator(selector).count(),1);
+  await writeFile(join(resident,'task-plans'),'off');
+  service=await host.startService();
+  await fresh.waitForFunction(()=>!window.__codexThemePlans,undefined,{timeout:4000});
+  assert.equal(await fresh.locator(selector).count(),0);
   await service.stop();
-  assert.equal(await fresh.evaluate(()=>typeof window.__codexThemePlans),'undefined');
-  console.log('正式任务清单 · 实时、键盘、终态、撤回、切换、虚拟行重挂、跨进程恢复、同页重启与进度动画通过');
+  await unlink(join(resident,'task-plans'));
+  service=await host.startService();
+  await show(fresh,'a','expires');
+  await emit(fresh,[['expires','ip']]);
+  await check(fresh,'0/2',false);
+  await pauseForRestart();
+  assert.equal(await fresh.locator(selector).count(),1);
+  await fresh.waitForFunction(()=>!window.__codexThemePlans&&!document.querySelector('[data-plan-card]')&&
+    !window.planDOM.list.hasAttribute('data-codex-theme-has-plan'),undefined,{timeout:24000});
+  console.log('正式任务清单 · 实时、键盘、终态、撤回、切换、虚拟行重挂、跨进程恢复、重启逐帧连续、交接期间读写与超时自清通过');
 });
