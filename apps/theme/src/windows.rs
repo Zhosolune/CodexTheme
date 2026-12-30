@@ -437,16 +437,21 @@ fn client_folder() -> Result<PathBuf> {
 
 /// 只复用同一桌面会话内符合所选配置的实例，绝不跨目标回退。
 pub fn existing(exe: &Path, target: Target) -> Result<Option<Instance>> {
-    find_instance(exe, target, &client_folder()?.join("Profile"))
+    find_instance(
+        exe,
+        target,
+        &client_folder()?.join("Profile"),
+        processes::capture(None)?,
+    )
 }
 
 // 普通主窗口已运行时，启动第二个进程不会为原窗口补上调试端口。只提示，不代为退出。
-pub(crate) fn find_instance(
+fn find_instance(
     exe: &Path,
     target: Target,
     profile: &Path,
+    snapshot: processes::Snapshot,
 ) -> Result<Option<Instance>> {
-    let snapshot = processes::capture(None)?;
     let mut id = process::id();
     let mut parents = HashSet::new();
     while let Some(&parent) = snapshot.parents.get(&id) {
@@ -459,7 +464,7 @@ pub(crate) fn find_instance(
     for app in snapshot.clients {
         if !app
             .executable_path
-            .is_some_and(|s| s.eq_ignore_ascii_case(&exe.to_string_lossy()))
+            .is_some_and(|s| identity::same_executable(Path::new(&s), exe))
         {
             continue;
         }

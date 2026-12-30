@@ -7,7 +7,7 @@ use std::{
     ptr::null,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::Foundation::{GENERIC_ALL, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_ALL, WAIT_TIMEOUT};
 use windows_sys::Win32::System::{
     JobObjects::*,
     StationsAndDesktops::{CloseDesktop, CreateDesktopW, HDESK},
@@ -523,7 +523,21 @@ fn isolated(scenario: Scenario) {
             probe(&host, &dir, scenario);
         }
     });
-    root.close().unwrap();
+    // 隔离桌面的输入法可能在宿主退出后继续占用临时日志。只等待共享冲突，不结束外部进程。
+    let path = root.keep();
+    let deadline = Instant::now() + Duration::from_secs(210);
+    loop {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => break,
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) => panic!("无法清理独立测试目录 {}：{e}", path.display()),
+        }
+    }
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }

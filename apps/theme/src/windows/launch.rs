@@ -102,7 +102,7 @@ fn bare(line: &str, exe: &Path) -> bool {
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
         .unwrap_or(line);
-    path.eq_ignore_ascii_case(&exe.to_string_lossy())
+    identity::same_executable(Path::new(path), exe)
 }
 
 // 只接管当前系统外壳启动的唯一无参数主程序。协议、自动化、已有主实例和工作进程均跳过。
@@ -115,7 +115,7 @@ fn eligible(all: &[Client], pid: u32, shell: u32, exe: &Path) -> Check {
         .iter()
         .find(|p| p.process_id == shell)
         .ok_or("无法核对系统外壳")?;
-    let matches = |path: &str| path.eq_ignore_ascii_case(&exe.to_string_lossy());
+    let matches = |path: &str| identity::same_executable(Path::new(path), exe);
     let from_system_ui = all.iter().any(|p| {
         if p.process_id != app.parent_process_id || p.session_id != app.session_id {
             return false;
@@ -326,15 +326,18 @@ fn validate(
     if !ready(dir, installation) {
         return Err("开关或安装标识已变更");
     }
-    if !locate().is_ok_and(|v| v.exe == exe && release::compatible(&v.version).is_ok()) {
-        return Err("客户端版本或路径已变更");
-    }
+    let host = locate()
+        .ok()
+        .filter(|v| {
+            identity::same_executable(&v.exe, exe) && release::compatible(&v.version).is_ok()
+        })
+        .ok_or("客户端版本或路径已变更")?;
     let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).ok_or("无法取得新进程句柄")?;
     let raw = handle.as_raw_handle();
     if !identity::matches(raw, exe) {
         return Err("应用标识或路径不匹配");
     }
-    let pending = Pending::create(exe, installation)?;
+    let pending = Pending::create(&host.exe, installation)?;
     let mut snapshot = capture(Some(shell)).map_err(|_| "无法核对进程树")?;
     // 唯一豁免的是本轮保有句柄、尚未运行的候选进程。
     snapshot.clients.retain(|p| p.process_id != pending.pid);
@@ -561,6 +564,8 @@ mod tests {
     #[test]
     #[ignore = "用本轮两个挂起的商店进程模拟原版图标接力，不运行日常配置"]
     fn isolated_start_menu_handoff() {
+        use super::super::{MAIN_BUSY, find_instance, processes::Snapshot};
+        use crate::target::Target;
         use std::net::TcpListener;
         let host = locate().unwrap();
         // 故意占住旧端口，新联动不应尝试绑定它。
@@ -578,7 +583,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(round % 31));
             assert!(menu.arrivals(snapshot()).contains(&original.pid));
             let (exe, discovered) = menu.recognize(temp.path(), original.pid).unwrap();
-            assert_eq!(exe, host.exe);
+            assert!(identity::same_executable(&exe, &host.exe));
+            if round == 0 {
+                let registered = host.exe.to_str().unwrap();
+                eprintln!("注册路径与进程映像路径不同：{}", host.exe != exe);
+                assert!(bare(registered, &exe));
+                assert!(!bare(&format!(r#""{registered}" --open-skydive"#), &exe));
+                assert!(!bare(&format!("{registered} --type=renderer"), &exe));
+            }
             let handle = discovered.as_raw_handle();
             let start = Instant::now();
             assert!(identity::matches(handle, &host.exe));
@@ -595,7 +607,20 @@ mod tests {
                 command_line: command_line(handle),
                 executable_path: image(handle).map(|p| p.display().to_string()),
             };
-            eligible(&[parent, app], original.pid, shell, &host.exe).unwrap();
+            let clients = vec![parent, app];
+            eligible(&clients, original.pid, shell, &exe).unwrap();
+            eligible(&clients, original.pid, shell, &host.exe).unwrap();
+            // 仅用本轮挂起进程模拟运行中快照，普通主窗口应提示已启动，不能被漏掉。
+            let existing = find_instance(
+                &host.exe,
+                Target::Main,
+                Path::new(""),
+                Snapshot {
+                    parents: HashMap::new(),
+                    clients,
+                },
+            );
+            assert_eq!(existing.err().as_deref(), Some(MAIN_BUSY));
             timing(seen, start.elapsed(), age(handle).unwrap()).unwrap();
             samples.push(age(handle).unwrap());
             assert!(menu.arrivals(snapshot()).contains(&pending.pid));
@@ -834,11 +859,12 @@ mod tests {
                 .clients
                 .iter()
                 .find(|p| {
-                    p.executable_path.as_deref().map(Path::new) == Some(host.exe.as_path())
+                    p.executable_path
+                        .as_deref()
+                        .is_some_and(|s| identity::same_executable(Path::new(s), &host.exe))
                         && p.command_line
                             .as_deref()
-                            .and_then(arguments)
-                            .is_some_and(|args| args.is_empty())
+                            .is_some_and(|line| bare(line, &host.exe))
                 })
                 .expect("需要已从原版图标普通启动的窗口");
             let h = open(app.process_id, 0).unwrap();
