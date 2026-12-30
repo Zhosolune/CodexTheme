@@ -20,7 +20,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
       text-align:left;font:inherit;font-size:13px;color:inherit;cursor:pointer;
       border:0;border-radius:12px;background:none;min-width:0;
     }
-    :is([data-plan-card] > button,[data-plan-archive-toggle]):hover{background:color-mix(in srgb,currentColor 5%,transparent)}
+    [data-plan-card]:not([data-plan-archived]) > button:hover{background:color-mix(in srgb,currentColor 5%,transparent)}
     :is([data-plan-card] > button,[data-plan-archive-toggle]):focus-visible{outline:2px solid var(--plan-accent);outline-offset:2px}
     :is([data-plan-card],[data-plan-archive-toggle]) [data-plan-icon]{display:block;flex:none;width:16px;height:16px;fill:none;stroke:currentColor;
       stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -43,6 +43,9 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     @keyframes codex-theme-plan-spin{to{transform:rotate(1turn)}}
     @media (prefers-reduced-motion:no-preference){
       [data-plan-card][data-end=""] [data-plan-icon="inProgress"]{animation:codex-theme-plan-spin 1s linear infinite}
+      :root:not([data-reduced-motion="true"]) :is([data-plan-card],[data-plan-archive-toggle]) [data-plan-icon="chevron"]{
+        transition:transform var(--transition-duration-basic,150ms) var(--default-transition-timing-function,cubic-bezier(.4,0,.2,1));
+      }
     }
     [data-plan-card][data-plan-archived]{border:0;background:none}
     [data-plan-card][data-plan-archived] > ol{
@@ -52,10 +55,11 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     button[data-plan-archive-toggle]{
       display:inline-flex;vertical-align:top;align-items:center;gap:5px;width:auto;max-width:100%;
       padding:0 4px;border:0;border-radius:5px;background:none;box-shadow:none;cursor:pointer;
-      color:var(--studio-muted,var(--color-text-secondary,inherit));font:inherit;white-space:nowrap;
+      color:var(--studio-muted,var(--color-text-tertiary,var(--color-text-secondary,inherit)));font:inherit;white-space:nowrap;
     }
+    button[data-plan-archive-toggle]:hover{color:var(--studio-text,var(--color-text,CanvasText))}
     [data-turn-disclosure-button] + [data-plan-archive-toggle]{margin-inline-start:12px}
-    [data-plan-archive-toggle] :is(b,small){font:inherit;font-variant-numeric:tabular-nums}
+    button[data-plan-archive-toggle] :is(b,small){font:inherit;font-variant-numeric:tabular-nums;opacity:1}
     [data-plan-archive-toggle] [data-plan-icon]{order:1;opacity:.8;width:14px;height:14px}
     [data-plan-archive-toggle] :is(i,span){display:none}
   `;

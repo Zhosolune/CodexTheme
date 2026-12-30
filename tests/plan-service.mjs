@@ -76,13 +76,31 @@ async function checkArchive(page){
     return [e.innerText.replace(/\s+/g,''),e.ariaExpanded,b.left>a.right,Math.abs(a.y-b.y)<1,
       style.borderWidth,style.boxShadow,e.querySelector('i').checkVisibility(),e.querySelector('svg').checkVisibility()];
   }),['任务清单3/3','false',true,true,'0px','none',false,true]);
-  const background=()=>toggle.evaluate(e=>getComputedStyle(e).backgroundColor);
-  await page.mouse.move(0,0);
-  const before=await background();
-  await toggle.hover();
-  assert.notEqual(await background(),before);
+  // 深色主题的正文比辅助文字亮。对照实际正文颜色，避免把悬停色写死为黑色。
+  async function checkHover(){
+    await page.mouse.move(0,0);
+    const before=await toggle.evaluate(e=>getComputedStyle(e).color);
+    await toggle.hover();
+    const ink=await page.evaluate(()=>getComputedStyle(document.body).color);
+    assert.notEqual(before,ink);
+    assert.deepEqual(await toggle.evaluate(e=>[getComputedStyle(e).backgroundColor,
+      ...[e,...e.querySelectorAll('b,small,svg')].map(n=>getComputedStyle(n).color)]),
+      ['rgba(0, 0, 0, 0)',ink,ink,ink,ink]);
+  }
+  await checkHover();
+  await page.getByRole('button',{name:'夜航',exact:true}).press('Enter');
+  await checkHover();
+  await page.getByRole('button',{name:'草墨石砚',exact:true}).press('Enter');
+  // 等待真实的旋转过渡结束，避免只检查 CSS 声明或依赖固定延迟。
+  const arrow=toggle.locator('[data-plan-icon="chevron"]');
+  await arrow.evaluate(icon=>icon.addEventListener('transitionend',event=>{
+    if(event.propertyName==='transform')icon.dataset.finished=icon.parentElement.ariaExpanded;
+  }));
+  const settled=state=>page.waitForFunction(state=>
+    document.querySelector('[data-plan-archive-toggle] svg').dataset.finished===state,state,{timeout:2000});
   await toggle.click();
   await card.waitFor({timeout:3000});
+  await settled('true');
   assert.equal(await elapsed.getAttribute('aria-expanded'),'false');
   assert.deepEqual(await card.evaluate(e=>{
     const list=e.querySelector('ol'),row=e.previousElementSibling,button=row.querySelector('[data-plan-archive-toggle]');
@@ -94,13 +112,18 @@ async function checkArchive(page){
   assert.equal(await card.isVisible(),true);
   await toggle.press('Space');
   await card.waitFor({state:'hidden',timeout:3000});
+  await settled('false');
+  await page.emulateMedia({reducedMotion:'reduce'});
   await toggle.press('Enter');
   await card.waitFor({timeout:3000});
+  assert.equal(await arrow.evaluate(e=>getComputedStyle(e).transitionDuration),'0s');
+  await page.emulateMedia({reducedMotion:'no-preference'});
   // 原生用时入口暂时撤销、重新挂载或仅替换按钮时不能丢失折叠选择或出现双入口。
   await elapsed.evaluate(el=>el.removeAttribute('data-turn-disclosure-button'));
   await check(page,'3/3',false);
   assert.equal(await card.locator('[data-plan-archive-toggle]').count(),1);
   assert.equal(await toggle.evaluate(el=>el===document.activeElement),true);
+  await checkHover();
   await page.locator('#duration button').evaluate(el=>el.setAttribute('data-turn-disclosure-button',''));
   await attached.waitFor({timeout:3000});
   await page.locator('#duration').evaluate(el=>el.setAttribute('aria-hidden','true'));
