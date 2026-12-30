@@ -733,9 +733,15 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send},par
   const description=partial?c.muted:readable(c.muted,c.menu);
   rule(navigationPreview,
     (description?set('--color-codex-description',description)+set('--color-text-tertiary',description):'')+
-    paint('line','--color-border')+paint('hover','--color-background-secondary-ghost-hover'));
-  rule(':where('+navigationPreview+' button[aria-pressed]:is([aria-pressed="true"],:enabled:hover,:focus-visible))',
-    paint('accent','color'));
+    paint('line','--color-border'));
+  // 书签只按收藏状态着色。键盘焦点使用原有透明边框的下边，不在图标周围绘制圆环。
+  const bookmark=navigationPreview+' > :first-child > button';
+  if(!partial){
+    rule(':where('+bookmark+'[aria-pressed])',set('color','var(--color-text-tertiary)')+
+      set('background','transparent')+set('box-shadow','none')+set('outline','none')+set('border-color','transparent'));
+    rule(':where('+bookmark+'[aria-pressed]:focus-visible)',set('border-radius','0')+set('border-bottom-color','currentColor'));
+  }
+  rule(':where('+bookmark+'[aria-pressed="true"])',paint('accent','color'));
 
   // 顶部菜单和侧栏共用底色，标题左上角只随对话区圆角的显式设置改变。
   const opacity=appearance.side?.opacity??100;

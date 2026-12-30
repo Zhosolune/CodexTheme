@@ -232,8 +232,9 @@ async function checkMessageNavigation(page){
     nav span::after{content:"";background-color:currentColor}
     nav button:is([aria-current=true],:hover,:focus-visible,[data-scrub-target]) span{color:var(--color-text)}
     .preview{background:var(--color-surface-elevated-secondary);color:var(--color-text);border:1px solid var(--color-border);border-radius:12px}
-    .preview button{color:var(--color-text-tertiary)}
-    .preview button[aria-pressed=true]{color:var(--color-text);background:var(--color-background-secondary-ghost-hover)}
+    .preview button{color:var(--color-text-tertiary);border:1px solid transparent;border-radius:50%}
+    .preview button:is(:hover,:active,[aria-pressed=true]){color:var(--color-text);background:var(--color-background-secondary-ghost-hover,#ddd)}
+    .preview button:focus-visible{box-shadow:0 0 0 2px #111;outline:2px solid #111}
   </style>
   <nav data-thread-user-message-navigation-rail-list>
     <button><span>普通</span></button><button aria-current="true"><span>当前</span></button>
@@ -250,6 +251,10 @@ async function checkMessageNavigation(page){
   const skin=await page.addStyleTag({content:'/* 导航主题 */'});
   const apply=(theme,panel)=>skin.evaluate((el,css)=>el.textContent=css,stylesheet({css:'',...theme},{panel}));
   const color=el=>el.evaluate(node=>getComputedStyle(node).color);
+  const checkBookmark=async (ink,keyboard=false)=>assert.deepEqual(await bookmark.evaluate(el=>{
+    const s=getComputedStyle(el);
+    return [s.color,s.backgroundColor,s.boxShadow,s.outlineStyle,s.borderBottomColor];
+  }),[ink,'rgba(0, 0, 0, 0)','none','none',keyboard?ink:'rgba(0, 0, 0, 0)']);
   const rgb=hex=>'rgb('+hex.slice(1).match(/../g).map(v=>parseInt(v,16)).join(', ')+')';
   const snapshot=()=>page.evaluate(()=>{
     const read=(s,pseudo)=>getComputedStyle(document.querySelector(s),pseudo);
@@ -271,16 +276,29 @@ async function checkMessageNavigation(page){
     assert.deepEqual(values,[rgb(muted),rgb(accent),rgb(accent),rgb(accent),'rgba(0, 0, 0, 0)',rgb(menu),
       rgb(menuText),rgb(line),'12px',description,description,description,baseline.at(-1)],p.name);
     await bookmark.evaluate(el=>el.setAttribute('aria-pressed','true'));
-    assert.equal(await color(bookmark),rgb(accent),p.name);
+    await checkBookmark(rgb(accent));
     await bookmark.evaluate(el=>el.setAttribute('aria-pressed','false'));
   }
   await wrapper.evaluate(el=>el.setAttribute('role','tooltip'));
   await apply({...presets[0],appearance:{menu:{radius:6}}},false);
   assert.equal(await card.evaluate(el=>getComputedStyle(el).borderRadius),'6px');
+  const idle=rgb(presets[0].colors.muted);
+  await checkBookmark(idle);
   await bookmark.hover();
-  assert.equal(await color(bookmark),rgb(presets[0].colors.accent));
+  await checkBookmark(idle);
+  await page.mouse.down();
+  await checkBookmark(idle);
+  await page.mouse.up();
+  await bookmark.evaluate(el=>el.setAttribute('aria-pressed','true'));
+  await checkBookmark(rgb(presets[0].colors.accent));
   await page.mouse.move(0,0);
+  await page.keyboard.press('Shift+Tab');
   await page.keyboard.press('Tab');
+  assert.equal(await bookmark.evaluate(el=>el.matches(':focus-visible')),true);
+  await checkBookmark(rgb(presets[0].colors.accent),true);
+  await bookmark.evaluate(el=>el.setAttribute('aria-pressed','false'));
+  await checkBookmark(idle,true);
+  await page.locator('nav button').first().focus();
   assert.equal(await color(page.locator('nav span').first()),rgb(presets[0].colors.accent));
   await page.locator('nav button').first().blur();
   await apply({partial:true,colors:{chat:'#112233'}},true);
