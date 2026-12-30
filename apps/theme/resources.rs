@@ -29,7 +29,8 @@ fn pixel(x: f32, y: f32) -> Option<[u8; 3]> {
 }
 
 fn icon() -> Vec<u8> {
-    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128];
+    // 侧栏标志在 100%、125%、150%、175%、200% 下分别占 36、45、54、63、72 像素。
+    let sizes = [16u32, 20, 24, 32, 36, 40, 45, 48, 54, 63, 64, 72, 128];
     let mut data = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut images = Vec::new();
     for n in sizes {

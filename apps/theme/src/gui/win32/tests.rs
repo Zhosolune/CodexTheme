@@ -82,6 +82,47 @@ fn render(model: &Model, dpi: i32) -> Vec<u8> {
 }
 
 #[test]
+fn smooth_edges_at_each_dpi() {
+    for dpi in [96, 120, 144, 192] {
+        let pixels = render(&sample(true), dpi);
+        let width = px(view::WIDTH, dpi);
+        let height = px(view::HEIGHT, dpi);
+        let region = |area| {
+            let r = rect(area, dpi);
+            (r.top..r.bottom).flat_map(move |y| {
+                (r.left..r.right).map(move |x| ((height - 1 - y) * width + x) as usize * 4)
+            })
+        };
+        // 圆点和主按钮左上角应有覆盖率介于前景与背景之间的像素。
+        for area in [Area(248, 143, 12, 12), Area(224, 279, 9, 9)] {
+            let blended = region(area)
+                .filter(|&i| (90..220).contains(&pixels[i + 2]))
+                .count();
+            assert!(blended >= 3, "{dpi} {area:?} 过渡像素 {blended}");
+        }
+        // 深蓝文字和图标在浅色背景上，灰度抗锯齿不会产生红色溢边。
+        for area in [
+            Area(224, 28, 560, 39),
+            Area(224, 71, 560, 24),
+            Area(27, 105, 25, 43),
+        ] {
+            let mut ink = 0;
+            let mut blended = 0;
+            let mut fringe = 0;
+            for i in region(area) {
+                ink += usize::from(pixels[i + 2] < 175);
+                blended += usize::from((115..215).contains(&pixels[i + 2]));
+                fringe += usize::from(pixels[i + 2] > pixels[i].saturating_add(5));
+            }
+            assert!(
+                ink > 10 && blended > 5 && fringe == 0,
+                "{dpi} {area:?} 着色 {ink} 过渡 {blended} 彩边 {fringe}"
+            );
+        }
+    }
+}
+
+#[test]
 fn headless_pages_and_dpi() {
     for installed in [false, true] {
         let mut m = sample(installed);
@@ -97,6 +138,16 @@ fn headless_pages_and_dpi() {
             Page::Removed,
         ] {
             m.page = page;
+            let scene = Scene::build(&m);
+            assert_eq!(
+                scene
+                    .parts
+                    .iter()
+                    .filter(|part| matches!(part, view::Part::Text(_, _, _, _, Layout::Title)))
+                    .count(),
+                1,
+                "{page:?} 仅主标题加粗"
+            );
             for dpi in [96, 120, 144, 192] {
                 let pixels = render(&m, dpi);
                 assert!(
@@ -180,12 +231,18 @@ fn hidden_controls_route_commands_without_showing_window() {
 }
 
 #[test]
-#[ignore = "生成不含真实个人数据的两张界面预览，仅写入指定的本轮预览目录"]
+#[ignore = "生成不含真实个人数据的界面预览，仅写入指定的本轮预览目录"]
 fn render_previews() {
     use std::io::Write;
     let dir = std::path::PathBuf::from(std::env::var_os("THEME_PREVIEW_DIR").unwrap());
-    for (name, installed) in [("install", false), ("manage", true)] {
-        let pixels = render(&sample(installed), 96);
+    for (name, installed, page, dpi) in [
+        ("install", false, Page::Home, 96),
+        ("manage", true, Page::Home, 96),
+        ("settings-125", true, Page::Settings, 120),
+    ] {
+        let mut model = sample(installed);
+        model.page = page;
+        let pixels = render(&model, dpi);
         let mut f = std::fs::File::create_new(dir.join(format!("{name}.bmp"))).unwrap();
         f.write_all(b"BM").unwrap();
         for value in [
@@ -193,8 +250,8 @@ fn render_previews() {
             0,
             54,
             40,
-            view::WIDTH as u32,
-            view::HEIGHT as u32,
+            px(view::WIDTH, dpi) as u32,
+            px(view::HEIGHT, dpi) as u32,
             0x00200001,
             0,
             pixels.len() as u32,

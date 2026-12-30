@@ -32,10 +32,17 @@ pub(super) struct Button {
     pub event: Event,
     pub style: Style,
 }
+#[derive(Clone, Copy)]
+pub(super) enum Layout {
+    Title,
+    Left,
+    Center,
+    Icon,
+    Block,
+}
 pub(super) enum Part {
     Fill(Area, u32, i32),
-    Text(Area, String, i32, u32, bool),
-    Symbol(Area, char, u32),
+    Text(Area, String, i32, u32, Layout),
     Logo(Area),
 }
 #[derive(Default)]
@@ -49,13 +56,23 @@ impl Scene {
     fn fill(&mut self, rect: Area, color: u32, radius: i32) {
         self.parts.push(Part::Fill(rect, color, radius));
     }
-    fn text(&mut self, rect: Area, text: impl Into<String>, size: i32, color: u32, bold: bool) {
+    fn text(&mut self, rect: Area, text: impl Into<String>, size: i32, color: u32) {
+        let layout = if rect.3 >= size * 2 + 4 {
+            Layout::Block
+        } else {
+            Layout::Left
+        };
         self.parts
-            .push(Part::Text(rect, text.into(), size, color, bold));
+            .push(Part::Text(rect, text.into(), size, color, layout));
     }
     fn symbol(&mut self, x: i32, y: i32, glyph: char, color: u32) {
-        self.parts
-            .push(Part::Symbol(Area(x, y, 24, 24), glyph, color));
+        self.parts.push(Part::Text(
+            Area(x, y, 24, 24),
+            glyph.to_string(),
+            18,
+            color,
+            Layout::Icon,
+        ));
     }
     fn button(&mut self, rect: Area, caption: &str, glyph: char, event: Event, style: Style) {
         self.buttons.push(Button {
@@ -67,8 +84,14 @@ impl Scene {
         });
     }
     fn title(&mut self, s: &str, note: &str) {
-        self.text(Area(224, 28, 560, 39), s, 26, INK, true);
-        self.text(Area(224, 71, 560, 24), note, 14, MUTED, false);
+        self.parts.push(Part::Text(
+            Area(224, 28, 560, 39),
+            s.into(),
+            26,
+            INK,
+            Layout::Title,
+        ));
+        self.text(Area(224, 71, 560, 24), note, 14, MUTED);
     }
     fn card(&mut self, rect: Area) {
         let Area(x, y, w, h) = rect;
@@ -78,13 +101,13 @@ impl Scene {
     fn row(&mut self, y: i32, glyph: char, title: &str, note: &str) {
         self.fill(Area(240, y, 42, 42), RAIL, 10);
         self.symbol(249, y + 9, glyph, ACCENT);
-        self.text(Area(296, y - 4, 475, 24), title, 15, INK, true);
-        self.text(Area(296, y + 22, 470, 24), note, 13, MUTED, false);
+        self.text(Area(296, y - 4, 475, 24), title, 15, INK);
+        self.text(Area(296, y + 22, 470, 24), note, 13, MUTED);
     }
     fn hero(&mut self, a: &str, b: &str) {
         self.fill(Area(224, 112, 560, 128), 0xebeefe, 16);
-        self.text(Area(246, 143, 338, 32), a, 21, 0x302a77, true);
-        self.text(Area(246, 182, 340, 25), b, 14, 0x524b91, false);
+        self.text(Area(246, 143, 338, 32), a, 21, 0x302a77);
+        self.text(Area(246, 182, 340, 25), b, 14, 0x524b91);
         // 三个重叠的微型窗口用颜色区分主题，避免依赖截图或用户会话。
         for (x, y, bg, fg, accent) in [
             (652, 124, 0x29395f, 0x859fd4, 0xbab4fa),
@@ -111,13 +134,12 @@ impl Scene {
         self.fill(Area(0, 0, 192, HEIGHT), RAIL, 0);
         self.fill(Area(191, 0, 1, HEIGHT), LINE, 0);
         self.parts.push(Part::Logo(Area(18, 31, 36, 36)));
-        self.text(Area(62, 25, 125, 27), "Codex Theme", 16, INK, true);
+        self.text(Area(62, 25, 125, 27), "Codex Theme", 16, INK);
         self.text(
             Area(62, 53, 122, 21),
             format!("v{}", release::CURRENT),
             13,
             MUTED,
-            false,
         );
         let mut y = 105;
         for (page, title, glyph) in [
@@ -178,7 +200,6 @@ impl Scene {
             format!("{mode}  ·  {}", release::ARCH),
             13,
             MUTED,
-            false,
         );
     }
 
@@ -191,23 +212,21 @@ impl Scene {
             "为 Codex 选择新配色",
             "23 款内置主题  ·  自定义字体  ·  对话区宽度",
         );
-        self.text(Area(224, 258, 560, 23), "完整安装", 16, INK, true);
+        self.text(Area(224, 258, 560, 23), "完整安装", 16, INK);
         self.text(
             Area(224, 288, 560, 24),
             "添加开始菜单入口，将命令加入用户 PATH，服务随登录在后台启动。",
             14,
             MUTED,
-            false,
         );
         self.text(
             Area(224, 320, 560, 22),
             format!("安装到  {}", m.root.display()),
             13,
             MUTED,
-            false,
         );
         self.fill(Area(224, 365, 560, 1), LINE, 0);
-        self.text(Area(224,384,560,68),"默认启用原版联动。启动时可能在窗口出现前自动重开一次 ChatGPT，已有窗口保持原样。其他本机程序可能访问调试端口，请仅在可信电脑安装。",14,MUTED,false);
+        self.text(Area(224,384,560,68),"默认启用原版联动。启动时可能在窗口出现前自动重开一次 ChatGPT，已有窗口保持原样。其他本机程序可能访问调试端口，请仅在可信电脑安装。",14,MUTED);
         let failed = m.report.error;
         if m.message.is_empty() {
             self.text(
@@ -219,10 +238,9 @@ impl Scene {
                 },
                 13,
                 if failed { DANGER } else { GOOD },
-                false,
             );
         } else {
-            self.text(Area(224, 454, 560, 43), &m.message, 13, DANGER, false);
+            self.text(Area(224, 454, 560, 43), &m.message, 13, DANGER);
         }
         self.button(
             Area(224, 504, 135, 42),
@@ -266,9 +284,8 @@ impl Scene {
             },
             21,
             INK,
-            true,
         );
-        self.text(Area(246, 174, 519, 40), &s.status, 14, MUTED, false);
+        self.text(Area(246, 174, 519, 40), &s.status, 14, MUTED);
         self.text(
             Area(246, 218, 517, 23),
             format!(
@@ -280,7 +297,6 @@ impl Scene {
             ),
             13,
             color,
-            false,
         );
         if s.running {
             self.button(
@@ -330,7 +346,6 @@ impl Scene {
             },
             16,
             INK,
-            true,
         );
         self.text(
             Area(244, 394, 385, 28),
@@ -341,7 +356,6 @@ impl Scene {
             },
             13,
             MUTED,
-            false,
         );
         self.button(
             Area(643, 372, 123, 40),
@@ -406,8 +420,8 @@ impl Scene {
             ),
         ] {
             self.card(Area(224, y, 560, 94));
-            self.text(Area(244, y + 16, 385, 24), title, 16, INK, true);
-            self.text(Area(244, y + 49, 402, 24), note, 13, MUTED, false);
+            self.text(Area(244, y + 16, 385, 24), title, 16, INK);
+            self.text(Area(244, y + 49, 402, 24), note, 13, MUTED);
             let event = if action == Action::Link(false) {
                 Event::Go(Page::Confirm(action))
             } else {
@@ -426,7 +440,6 @@ impl Scene {
             "原版联动会在本机打开调试端口。关闭联动后，请完全退出 ChatGPT 以关闭本次启动的端口。",
             13,
             MUTED,
-            false,
         );
     }
 
@@ -521,13 +534,12 @@ impl Scene {
         };
         self.title(title, note);
         self.card(Area(224, 125, 560, 180));
-        self.text(Area(248, 152, 512, 98), detail, 16, INK, false);
+        self.text(Area(248, 152, 512, 98), detail, 16, INK);
         self.text(
             Area(248, 262, 512, 24),
             "不会强制关闭现有 ChatGPT 窗口。",
             14,
             MUTED,
-            false,
         );
         self.button(
             Area(224, 345, 120, 42),
@@ -561,7 +573,6 @@ impl Scene {
             &m.report.title,
             17,
             if m.report.error { DANGER } else { GOOD },
-            true,
         );
         self.document = Some((Area(224, 157, 560, 324), m.report.text.clone()));
         self.button(
@@ -594,9 +605,9 @@ impl Scene {
                     release::ARCH
                 ),
             );
-            self.text(Area(224, 269, 560, 26), "运行与隐私", 16, INK, true);
-            self.text(Area(224,306,560,86),"服务通过本机回环调试接口加载主题，不改写官方安装文件。其他本机程序可能访问此端口，请仅在可信电脑使用。个人主题与选择保存在安装目录下的 .local 文件夹中。",14,MUTED,false);
-            self.text(Area(224,407,560,122),format!("安装位置\n{}\n\n许可信息请参阅安装目录中的「第三方许可.txt」及字体目录的 OFL.txt。",m.root.display()),14,MUTED,false);
+            self.text(Area(224, 269, 560, 26), "运行与隐私", 16, INK);
+            self.text(Area(224,306,560,86),"服务通过本机回环调试接口加载主题，不改写官方安装文件。其他本机程序可能访问此端口，请仅在可信电脑使用。个人主题与选择保存在安装目录下的 .local 文件夹中。",14,MUTED);
+            self.text(Area(224,407,560,122),format!("安装位置\n{}\n\n许可信息请参阅安装目录中的「第三方许可.txt」及字体目录的 OFL.txt。",m.root.display()),14,MUTED);
         } else {
             self.title(
                 "使用帮助",
@@ -625,7 +636,6 @@ impl Scene {
                     "请完全退出 ChatGPT（包括系统托盘）以关闭本次启动的本机调试端口。",
                     16,
                     INK,
-                    false,
                 );
                 v.button(
                     Area(647, 503, 137, 43),
@@ -643,12 +653,12 @@ impl Scene {
                 Event::Run(Action::Install(_)) => "正在安装并验证…",
                 _ => "正在处理，请稍候…",
             };
-            v.text(Area(224, 517, 560, 30), label, 14, ACCENT, true);
+            v.text(Area(224, 517, 560, 30), label, 14, ACCENT);
             v.buttons.retain(|b| b.rect.0 < 192);
             v.fill(Area(224, 552, 560, 3), PALE, 2);
         } else if !m.message.is_empty() && m.snapshot.present {
             if m.page == Page::Diagnostics {
-                v.text(Area(390, 512, 231, 25), &m.message, 13, ACCENT, false);
+                v.text(Area(390, 512, 231, 25), &m.message, 13, ACCENT);
             } else {
                 v.fill(Area(220, 508, 571, 60), PAPER, 0);
                 v.text(
@@ -656,7 +666,6 @@ impl Scene {
                     &m.message,
                     13,
                     if m.error { DANGER } else { GOOD },
-                    false,
                 );
             }
         }

@@ -1,7 +1,7 @@
 //! 原生消息循环和双缓冲绘制。窗口过程只读取不可变场景，所有状态变更回到外层消息循环。
 use super::{
     Event, Model, Page, Report, Result, Snapshot,
-    view::{self, Area, Button, Scene, Style},
+    view::{self, Area, Button, Layout, Scene, Style},
 };
 use std::{
     cell::RefCell,
@@ -67,7 +67,7 @@ fn rect(Area(x, y, w, h): Area, dpi: i32) -> RECT {
     }
 }
 
-fn font(size: i32, bold: bool, glyph: bool, dpi: i32) -> HFONT {
+fn font(size: i32, layout: Layout, dpi: i32) -> HFONT {
     // SAFETY: 负数为字符像素高度，系统字体回退由 Windows 负责。
     unsafe {
         CreateFontW(
@@ -75,7 +75,11 @@ fn font(size: i32, bold: bool, glyph: bool, dpi: i32) -> HFONT {
             0,
             0,
             0,
-            if bold { 600 } else { 400 },
+            if matches!(layout, Layout::Title) {
+                600
+            } else {
+                400
+            },
             0,
             0,
             0,
@@ -84,7 +88,7 @@ fn font(size: i32, bold: bool, glyph: bool, dpi: i32) -> HFONT {
             0,
             CLEARTYPE_QUALITY as _,
             0,
-            if glyph {
+            if matches!(layout, Layout::Icon) {
                 w!("Segoe MDL2 Assets")
             } else {
                 w!("Microsoft YaHei UI")
@@ -93,24 +97,115 @@ fn font(size: i32, bold: bool, glyph: bool, dpi: i32) -> HFONT {
     }
 }
 
+mod smooth;
+
 struct Painter {
     dc: HDC,
     dpi: i32,
 }
 impl Painter {
-    fn fill(&self, area: Area, rgb: u32, radius: i32) {
+    fn draw(&self, area: Area, paint: impl Fn(&Canvas) -> windows_api::core::Result<()>) {
         let r = rect(area, self.dpi);
-        let diameter = px(2 * radius, self.dpi);
+        let result =
+            smooth::Renderer::draw(self.dc, r.right - r.left, r.bottom - r.top, |renderer| {
+                paint(&Canvas {
+                    painter: self,
+                    area,
+                    smooth: Some(renderer),
+                })
+            });
+        if result.is_err() {
+            // 绘制目标不可用时整帧回退，安装和修复入口仍可操作。
+            let _ = paint(&Canvas {
+                painter: self,
+                area,
+                smooth: None,
+            });
+        }
+    }
+    fn scene(&self, scene: &Scene) {
+        self.draw(Area(0, 0, view::WIDTH, view::HEIGHT), |canvas| {
+            canvas.scene(scene)
+        });
+        // 原生图标与焦点框在 EndDraw 之后叠加，避免被缓冲区覆盖。
+        for part in &scene.parts {
+            if let view::Part::Logo(area) = part {
+                let r = rect(*area, self.dpi);
+                // SAFETY: 按实际像素大小读取图标资源，使用后释放本次加载的副本。
+                unsafe {
+                    let icon = LoadImageW(
+                        GetModuleHandleW(ptr::null()),
+                        1usize as _,
+                        IMAGE_ICON,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        LR_DEFAULTCOLOR,
+                    );
+                    DrawIconEx(
+                        self.dc,
+                        r.left,
+                        r.top,
+                        if icon.is_null() { app_icon() } else { icon },
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        0,
+                        ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                    if !icon.is_null() {
+                        DestroyIcon(icon);
+                    }
+                }
+            }
+        }
+    }
+    fn button(&self, b: &Button, pressed: bool, focus: bool, hover: bool) {
+        self.draw(b.rect, |canvas| canvas.button(b, pressed, focus, hover));
+        let Area(_, _, width, height) = b.rect;
+        if focus {
+            let r = rect(Area(4, 4, width - 8, height - 8), self.dpi);
+            // SAFETY: 焦点矩形在当前按钮绘图区域内。
+            unsafe {
+                DrawFocusRect(self.dc, &r);
+            }
+        }
+    }
+}
+
+struct Canvas<'a> {
+    painter: &'a Painter,
+    area: Area,
+    smooth: Option<&'a smooth::Renderer>,
+}
+impl Canvas<'_> {
+    // 先对齐窗口中的绝对像素边界，再换算为控件坐标，避免分数缩放时差一个像素。
+    fn rect(&self, Area(x, y, w, h): Area) -> RECT {
+        let Area(left, top, _, _) = self.area;
+        let dpi = self.painter.dpi;
+        RECT {
+            left: px(left + x, dpi) - px(left, dpi),
+            top: px(top + y, dpi) - px(top, dpi),
+            right: px(left + x + w, dpi) - px(left, dpi),
+            bottom: px(top + y + h, dpi) - px(top, dpi),
+        }
+    }
+
+    fn fill(&self, area: Area, rgb: u32, radius: i32) {
+        let r = self.rect(area);
+        if let Some(smooth) = self.smooth {
+            return smooth.fill(r, rgb, (radius * self.painter.dpi) as f32 / 96.0);
+        }
+        let diameter = px(2 * radius, self.painter.dpi);
         // SAFETY: 使用系统提供的画笔与画刷，绘制后恢复原对象。
         unsafe {
-            let old = SelectObject(self.dc, GetStockObject(DC_BRUSH));
-            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(self.dc, color(rgb));
+            let old = SelectObject(self.painter.dc, GetStockObject(DC_BRUSH));
+            let pen = SelectObject(self.painter.dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(self.painter.dc, color(rgb));
             if radius == 0 {
-                Rectangle(self.dc, r.left, r.top, r.right + 1, r.bottom + 1);
+                Rectangle(self.painter.dc, r.left, r.top, r.right + 1, r.bottom + 1);
             } else {
                 RoundRect(
-                    self.dc,
+                    self.painter.dc,
                     r.left,
                     r.top,
                     r.right + 1,
@@ -119,74 +214,70 @@ impl Painter {
                     diameter,
                 );
             }
-            SelectObject(self.dc, pen);
-            SelectObject(self.dc, old);
+            SelectObject(self.painter.dc, pen);
+            SelectObject(self.painter.dc, old);
         }
     }
-    fn label(&self, area: Area, text: &str, size: i32, rgb: u32, bold: bool, layout: Layout) {
-        let glyph = matches!(layout, Layout::Icon);
+    fn label(
+        &self,
+        area: Area,
+        text: &str,
+        size: i32,
+        rgb: u32,
+        layout: Layout,
+    ) -> windows_api::core::Result<()> {
+        let mut r = self.rect(area);
+        if let Some(smooth) = self.smooth {
+            return smooth.label(
+                r,
+                text,
+                (size * self.painter.dpi) as f32 / 96.0,
+                rgb,
+                layout,
+            );
+        }
         let flags = DT_NOPREFIX
             | DT_END_ELLIPSIS
             | match layout {
                 Layout::Center | Layout::Icon => DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-                Layout::Left => DT_SINGLELINE | DT_VCENTER,
+                Layout::Title | Layout::Left => DT_SINGLELINE | DT_VCENTER,
                 Layout::Block => DT_WORDBREAK,
             };
         let text = wide(text);
-        let mut r = rect(area, self.dpi);
+
         // SAFETY: 字体在绘制结束、解除选中后立即释放。
         unsafe {
-            let face = font(size, bold, glyph, self.dpi);
-            let previous = SelectObject(self.dc, face);
-            SetTextColor(self.dc, color(rgb));
-            SetBkMode(self.dc, TRANSPARENT as i32);
-            DrawTextW(self.dc, text.as_ptr(), -1, &mut r, flags);
-            SelectObject(self.dc, previous);
+            let face = font(size, layout, self.painter.dpi);
+            let previous = SelectObject(self.painter.dc, face);
+            SetTextColor(self.painter.dc, color(rgb));
+            SetBkMode(self.painter.dc, TRANSPARENT as i32);
+            DrawTextW(self.painter.dc, text.as_ptr(), -1, &mut r, flags);
+            SelectObject(self.painter.dc, previous);
             DeleteObject(face);
         }
+        Ok(())
     }
-    fn scene(&self, scene: &Scene) {
+    fn scene(&self, scene: &Scene) -> windows_api::core::Result<()> {
         use view::*;
         self.fill(Area(0, 0, WIDTH, HEIGHT), PAPER, 0);
         for part in &scene.parts {
             match part {
                 Part::Fill(area, bg, r) => self.fill(*area, *bg, *r),
-                Part::Text(area, text, size, fg, bold) => self.label(
-                    *area,
-                    text,
-                    *size,
-                    *fg,
-                    *bold,
-                    if area.3 >= *size * 2 + 4 {
-                        Layout::Block
-                    } else {
-                        Layout::Left
-                    },
-                ),
-                Part::Symbol(area, symbol, fg) => {
-                    self.label(*area, &symbol.to_string(), 18, *fg, false, Layout::Icon)
+                Part::Text(area, text, size, fg, layout) => {
+                    self.label(*area, text, *size, *fg, *layout)?
                 }
-                Part::Logo(area) => {
-                    let r = rect(*area, self.dpi);
-                    // SAFETY: 图标由模块共享，窗口不会销毁其句柄。
-                    unsafe {
-                        DrawIconEx(
-                            self.dc,
-                            r.left,
-                            r.top,
-                            app_icon(),
-                            r.right - r.left,
-                            r.bottom - r.top,
-                            0,
-                            ptr::null_mut(),
-                            DI_NORMAL,
-                        );
-                    }
-                }
+                Part::Logo(_) => {}
             }
         }
+        Ok(())
     }
-    fn button(&self, b: &Button, pressed: bool, focus: bool, hover: bool) {
+    fn button(
+        &self,
+        b: &Button,
+        pressed: bool,
+        focus: bool,
+        hover: bool,
+    ) -> windows_api::core::Result<()> {
         use view::*;
         let Area(x, _, width, height) = b.rect;
         let whole = Area(0, 0, width, height);
@@ -223,38 +314,25 @@ impl Painter {
             },
             8,
         );
-        let strong = matches!(
-            b.style,
-            Style::Selected | Style::Primary | Style::Destructive
-        );
         if let Style::Switch(on) = b.style {
             self.fill(Area(9, 12, 30, 16), if on { 0x03876f } else { 0x8390a5 }, 8);
             self.fill(Area(if on { 25 } else { 11 }, 14, 12, 12), PAPER, 6);
-            self.label(
-                Area(42, 0, 56, height),
-                &b.caption,
-                13,
-                fg,
-                true,
-                Layout::Center,
-            );
+            self.label(Area(42, 0, 56, height), &b.caption, 13, fg, Layout::Center)?;
         } else if nav {
             self.label(
                 Area(13, 0, 25, height),
                 &b.glyph.to_string(),
                 17,
                 fg,
-                false,
                 Layout::Icon,
-            );
+            )?;
             self.label(
                 Area(50, 0, width - 52, height),
                 &b.caption,
                 15,
                 fg,
-                strong,
                 Layout::Left,
-            );
+            )?;
         } else if b.glyph != '\0' {
             let left = (width - b.caption.chars().count() as i32 * 15 - 25) / 2;
             self.label(
@@ -262,35 +340,20 @@ impl Painter {
                 &b.glyph.to_string(),
                 15,
                 fg,
-                false,
                 Layout::Icon,
-            );
+            )?;
             self.label(
                 Area(left + 25, 0, width - left - 26, height),
                 &b.caption,
                 14,
                 fg,
-                strong,
                 Layout::Left,
-            );
+            )?;
         } else {
-            self.label(whole, &b.caption, 14, fg, strong, Layout::Center);
+            self.label(whole, &b.caption, 14, fg, Layout::Center)?;
         }
-        if focus {
-            let r = rect(Area(4, 4, width - 8, height - 8), self.dpi);
-            // SAFETY: 焦点矩形在当前按钮绘图区域内。
-            unsafe {
-                DrawFocusRect(self.dc, &r);
-            }
-        }
+        Ok(())
     }
-}
-
-enum Layout {
-    Left,
-    Center,
-    Icon,
-    Block,
 }
 
 // 整页先在内存位图上绘制。背景刷新不覆盖原生按钮或滚动文本框。
@@ -557,7 +620,7 @@ impl Window {
                 }
             }
             if let Some((area, text)) = &scene.document {
-                self.face = font(15, false, false, self.dpi);
+                self.face = font(15, Layout::Left, self.dpi);
                 let doc = self.control(*area, DOC, text, true)?;
                 SendMessageW(doc, WM_SETFONT, self.face as usize, 0);
                 SendMessageW(doc, EM_SETMARGINS, 3, (px(12, self.dpi) * 65537) as isize);
