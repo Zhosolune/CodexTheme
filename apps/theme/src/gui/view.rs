@@ -155,60 +155,90 @@ impl Scene {
         }
     }
 
-    fn home(&mut self, m: &Model) {
+    fn service_status(&mut self, m: &Model) {
+        enum Symbol {
+            Icon(&'static str),
+            Clock,
+            Stop,
+        }
         let s = &m.snapshot;
-        self.parts.push(Part::Logo(Area(36, 34, 36, 36)));
-        let status = if m.busy.is_some() {
-            "正在处理…"
-        } else if !m.message.is_empty() {
-            &m.message
-        } else if !s.running {
-            "未连接 ChatGPT"
-        } else if s.status.starts_with("已连接 · 在 ChatGPT 设置") {
-            "已连接 ChatGPT"
-        } else {
-            s.status.trim()
+        // 服务是否存活与客户端是否连接是两个状态。只有两者都正常才显示对勾。
+        let title = match m.busy {
+            Some(Event::Run(Action::Start)) => "正在启动服务",
+            Some(Event::Run(Action::Restart)) => "正在重启服务",
+            _ if s.running => "服务运行中",
+            _ => "服务已停止",
         };
-        self.title(
-            Area(88, if status.is_empty() { 34 } else { 18 }, 244, 36),
-            if s.running {
-                "服务运行中"
-            } else {
-                "服务已停止"
-            },
-        );
+        let status = s.status.trim();
+        let (detail, symbol, color, tint) = match status {
+            _ if m.busy.is_some() => ("", Symbol::Icon("\u{e72c}"), ACCENT, 0xdcebf8),
+            _ if !s.running => ("未连接 ChatGPT", Symbol::Stop, MUTED, 0xe2e2e2),
+            text if text.starts_with("已连接") => {
+                ("已连接 ChatGPT", Symbol::Icon("\u{e73e}"), GOOD, 0xdceedd)
+            }
+            "" => ("正在连接 ChatGPT…", Symbol::Clock, ACCENT, 0xdcebf8),
+            text if text.starts_with("等待") || text.starts_with("正在连接") => {
+                (text, Symbol::Clock, ACCENT, 0xdcebf8)
+            }
+            text => (text, Symbol::Icon("\u{e7ba}"), 0x996000, 0xf5e7ce),
+        };
+        self.fill(Area(28, 32, 80, 80), tint, 40);
+        self.fill(Area(36, 40, 64, 64), color, 32);
+        match symbol {
+            Symbol::Icon(glyph) => self.text(Area(36, 40, 64, 64), glyph, 32, PAPER, Layout::Icon),
+            Symbol::Stop => self.fill(Area(56, 60, 24, 24), PAPER, 3),
+            Symbol::Clock => {
+                self.fill(Area(51, 55, 34, 34), PAPER, 17);
+                self.fill(Area(53, 57, 30, 30), color, 15);
+                self.fill(Area(67, 61, 2, 12), PAPER, 1);
+                self.fill(Area(67, 71, 10, 2), PAPER, 1);
+            }
+        }
+        let y = if detail.is_empty() { 50 } else { 34 };
+        self.text(Area(128, y, 168, 44), title, 26, INK, Layout::Title);
         if s.safe {
             self.text(
-                Area(206, if status.is_empty() { 36 } else { 20 }, 136, 36),
+                Area(if detail.is_empty() { 298 } else { 274 }, y + 2, 68, 44),
                 "安全模式",
                 14,
                 MUTED,
                 Layout::Left,
             );
         }
-        if !status.is_empty() {
-            let connected = s.running && status.starts_with("已连接");
-            self.fill(Area(89, 63, 8, 8), if connected { GOOD } else { MUTED }, 4);
-            self.text(Area(105, 57, 256, 42), status, 14, MUTED, Layout::Block);
+        if !detail.is_empty() {
+            self.text(Area(128, 81, 232, 54), detail, 16, MUTED, Layout::Block);
         }
-        if s.running {
+        if !m.message.is_empty() {
+            self.text(
+                Area(372, 100, 228, 28),
+                &m.message,
+                13,
+                MUTED,
+                Layout::Right,
+            );
+        }
+    }
+
+    fn home(&mut self, m: &Model) {
+        self.service_status(m);
+        if m.snapshot.running {
             self.button(
-                Area(372, 30, 108, 44),
+                Area(372, 50, 108, 44),
                 "重启服务",
-                '\0',
+                '\u{e72c}',
                 Event::Run(Action::Restart),
                 Style::Secondary,
             );
             self.button(
-                Area(492, 30, 108, 44),
+                Area(492, 50, 108, 44),
                 "停止服务",
-                '\0',
+                '\u{e71a}',
                 Event::Go(Page::Confirm(Action::Stop)),
                 Style::Secondary,
             );
         } else {
             self.button(
-                Area(472, 30, 128, 44),
+                Area(472, 50, 128, 44),
                 "启动服务",
                 '\u{e768}',
                 Event::Run(Action::Start),
@@ -280,7 +310,7 @@ impl Scene {
         let s = &m.snapshot;
         let offer = m.offer();
         let latest = m.notice();
-        self.fill(Area(MARGIN, 104, CONTENT, 220), PAPER, 8);
+        self.fill(Area(MARGIN, 144, CONTENT, 184), PAPER, 8);
         let installed = s
             .version
             .as_ref()
@@ -311,13 +341,13 @@ impl Scene {
         .enumerate()
         {
             let x = 48 + 184 * i as i32;
-            self.text(Area(x, 124, 164, 26), label, 14, MUTED, Layout::Left);
-            self.text(Area(x, 153, 164, 38), value, 20, INK, Layout::Left);
+            self.text(Area(x, 157, 164, 24), label, 14, MUTED, Layout::Left);
+            self.text(Area(x, 182, 164, 34), value, 19, INK, Layout::Left);
         }
-        self.fill(Area(48, 208, 528, 1), LINE, 0);
+        self.fill(Area(48, 230, 528, 1), LINE, 0);
         let (icon, color, heading, detail) = update_status(m, offer.as_ref());
         self.text(
-            Area(44, 244, 36, 44),
+            Area(44, 257, 36, 44),
             icon.to_string(),
             23,
             color,
@@ -326,7 +356,7 @@ impl Scene {
         self.text(
             Area(
                 92,
-                if detail.is_empty() { 244 } else { 228 },
+                if detail.is_empty() { 257 } else { 243 },
                 if offer.is_some() { 232 } else { 328 },
                 44,
             ),
@@ -337,7 +367,7 @@ impl Scene {
         );
         if !detail.is_empty() {
             self.text(
-                Area(92, 268, if offer.is_some() { 232 } else { 338 }, 44),
+                Area(92, 282, if offer.is_some() { 232 } else { 338 }, 40),
                 detail,
                 13,
                 MUTED,
@@ -347,7 +377,7 @@ impl Scene {
         if offer.is_some() {
             if m.checking.is_none() {
                 self.button(
-                    Area(328, 244, 104, 44),
+                    Area(328, 257, 104, 44),
                     "检查更新",
                     '\0',
                     Event::Latest,
@@ -355,7 +385,7 @@ impl Scene {
                 );
             }
             self.button(
-                Area(440, 244, 136, 44),
+                Area(440, 257, 136, 44),
                 "立即更新",
                 '\0',
                 Event::Go(Page::Confirm(Action::Update)),
@@ -363,7 +393,7 @@ impl Scene {
             );
         } else if m.checking.is_none() {
             self.button(
-                Area(440, 244, 136, 44),
+                Area(440, 257, 136, 44),
                 "检查更新",
                 '\0',
                 Event::Latest,

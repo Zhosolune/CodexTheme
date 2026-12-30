@@ -181,6 +181,70 @@ fn about_separates_installed_binary_and_published_versions() {
 }
 
 #[test]
+fn service_status_distinguishes_connection_from_process_state() {
+    use view::Part;
+    let mut model = sample(true);
+    model.snapshot.safe = true;
+    model.message = "服务已重启".into();
+    for (running, raw, detail, color) in [
+        (
+            true,
+            "已连接 · 在 ChatGPT 设置的 Codex Theme 中管理主题与清单",
+            "已连接 ChatGPT",
+            view::GOOD,
+        ),
+        (true, "等待 ChatGPT 启动", "等待 ChatGPT 启动", view::ACCENT),
+        (true, "", "正在连接 ChatGPT…", view::ACCENT),
+        (
+            true,
+            "请完全退出并重新打开 ChatGPT",
+            "请完全退出并重新打开 ChatGPT",
+            0x996000,
+        ),
+        (false, "已连接 ChatGPT", "未连接 ChatGPT", view::MUTED),
+    ] {
+        model.snapshot.running = running;
+        model.snapshot.status = raw.into();
+        let scene = Scene::build(&model);
+        let expected_title = if running {
+            "服务运行中"
+        } else {
+            "服务已停止"
+        };
+        for label in [expected_title, detail, "安全模式", "服务已重启"] {
+            assert!(
+                scene
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p,Part::Text(_,text,..) if text==label)),
+                "{label}"
+            );
+        }
+        assert!(
+            scene
+                .parts
+                .iter()
+                .any(|p| matches!(p,Part::Fill(Area(36,40,64,64),c,32) if *c==color))
+        );
+        for dpi in [96, 120, 144, 192] {
+            let pixels = render(&model, dpi);
+            let width = px(view::WIDTH, dpi);
+            let height = px(view::HEIGHT, dpi);
+            let pixel = |x, y| {
+                let i = ((height - 1 - px(y, dpi)) * width + px(x, dpi)) as usize * 4;
+                u32::from_le_bytes(pixels[i..i + 4].try_into().unwrap()) & 0xffffff
+            };
+            assert_eq!(pixel(44, 72), color, "{raw} {dpi}");
+            if color == view::ACCENT {
+                // 时钟的两根指针在分数缩放下也应可见。
+                assert_eq!(pixel(68, 66), view::PAPER);
+                assert_eq!(pixel(73, 72), view::PAPER);
+            }
+        }
+    }
+}
+
+#[test]
 fn smooth_edges_at_each_dpi() {
     for dpi in [96, 120, 144, 192] {
         let mut model = sample(true);
@@ -195,10 +259,10 @@ fn smooth_edges_at_each_dpi() {
                 (r.left..r.right).map(move |x| ((height - 1 - y) * width + x) as usize * 4)
             })
         };
-        // 首页状态圆点、面板和设置开关的边缘都应有过渡像素。
+        // 首页状态图形、面板和设置开关的边缘都应有过渡像素。
         for (area, ink, paper, buffer) in [
-            (Area(89, 63, 8, 8), view::GOOD, view::BACKGROUND, &pixels),
-            (Area(24, 104, 8, 8), view::PAPER, view::BACKGROUND, &pixels),
+            (Area(36, 40, 32, 32), view::GOOD, 0xdceedd, &pixels),
+            (Area(24, 144, 8, 8), view::PAPER, view::BACKGROUND, &pixels),
             (Area(540, 113, 11, 11), view::ACCENT, view::PAPER, &settings),
         ] {
             // 排除接近纯色的像素，按当前配色检测红色通道的中间覆盖率。
@@ -212,9 +276,9 @@ fn smooth_edges_at_each_dpi() {
         }
         // 深色文字和图标在浅色背景上，灰度抗锯齿不会产生红色溢边。
         for area in [
-            Area(88, 18, 244, 36),
-            Area(105, 57, 256, 42),
-            Area(48, 124, 164, 26),
+            Area(128, 34, 168, 44),
+            Area(128, 81, 232, 54),
+            Area(48, 157, 164, 24),
         ] {
             let mut ink = 0;
             let mut blended = 0;
@@ -575,6 +639,9 @@ fn render_previews() {
         ("maintenance", true, Page::Maintenance, 96),
         ("manage-125", true, Page::Home, 120),
         ("stopped", true, Page::Home, 96),
+        ("waiting", true, Page::Home, 96),
+        ("attention", true, Page::Home, 96),
+        ("restarting", true, Page::Home, 96),
         ("about", true, Page::About, 96),
         ("help", true, Page::Help, 96),
         ("help-125", true, Page::Help, 120),
@@ -585,6 +652,12 @@ fn render_previews() {
         let mut model = sample(installed);
         model.page = page;
         match name {
+            "waiting" => model.snapshot.status = "等待 ChatGPT 启动".into(),
+            "attention" => {
+                model.snapshot.safe = true;
+                model.snapshot.status = "请完全退出并重新打开 ChatGPT".into();
+            }
+            "restarting" => model.busy = Some(Event::Run(Action::Restart)),
             "upgrade" => model.snapshot.version = Some("0.12.0".into()),
             "available" => {
                 model.payload = None;

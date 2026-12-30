@@ -24,6 +24,8 @@
 
 ![服务状态和版本信息](docs/images/manage.png)
 
+首页标题显示服务是否运行，下方显示 ChatGPT 连接状态。绿色对勾表示已连接，蓝色时钟表示等待连接，橙色警示图标表示需要处理，灰色方块表示服务已停止。
+
 ![首页提示可用更新](docs/images/upgrade.png)
 
 ![服务设置](docs/images/settings.png)
