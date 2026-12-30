@@ -76,10 +76,10 @@ fn defaults(catalog: &Catalog, id: &str) -> Result<Fonts> {
     if let Some(fonts) = item.get("typography").filter(|f| f.is_object()) {
         return serde_json::from_value(fonts.clone()).map_err(|_| "主题字体无效。".into());
     }
-    let ui = if item["family"] == "船板" {
-        "google"
-    } else {
+    let ui = if item["partial"] == true {
         "sarasa"
+    } else {
+        "google"
     };
     Ok(Fonts {
         ui: ui.into(),

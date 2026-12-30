@@ -151,6 +151,19 @@ export async function openClient({folder,browser,startService,port},{service,has
 
   // 外观组覆盖新旧两种挂载位置、原生设置保护和全套主题库默认值。
   async function appearance(){
+    const geometry=()=>daily.evaluate(()=>{
+      const read=selector=>getComputedStyle(document.querySelector(selector));
+      const card=read('[data-studio-changes]');
+      const selectors=['main','[data-app-action-sidebar-thread-selected]','[data-user-message-bubble]',
+        'p code','[data-code-block]','[data-studio-changes]','.composer-surface-chrome','table','[role=link]','.send'];
+      const components=selectors.map(selector=>{
+        const s=read(selector);
+        return [s.borderRadius,s.borderWidth,s.borderStyle,s.padding,s.fontSize,s.lineHeight,s.textUnderlineOffset,
+          s.boxShadow.replace(/(?:rgba?|color)\([^)]*\)/g,'')];
+      });
+      return {components,card:[card.borderWidth,card.borderStyle,card.borderRadius,card.boxShadow],
+        fonts:['.change-tools button','.ProseMirror','pre code'].map(q=>read(q).fontFamily)};
+    });
     await select('草墨石砚','#386b4b');
     // 确认首次选择已保存，避免快速切回初始基础主题时两次操作被同一轮保活合并。
     await saved('4');
@@ -218,12 +231,20 @@ export async function openClient({folder,browser,startService,port},{service,has
     await daily.reload();
     await color('#386b4b');
     await setup();
+    // 模拟商店版的内阴影和覆盖其上的文件行，不能依赖预览自带的实体边框。
+    const nativeCard=await daily.addStyleTag({content:
+      '.resource-card[data-studio-changes]{border:0;box-shadow:inset 0 0 0 1px #0001;border-radius:9px}'+
+      '.change-files button{background:#fafafccc}'});
+    const reference=await geometry();
+    assert.deepEqual(reference.card,['1px','solid','13px','none']);
+    const checkComponents=async name=>assert.deepEqual(await geometry(),reference,name+' 的组件尺寸和描边');
     await select('切至 ChatGPT 基础主题','');
     assert.equal(await panel.getByRole('button',{name:'跟随工作室'}).count(),0);
-    await select('薄荷','#79e5ba');
-    await select('暮紫','#c4a6ff');
-    await select('夜航','#8bb6ff');
-    await select('纸白','#2563bb');
+    for(const id of ['1','2','0','3']){
+      const item=presets.find(p=>p.id===id);
+      await select(item.name,item.colors.accent);
+      await checkComponents(item.name);
+    }
     await saved('3');
     await color('#2563bb');
     const browse=panel.getByRole('button',{name:'浏览全部主题'});
@@ -235,10 +256,11 @@ export async function openClient({folder,browser,startService,port},{service,has
     for(const item of presets.filter(p=>p.id.length>1)){
       await browse.click();
       await select(item.name,item.colors.accent);
-      const primary=item.family==='船板'?'google':'sarasa';
-      assert.equal(await ui.inputValue(),primary);
-      assert.equal(await body.inputValue(),item.serif?'serif':primary);
+      await checkComponents(item.name);
+      assert.equal(await ui.inputValue(),'google');
+      assert.equal(await body.inputValue(),item.serif?'serif':'google');
     }
+    await nativeCard.evaluate(el=>el.remove());
   }
 
   // 字体组独立建立偏好，验证官方往返、重置范围和真实字体加载。
@@ -273,8 +295,8 @@ export async function openClient({folder,browser,startService,port},{service,has
     checkChanges(custom);
     await saved('4',state=>state.fonts['4']?.code==='slab');
     await select('薄荷','#79e5ba');
-    assert.equal(await body.inputValue(),'sarasa');
-    assert.match(await daily.locator('.ProseMirror').evaluate(el=>getComputedStyle(el).fontFamily),/^"Sarasa UI SC"/);
+    assert.equal(await body.inputValue(),'google');
+    assert.match(await daily.locator('.ProseMirror').evaluate(el=>getComputedStyle(el).fontFamily),/^"Sarasa Mono Slab SC"/);
     await select('草墨石砚','#386b4b');
     assert.deepEqual(await fonts(),custom);
     await select('切至 ChatGPT 基础主题','');

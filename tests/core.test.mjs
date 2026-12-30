@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {keys,presets,stylesheet,validate,luminance,checkCss} from '../packages/theme-core/theme.mjs';
+import {keys,presets,styleParts,stylesheet,validate,luminance,checkCss,inlineBorderWidth} from '../packages/theme-core/theme.mjs';
 import {createFileLabels} from '../packages/theme-core/file-labels.mjs';
 import {layoutDefaults,layoutGroups} from '../packages/theme-core/reply-layout.mjs';
 import {updateSheet} from '../apps/theme/src/sheet.mjs';
@@ -109,6 +109,38 @@ test('各系列预设包含全部色值，输出的样式按分区独立',()=>{
   assert.equal(luminance('#000000'),0);
   assert.equal(luminance('#ffffff'),1);
   assert.ok(stylesheet(theme).endsWith(theme.css));
+});
+
+test('完整主题共用组件尺寸和边框，颜色来源与是否有预设质感无关',()=>{
+  for(const panel of [true,false]){
+    for(const p of [...presets,theme]){
+      const {css,replyCss}=styleParts({...p,css:''},panel);
+      for(const radius of [12,9,22,20])assert.ok(css.includes('border-radius:'+radius+'px'),p.name);
+      assert.match(replyCss,/border-radius:4px/);
+      assert.match(replyCss,/border-radius:12px/);
+      assert.match(replyCss,/border-radius:13px/);
+      const card=panel?'[class][data-codex-theme-changes]':'[class]:has(> [class~="group/turn-diff-header"])';
+      assert.ok(replyCss.includes(':where('+card+'){border:1px solid '),p.name);
+      assert.ok(!css.includes(card));
+      assert.doesNotMatch(css+replyCss,/undefined|NaN/);
+    }
+  }
+  assert.equal(inlineBorderWidth({}),1);
+  assert.equal(inlineBorderWidth({},'meadow'),1);
+  assert.equal(inlineBorderWidth({},{partial:true}),0);
+  const {replyCss}=styleParts({...presets[3],css:''});
+  assert.match(replyCss,/data-codex-theme-changes\]\)\{border:1px solid #dee4ed !important;box-shadow:none/);
+  const changes={borderWidth:0,radius:0,cardLine:'#334455'};
+  const modified=styleParts({...theme,appearance:{changes,code:{radius:7},inline:{borderVisible:false}}});
+  assert.ok(!modified.replyCss.includes('border-radius:13px'));
+  assert.match(modified.replyCss,/data-codex-theme-changes\]\{border-radius:0px/);
+  assert.match(modified.replyCss,/border-top-color:#334455/);
+  assert.match(modified.replyCss,/border-radius:7px/);
+  assert.match(modified.replyCss,/border:0px solid/);
+  assert.equal(modified.customCss,theme.css);
+  for(const finish of [undefined,'meadow']){
+    assert.equal(stylesheet({partial:true,finish,colors:{},css:''}),'');
+  }
 });
 
 test('草墨石砚保留独立质感，区域覆盖优先，切换其他配色不残留',()=>{
@@ -252,8 +284,8 @@ test('行内代码支持独立内边距和隐藏状态，旧数据与其他分�
   assert.deepEqual(validate(hidden),hidden);
   assert.ok(stylesheet(hidden).includes('border:0px solid #654321'));
   assert.ok(!stylesheet(hidden).includes('rgb(35 69 103'));
-  assert.ok(stylesheet(make({borderVisible:true})).includes('border:1px solid '+theme.colors.outline));
-  assert.ok(!stylesheet(make({color:'#abcdef'})).includes('box-decoration-break'));
+  assert.ok(stylesheet(make({borderVisible:true})).includes('border:1px solid color-mix(in srgb, '+theme.colors.line));
+  assert.ok(!stylesheet({...make({color:'#abcdef'}),partial:true,colors:{}}).includes('box-decoration-break'));
   for(const invalid of [{paddingX:-1},{paddingX:25},{paddingY:13},{paddingY:1.5},
     {borderVisible:'false'},{backgroundVisible:1},{borderColor:'red'},{glow:2},{borderWidth:9}]){
     assert.throws(()=>validate(make(invalid)));
@@ -321,7 +353,7 @@ test('变更列表只淡化默认文件名，保留目录层次和主题显式�
 test('文件变更摘要只保存显式设置，限制颜色字段和卡片作用域',()=>{
   const appearance={changes:{cardBg:'#112233',cardAdded:'#42aa73',cardDeleted:'#cf536a',opacity:65,radius:10}};
   assert.deepEqual(validate({...theme,appearance}).appearance,appearance);
-  assert.ok(!stylesheet(theme).includes('turn-diff-header'));
+  assert.ok(!stylesheet({...theme,partial:true,colors:{}}).includes('turn-diff-header'));
   const css=stylesheet({...theme,appearance});
   assert.ok(css.includes('rgb(17 34 51 / 65%)'));
   for(const line of css.split('\n').filter(s=>s.includes('text-codex-git-'))){

@@ -645,7 +645,7 @@ export function attachPanel(sheet,items,createGallery,createTypography,createFil
     // 诊断读取实际层叠结果，区分主动切回官方外观和主题样式未加载。
     const marker=':root{--codex-theme-mode:'+(enabled?'theme':'native')+'}'+(mountedOnce?readyMarker:'');
     const theme=enabled?[
-      fontCss(fonts,item.finish,formatting),icons?fileLabels.css:'',
+      fontCss(fonts,item.finish,formatting,item.partial),icons?fileLabels.css:'',
       prefs.diagrams!==false?item.diagramCss:'',item.css,formatting?item.replyCss:'',
       item.customCss,lockStyle,conversationCss(width)
     ].join(''):'';

@@ -401,32 +401,36 @@ function frameStyles(rule,surface,key,fields,colors){
   rule(target+trigger,set('box-shadow',[edge,halo].filter(Boolean).join(', ')));
 }
 
-/** 返回行内代码有效描边宽度，草墨石砚默认 1 px。隐藏时保留已设粗细。 */
-export function inlineBorderWidth(fields,finish){
+/** 完整主题默认 1 px。旧调用的第二个参数是质感名称，不再参与线宽计算。 */
+export function inlineBorderWidth(fields,options){
   if(fields.borderVisible===false) return 0;
-  return fields.borderWidth??(fields.borderVisible||fields.borderColor||finishes.has(finish)?1:0);
+  return fields.borderWidth??(!options?.partial||fields.borderVisible||fields.borderColor?1:0);
 }
 
-// 沿用船板的两条 sRGB 公式，保留透明边框随底色合成的效果。
+// 预设可提供带透明度的原色。改过分隔线时优先使用作者指定的颜色。
+function componentLine(colors,p){
+  return p&&colors.line===p.line?p.border:colors.line;
+}
+
 function themedInline(colors,p){
-  const line=colors.line&&colors.line!==p.line?colors.line:p.border;
   return {
-    fill:'color-mix(in srgb, '+(colors.text??p.foreground)+' 6.5%, '+p.card+')',
-    border:'color-mix(in srgb, '+line+' 75%, transparent)'
+    fill:'color-mix(in srgb, '+colors.text+' 6.5%, '+(p?.card??colors.code)+')',
+    border:'color-mix(in srgb, '+componentLine(colors,p)+' 75%, transparent)'
   };
 }
 
 // 行内元素的垂直内边距不会撑开行框，增高时给相邻行留出空间。
-function inlineBox(fields,outline,finish){
+function inlineBox(fields,outline,partial){
   const {paddingX,paddingY,borderColor,borderWidth,borderVisible}=fields;
-  const width=inlineBorderWidth(fields,finish);
+  if([paddingX,paddingY,borderColor,borderWidth,borderVisible].every(v=>v===undefined))return '';
+  const width=inlineBorderWidth(fields,{partial});
   let css='';
   if(paddingX!==undefined) css+=set('padding-inline',paddingX+'px');
   if(paddingY!==undefined) css+=set('padding-block',paddingY+'px');
   if(borderColor||borderWidth!==undefined||borderVisible!==undefined){
     css+=set('border',width+'px solid '+(borderColor??outline));
   }
-  if(width||paddingY!==undefined){
+  if(paddingY!==undefined||width>(partial?0:1)){
     css+=set('line-height',`max(1.45em, calc(1.2em + ${2*((paddingY??1)+width)}px))`);
   }
   return css?css+set('box-decoration-break','clone'):'';
@@ -553,8 +557,8 @@ function regionStyles(appearance,palette,partial,finish,structure,parts){
         if(decoration) rule(label,set('text-decoration-line',decoration));
       }
       if(color) rule(surface,set('color',color));
-      const ink=key==='inline'&&finishes.has(finish)?themedInline(palette,finishes.get(finish)):null;
-      if(key==='inline') rule(surface,inlineBox(fields,ink?.border??colors.outline,finish));
+      const ink=key==='inline'&&!partial?themedInline(palette,finishes.get(finish)):null;
+      if(key==='inline') rule(surface,inlineBox(fields,ink?.border??colors.outline,partial));
       if(fields.backgroundVisible===false) rule(surface,clear);
       else if(background||opacity!==100) rule(surface,set('background-color',tint(background??ink?.fill??colors.code,opacity)));
       if(weight) rule(surface,set('font-weight',weight));
@@ -705,8 +709,10 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send},par
   }
   parts.replyCss+=css;
   css=base;
+  // 完整主题的默认描边和交互阴影由组件层一次绘制。单独开启辉光时仍须保留底线。
+  const baseEdge=partial||effectState(appearance.input??{}).glowEnabled;
   rule(input,paint('input','--composer-layout-surface-background --composer-background-color --color-surface-elevated background-color')+
-    paint('inputText','--color-text color')+paint('outline','border-color')+(c.outline?set('box-shadow','inset 0 0 0 1px '+c.outline):''));
+    paint('inputText','--color-text color')+paint('outline','border-color')+(baseEdge&&c.outline?set('box-shadow','inset 0 0 0 1px '+c.outline):''));
   rule('[data-composer-input], :is([data-composer-input],'+input+') :is(textarea,[contenteditable="true"],[contenteditable="plaintext-only"],.ProseMirror)',
     paint('inputText','color')+paint('accent','caret-color'));
   rule('[data-composer-leading-controls], [data-composer-trailing-controls], [data-composer-footer-responsive]',
@@ -746,18 +752,20 @@ function paletteStyles(c,appearance,partial,{framed,menubar,icon,input,send},par
   return css;
 }
 
-// 同一套宿主选择器适配各来源的外观。用户显式调整的区域效果和自定义 CSS 优先。
-function presetStyles(c,appearance,p,{framed,changes,input},parts){
+// 所有完整主题共用组件结构。预设只补充颜色和明确指定的效果，区域覆盖随后应用。
+function componentStyles(c,appearance,p,{framed,changes,input},parts){
   let css='';
   const rule=(sel,body)=>{if(body)css+=sel+'{'+body+'}\n'};
-  const line=c.line&&c.line!==p.line?c.line:p.border;
+  // 保留对宿主普通规则的优先级，同时允许作者用简单的类选择器覆盖公共几何样式。
+  const baseRule=(sel,body)=>rule(':where('+sel+')',body);
+  const line=componentLine(c,p);
   const edge=color=>'inset 0 0 0 1px '+color;
   const shadow=(key,selector,value)=>{
     const effect=effectState(appearance[key]??{});
-    if(!effect.borderEnabled&&!effect.glowEnabled)rule(selector,set('box-shadow',value));
+    if(!effect.borderEnabled&&!effect.glowEnabled)baseRule(selector,set('box-shadow',value));
   };
   const radius=(key,selector,px)=>{
-    if(appearance[key]?.radius===undefined)rule(selector,set('border-radius',px+'px'));
+    if(appearance[key]?.radius===undefined)baseRule(selector,set('border-radius',px+'px'));
   };
   // 外壳与选中行有轻微的凹凸关系，正文和侧栏之间不增加额外占位。
   const surface='[data-app-shell-main-surface="default"]';
@@ -767,7 +775,7 @@ function presetStyles(c,appearance,p,{framed,changes,input},parts){
   shadow('thread',active,edge('#233f2910'));
   radius('thread',active,9);
   if(c.sideText)rule(side+' '+thread+':not(:is([data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-active="true"],[aria-current="page"]))',
-    set('color','color-mix(in srgb, '+c.sideText+' 78%, '+(c.chat??p.background)+')'));
+    set('color','color-mix(in srgb, '+c.sideText+' 78%, '+c.chat+')'));
   if(c.sideIcon)rule(side+' :is(button,[role="button"]) svg',set('color',c.sideIcon));
   // 用内描边保留原有消息宽度，避免影响附件和复制操作。
   shadow('bubble',bubble,edge(line)+', 0 2px 3px #18271904, 0 12px 24px #18271905');
@@ -778,27 +786,28 @@ function presetStyles(c,appearance,p,{framed,changes,input},parts){
   const custom=appearance.inline??{};
   // 宿主的行内代码有内阴影，先移除再画一层边框。多行路径逐行封边。
   const {fill,border}=themedInline(c,p);
-  rule(inline,set('box-shadow','none')+set('background-image','none')+set('box-decoration-break','clone')+
+  baseRule(inline,set('box-shadow','none')+set('background-image','none')+set('box-decoration-break','clone')+
     set('border','1px solid '+border)+set('padding','1px .3em'));
-  if(!custom.background)rule(inline,set('background-color',fill));
-  if(!custom.color)rule(inline,set('color',p.codeForeground??readable(p.foreground,p.card)));
+  if(!custom.background)baseRule(inline,set('background-color',fill));
+  if(!custom.color)baseRule(inline,set('color',p?.codeForeground??readable(c.text,p?.card??c.code)));
   radius('inline',inline,4);
   // 文件引用可能带有行内代码外壳或独立的文字层，保留图标原色和可点击区域。
   const link=prose+' '+tags.link+exclude;
   const bare=set('background','transparent')+set('border','none')+set('box-shadow','none');
   const nested=link+' :is([data-underline-on-hover],'+tags.inline+')';
-  rule(link,bare+set('text-underline-offset','3px')+set('--link-primary-text-color',p.link)+
-    (!appearance.link?.color?set('color',p.link):''));
-  rule(nested,bare+set('color','inherit'));
-  rule(inline+':has('+tags.link+')',bare);
-  rule(inline+' '+tags.inline,bare+set('padding','0')+set('color','inherit'));
+  const linkColor=p?.link??readable(c.accent,c.chat);
+  baseRule(link,bare+set('text-underline-offset','3px')+set('--link-primary-text-color',linkColor)+
+    (!appearance.link?.color?set('color',linkColor):''));
+  baseRule(nested,bare+set('color','inherit'));
+  baseRule(inline+':has('+tags.link+')',bare);
+  baseRule(inline+' '+tags.inline,bare+set('padding','0')+set('color','inherit'));
   // 文件行的半透明底色会盖住内阴影。实体边框在子元素绘制范围之外，展开时也连续。
   if(!effectState(appearance.changes??{}).borderEnabled){
-    rule(changes,set('border','1px solid '+line)+set('box-shadow','none'));
+    baseRule(changes,set('border','1px solid '+line)+set('box-shadow','none'));
   }
   radius('changes',changes,13);
   // 仅给未改动背景的代码块映射上游语法色，保留用户自定背景的明暗适配。
-  if(c.code===p.code){
+  if(p&&c.code===p.code){
     const tokens={
       comment:'.hljs-comment,.token.comment',punctuation:'.hljs-punctuation,.token.punctuation',
       property:'.hljs-property,.token.property',deleted:'.hljs-deletion,.token.deleted',
@@ -812,24 +821,24 @@ function presetStyles(c,appearance,p,{framed,changes,input},parts){
       if(p.syntax[name])rule(code+' :is('+selector+')',set('color',p.syntax[name]));
     }
   }
-  shadow('code',code,edge(p.cardBorder??line));
+  shadow('code',code,edge(p?.cardBorder??line));
   radius('code',code,12);
   parts.replyCss+=css;
   css=base;
   // 输入框使用主题的描边和焦点外圈，独立的区域调节仍然生效。
   radius('input',input,20);
   if(c.outline)shadow('input',input,edge(c.outline)+', 0 1px 3px #14251508');
-  shadow('input',input+':hover',edge(p.sealHoverBorder??p.primary));
+  shadow('input',input+':hover',edge(p?.sealHoverBorder??c.accent));
   if(c.accent){
-    const focus=c.accent===p.primary?p.sealFocusBorder??p.primary:c.accent;
-    const ring=p.sealFocusShadow??'0 0 0 3px color-mix(in srgb, '+focus+' 20%, transparent)';
+    const focus=c.accent===p?.primary?p.sealFocusBorder??p.primary:c.accent;
+    const ring=p?.sealFocusShadow??'0 0 0 3px color-mix(in srgb, '+focus+' 20%, transparent)';
     shadow('input',input+':focus-within',edge(focus)+', '+ring);
   }
   if(c.send){
     // 生成时主操作切换为中性色的停止按钮，只匹配输入框右侧的同尺寸控件。
     const stop='[data-composer-trailing-controls] button.size-token-button-composer.bg-neutral-solid.text-neutral-solid';
     const primary=':is(:is([data-composer-trailing-controls],'+input+') :is(.bg-composer-primary,[data-composer-voice-start]),'+stop+')';
-    const original=c.send.toLowerCase()===p.send;
+    const original=c.send.toLowerCase()===p?.send;
     const ink=original?p.primaryForeground:(luminance(c.send)>.179?'#000000':'#ffffff');
     rule(primary,set('background-color',c.send)+set('color',ink));
     rule(primary+':hover',set('background-color',original?p.sendBtnHoverBg:'color-mix(in srgb, '+c.send+' 83%, black)'));
@@ -845,7 +854,7 @@ export function styleParts(theme,panel=true) {
   const structure=panel?tracked:standalone;
   const parts={diagramCss:'',replyCss:'',customCss:css};
   parts.css=paletteStyles(colors,appearance,partial,structure,parts)+
-    (preset?presetStyles(colors,appearance,preset,structure,parts):'')+
+    (partial?'':componentStyles(colors,appearance,preset,structure,parts))+
     regionStyles(appearance,colors,partial,finish,structure,parts);
   parts.replyCss+=layoutStyles(data,reply,set,panel);
   return parts;

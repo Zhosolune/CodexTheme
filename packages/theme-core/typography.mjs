@@ -19,10 +19,10 @@ export function createTypography(){
     consolas:['Consolas','Consolas,'+slab],
     googleCode:['Google Sans Code','"Google Sans Code","Studio Google Code",'+slab]
   };
-  // 船板的衬线排版只在尚未自定义字体时启用，界面与代码保持独立。
+  // 同一套默认字形避免切换色板时行宽和字号跳变。主题包字体和作者指定的衬线正文优先。
   function defaults(item){
     if(item?.typography)return item.typography;
-    const ui=item?.family==='船板'?'google':'sarasa';
+    const ui=item?.partial?'sarasa':'google';
     return {ui,body:item?.serif?'serif':ui,code:'mono'};
   }
   const faces={
@@ -32,9 +32,9 @@ export function createTypography(){
     google:['Google Sans Flex','Studio Google Sans','100 1000'],
     googleCode:['Google Sans Code','Studio Google Code','300 800']
   };
-  // 船板 Windows 版的草墨石砚使用窄界面、常宽正文和独立的等距输入字体。
+  // 完整主题沿用草墨石砚的窄界面、常宽正文和独立的等距输入字体。
   // 只调文字节点，不调整标题层级、段落留白或变更列表。区域编辑器的显式设置优先。
-  function meadowCss(fonts,formatting){
+  function componentTypography(fonts,formatting){
     const axes=(key,width,slant=0)=>fonts[key]==='google'?
       '"ROND" 0, "slnt" '+slant+', "wdth" '+width:'normal';
     const ui=axes('ui',92),body=axes('body',100);
@@ -74,9 +74,9 @@ export function createTypography(){
     `;
   }
   /** 按选定的字体与主题生成样式。控件、正文、输入和代码各自遵循所在分区。 */
-  function fontCss(fonts,finish,formatting=true){
+  function fontCss(fonts,finish,formatting=true,partial=false){
     const ui=textFonts[fonts.ui][1],body=textFonts[fonts.body][1],code=codeFonts[fonts.code][1];
-    const meadow=finish==='meadow',editor=meadow?slab:body;
+    const common=!partial||finish==='meadow',editor=common?slab:body;
     return `
       /* 客户端的 font 简写会重置继承值，设置字体时一并恢复 Unicode 默认表情呈现。 */
       :root,body,[data-app-shell-frame],[data-settings-panel]{
@@ -95,7 +95,7 @@ export function createTypography(){
       :where([class~="group/turn-diff-file-row"] button) :is(.text-default,.text-codex-description),
       :where([class~="group/turn-diff-header"],[class~="group/turn-diff-file-row"]) :is(.text-codex-git-added,.text-codex-git-deleted){
         font-family:${code} !important;font-variation-settings:normal !important}
-    `+(meadow?meadowCss(fonts,formatting):'');
+    `+(common?componentTypography(fonts,formatting):'');
   }
   return {textFonts,codeFonts,defaults,faces,fontCss};
 }

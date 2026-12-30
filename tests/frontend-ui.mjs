@@ -235,9 +235,42 @@ export async function testLayout(page){
   await checkEmoji(page);
 }
 
+// 预览与常驻版本都要允许主题作者替换公共外观，含零值及简单的 CSS 类选择器。
+async function checkComponentOverrides(page){
+  const skin=await page.addStyleTag({content:'/* 主题覆盖测试 */'});
+  const card=page.locator('[data-studio-changes]').first();
+  await card.evaluate(el=>el.dataset.codexThemeChanges='');
+  try{
+    for(const panel of [false,true]){
+      const item={...presets[3],appearance:{
+        changes:{radius:0,borderColor:'#7a2345',borderWidth:3,cardLine:'#112233'},
+        code:{radius:7},bubble:{radius:0},inline:{paddingX:8,borderVisible:false},
+        input:{radius:6,borderWidth:0}
+      },css:''};
+      const apply=value=>skin.evaluate((el,css)=>el.textContent=css,stylesheet(value,{panel}));
+      await apply(item);
+      const actual=await page.evaluate(()=>{
+        const read=q=>getComputedStyle(document.querySelector(q));
+        const card=read('[data-studio-changes]'),input=read('.composer-surface-chrome'),inline=read('p code');
+        return [card.borderRadius,card.boxShadow,read('.change-files').borderTopColor,read('[data-code-block]').borderRadius,
+          read('[data-user-message-bubble]').borderRadius,inline.paddingLeft,inline.borderWidth,input.borderRadius,input.boxShadow];
+      });
+      assert.deepEqual(actual,['0px','rgb(122, 35, 69) 0px 0px 0px 3px','rgb(17, 34, 51)','7px','0px','8px','0px','6px','none']);
+      await apply({...presets[3],css:'.resource-card{border:2px dashed #123456 !important;border-radius:6px !important}'});
+      assert.deepEqual(await card.evaluate(el=>{
+        const s=getComputedStyle(el);return [s.borderWidth,s.borderStyle,s.borderRadius];
+      }),['2px','dashed','6px']);
+    }
+  }finally{
+    await skin.evaluate(el=>el.remove());
+    await card.evaluate(el=>delete el.dataset.codexThemeChanges);
+  }
+}
+
 /** 验证真实预览页面的控件、文件行和各档视口。 */
 export async function testPreview(page){
   await page.goto(previewUrl);
+  await checkComponentOverrides(page);
   await checkCodeActions(page);
   await checkPreviewLayout(page);
 }
