@@ -85,6 +85,45 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   const unique=nodes=>nodes.length===1?nodes[0]:null;
   const same=(e,attr,value)=>e.getAttribute(attr)===value;
   const timeline='[data-app-action-timeline-scroll]';
+  // 服务重启后，旧快照没有终态，也可能一直等不到下一份计划。只在原生步骤栏
+  // 仍能佐证同一份进度时临时恢复显示，不把推断写入实时缓存或历史库。
+  let recovered;
+  // 只重新核对进度。共享栏的文件统计变化不应触发已有卡片重新定位和绘制。
+  const stepsChanged=new MutationObserver(()=>schedule(true));
+  const inProgress=p=>p.status==='inProgress';
+  function recover(list){
+    stepsChanged.disconnect();
+    if(!list)return;
+    const pending=[];
+    for(const [key,s] of states){
+      if(!s.end)return;
+      if(s.end!=='unconfirmed')continue;
+      const index=s.plan.findIndex(inProgress);
+      if(index>=0&&index===s.plan.findLastIndex(inProgress)){
+        pending.push({key,index,total:s.plan.length});
+      }
+    }
+    if(!pending.length)return;
+    const labels=[];
+    for(const bar of all(list,fixed)){
+      // 仅观察局部进度的更新。替代样式本身会隐藏入口，不能用它的显示状态判断活动。
+      stepsChanged.observe(bar,{subtree:true,childList:true,characterData:true,attributes:true,
+        attributeFilter:['class','hidden','inert','aria-hidden']});
+      for(const label of all(bar,slot+' '+progress)){
+        if(label.closest('[hidden],[inert],[aria-hidden="true"]'))continue;
+        const numbers=label.textContent.match(/\d+/g);
+        if(numbers?.length!==2)return;
+        labels.push(numbers.map(Number));
+      }
+    }
+    if(!labels.length)return;
+    const match=unique(pending.filter(({index,total})=>labels.every(([n,m])=>n===index+1&&m===total)));
+    if(!match)return;
+    // 轮次已按快照精确匹配。若还有更晚的虚拟行，步骤栏可能属于另一轮，放弃推断。
+    const turn=JSON.parse(match.key)[2];
+    const rows=all(list,'[data-virtualized-turn] [data-content-search-turn-key]');
+    if(rows.at(-1)?.dataset.contentSearchTurnKey===turn)return match.key;
+  }
   // 列表整体替换和标签切换均可能没有下一条计划。只保留当前可见的唯一列表。
   const current=()=>unique(all(scope,timeline).filter(e=>visible(e)&&!e.closest('[hidden],[inert],[aria-hidden="true"]')));
   const visibility=['hidden','inert','style','class','aria-hidden'];
@@ -295,6 +334,14 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     if(!alive()||document.hidden)return;
     if(native)nativeList=current();
     if(inspect)inspect(nativeList);
+    if(native){
+      const next=recover(nativeList);
+      if(next!==recovered){
+        if(recovered)dirty.add(recovered);
+        if(next)dirty.add(next);
+        recovered=next;
+      }
+    }
     counts.frames++;
     const jobs=[],scrolls=new Map();
     for(const key of dirty){
@@ -324,11 +371,11 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     dirty.clear();
     for(const {key,slot,reuse,old,s,initialHeight} of jobs){
       if(!reuse)remove(key);
-      if(slot)draw(reuse?old:create(key,slot),s);
+      if(slot)draw(reuse?old:create(key,slot),key===recovered?{...s,end:null}:s);
       if(initialHeight)checkTop(key,initialHeight);
     }
     if(native)replaceNative([...mounted].some(([key,v])=>v.list===nativeList&&
-      !states.get(key)?.end&&v.card.isConnected&&visible(v.card))?nativeList:null);
+      (!states.get(key)?.end||key===recovered)&&v.card.isConnected&&visible(v.card))?nativeList:null);
     for(const {above,to,key} of jobs)if(above)to.delta+=mounted.get(key).card.getBoundingClientRect().height;
     for(const [list,{follow,top,delta}] of scrolls){
       if(follow)list.scrollTop=list.scrollHeight;
@@ -336,8 +383,8 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }
     if(!inspect&&!states.size)disconnect();
   }
-  function schedule(){
-    if((dirty.size||inspect)&&!document.hidden)frame??=requestAnimationFrame(flush);
+  function schedule(checkSteps=false){
+    if((dirty.size||inspect||checkSteps)&&!document.hidden)frame??=requestAnimationFrame(flush);
   }
   function refresh(){
     // 后台文档可能长期没有 rAF。旧时间线先解除绑定，新的绘制等恢复可见。
@@ -364,7 +411,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
     }else refresh();
   }
   // 仅观察局部归属、虚拟行及锚点。忽略正文流式文本、组件自己的子树与插入操作。
-  const attrs=['data-plan-timeline','data-app-action-timeline-scroll','data-turn-key','data-virtualized-turn','data-content-search-turn-key',
+  const attrs=['data-plan-timeline','data-app-action-timeline-scroll','data-in-progress-fixed-content','data-turn-key','data-virtualized-turn','data-content-search-turn-key',
     'data-turn-transcript','data-user-message-bubble','data-turn-response','data-turn-activity-window','data-sidebar-archive-thread-id',
     'data-app-action-sidebar-thread-host-id','data-above-composer-conversation-id'];
   const markers=attrs.map(a=>'['+a+']').join(',');
@@ -408,6 +455,7 @@ export function planCards(states,alive,nativeRoot=null,inspect=null){
   }
   function disconnect(){
     replaceNative(null);
+    stepsChanged.disconnect();recovered=undefined;
     cancelTop();
     measure.disconnect();waiting.clear();nativeList=null;
     for(const release of blocked.values())release();

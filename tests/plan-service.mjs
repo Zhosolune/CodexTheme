@@ -41,6 +41,75 @@ async function check(page,expected,folded){
   assert.equal(await card.locator('img').count(),0);
   assert.ok(await card.evaluate(c=>c.scrollWidth<=c.clientWidth+1&&c.previousElementSibling.querySelector('[data-user-message-bubble]')!==null));
 }
+
+// 服务重启后只有未决快照，宿主仍显示本轮的第 4 / 4 步，没有新的计划通知。
+async function checkRecovery(page,restart){
+  const card=page.locator(selector),icon=card.locator('[data-plan-icon="inProgress"]');
+  const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+  const state=async(end,spinning=false)=>{
+    await frame();
+    const progress=await page.evaluate(()=>{
+      const visible=id=>document.getElementById(id).checkVisibility();
+      const card=document.querySelector('[data-plan-card]');
+      return [card.dataset.end,!!card.querySelector('[data-plan-icon="inProgress"]').getAnimations().length,
+        visible('nativeStep'),visible('nativeTip'),visible('fileStats'),visible('otherTip')];
+    });
+    assert.deepEqual(progress,[end,spinning,!!end,!!end,true,true],'终态、旋转、原生入口和浮层、文件统计及其他提示');
+  };
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await page.evaluate(()=>{
+    window.planDOM.composer.insertAdjacentHTML('beforebegin',`<div data-in-progress-fixed-content id="nativeBar">
+      <div class="flex max-w-full min-w-0 shrink-0" id="nativeStep"><span class="cursor-interaction text-size-chat">
+      <span class="whitespace-nowrap tabular-nums" id="stepNumber">第 4 / 4 步</span></span></div>
+      <div id="fileStats">+12</div></div>`);
+    window.planDOM.scope.insertAdjacentHTML('beforeend',`<div data-radix-popper-content-wrapper id="nativeTip">
+      <div class="vertical-scroll-fade-mask"><div class="max-w-80 items-start"><span class="text-size-chat max-w-72 break-words leading-4">检查追加消息</span></div></div>
+      </div><div data-radix-popper-content-wrapper id="otherTip">普通提示</div>`);
+  });
+  await state('',true);
+  await check(page,'3/4',false);
+  assert.equal(await card.locator('b').textContent(),'任务清单');
+  const angle=()=>icon.evaluate(e=>getComputedStyle(e).transform);
+  const before=await angle();
+  await frame();
+  assert.notEqual(await angle(),before,'恢复后的进度图标实际旋转');
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await state('');
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await card.locator('button').click();
+  await check(page,'3/4',true);
+  assert.equal(await card.locator('button span').textContent(),'检查追加消息');
+  await card.locator('button').click();
+  await check(page,'3/4',false);
+  const number=text=>page.locator('#stepNumber').evaluate((e,t)=>e.firstChild.data=t,text);
+  await number('第 2 / 4 步');await state('unconfirmed');
+  await number('第 4 / 5 步');await state('unconfirmed');
+  await number('第 4 / 4 步');await state('',true);
+  await page.evaluate(()=>window.planDOM.composer.before(window.planDOM.row('newer')));
+  await state('unconfirmed');
+  await page.locator('[data-turn-key="history-newer"]').evaluate(e=>e.remove());
+  await state('',true);
+  // 同一会话同时有两份数字相同的未决记录时，不能仅凭位置认定哪一份还在运行。
+  await page.evaluate(()=>window.planDOM.list.prepend(window.planDOM.row('older')));
+  await page.waitForFunction(()=>document.querySelectorAll('[data-plan-card][data-end="unconfirmed"]').length===2,undefined,{timeout:3000});
+  await state('unconfirmed');
+  await page.locator('[data-turn-key="history-older"]').evaluate(e=>e.remove());
+  await state('',true);
+  await page.evaluate(()=>{window.bar=document.getElementById('nativeBar');window.bar.remove()});
+  await check(page,'待确认',false);
+  assert.equal(await icon.evaluate(e=>e.getAnimations().length),0);
+  await page.evaluate(()=>window.planDOM.composer.before(window.bar));
+  await state('',true);
+  // 保持同一文档与原生入口，先收到同一份实时计划，再让服务在任务中途退出并接管。
+  await emit(page,[['4','ccci']]);
+  await restart();
+  await check(page,'3/4',false);
+  await state('',true);
+  await emit(page,[['4','interrupted']]);
+  await check(page,'中断',false);
+  await state('interrupted');
+}
+
 await withHost({service:true},async host=>{
   const client=await openClient(host,{service:false});
   const page=await client.stageZero();
@@ -144,7 +213,7 @@ await withHost({service:true},async host=>{
   await check(page,'2/3',false);
   assert.equal(await button.locator('span').textContent(),'');
   await emit(page,[['1','ccc'],['1','completed'],['1','ipp'],['2','ipp'],['2','failed'],
-    ['1','ipp','b'],['1','interrupted','b'],['3','ipp'],['3',''],['4','cip']]);
+    ['1','ipp','b'],['1','interrupted','b'],['3','ipp'],['3',''],['older','ccci'],['4','ccci']]);
   await check(page,'回复完成',false);
   assert.deepEqual(await shown('todo','tip','diff','separator','sharedTodo'),[true,true,true,true,true]);
   assert.equal(await button.locator('b').textContent(),'任务清单');
@@ -155,7 +224,8 @@ await withHost({service:true},async host=>{
   await client.close();
   const data=await readFile(join(host.folder,'.local','data','task-plans.db'));
   assert.ok(!data.includes('PRIVATE_FIXTURE_SENTINEL'));
-  const service=await host.startService(),fresh=await host.browser.newPage();
+  let service=await host.startService();
+  const fresh=await host.browser.newPage();
   await fresh.goto(previewUrl+'?target=main');
   await show(fresh);await check(fresh,'回复完成',true);
   await fresh.locator(selector+' button').click();
@@ -166,11 +236,17 @@ await withHost({service:true},async host=>{
   await show(fresh,'a','2');await check(fresh,'失败',false);
   await show(fresh,'b');await check(fresh,'中断',false);
   await show(fresh,'a','4');await check(fresh,'待确认',false);
-  await emit(fresh,[['4','interrupted']]);await check(fresh,'中断',false);
+  await checkRecovery(fresh,async()=>{
+    await service.stop();
+    assert.equal(await fresh.locator(selector).count(),0);
+    assert.equal(await fresh.locator('#nativeStep').isVisible(),true);
+    assert.equal(await fresh.locator('#nativeTip').isVisible(),true);
+    service=await host.startService();
+  });
   await show(fresh,'a','3');
   await fresh.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   assert.equal(await fresh.locator(selector).count(),0);
   await service.stop();
   assert.equal(await fresh.evaluate(()=>typeof window.__codexThemePlans),'undefined');
-  console.log('正式任务清单 · 实时、键盘、终态、撤回、切换、虚拟行重挂与跨进程恢复通过');
+  console.log('正式任务清单 · 实时、键盘、终态、撤回、切换、虚拟行重挂、跨进程恢复、同页重启与进度动画通过');
 });
